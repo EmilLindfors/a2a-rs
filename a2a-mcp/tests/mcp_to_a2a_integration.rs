@@ -1177,24 +1177,24 @@ async fn a_state_only_round_is_retried_without_pausing() {
     let _ = server_task.await;
 }
 
-/// A client at 2026-07-28 that declares elicitation and routes what it is
-/// asked to `router` — the shape a consumer uses when the bridge is not the
-/// handler its peer was served with.
+/// A client that declares elicitation and routes what it is asked to
+/// `router` — the shape a consumer uses when the bridge is not the handler
+/// its peer was served with.
+///
+/// Opened with `serve()`, so the session is on a legacy revision. Asking
+/// mid-call is a server-to-client request, which 2026-07-28 removed in
+/// favour of `InputRequiredResult`: since rmcp 3.6 a server refuses to send
+/// one to a client at that revision, so a discover session never reaches
+/// the router.
 async fn asking_client(
     transport: tokio::io::DuplexStream,
     router: a2a_mcp::ElicitationRouter,
 ) -> rmcp::service::RunningService<rmcp::RoleClient, ProgressClientHandler> {
-    use rmcp::service::{ClientLifecycleMode, serve_client_with_lifecycle};
-    let handler = ProgressClientHandler::new(Default::default()).with_elicitations(router);
-    serve_client_with_lifecycle(
-        handler,
-        transport,
-        ClientLifecycleMode::Discover {
-            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        },
-    )
-    .await
-    .unwrap()
+    ProgressClientHandler::new(Default::default())
+        .with_elicitations(router)
+        .serve(transport)
+        .await
+        .unwrap()
 }
 
 /// The other way a server asks: `create_elicitation` on the client while

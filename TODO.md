@@ -131,6 +131,20 @@ project end to end*), set 2026-09-05.
       in `status_text`: progress and an elicitation's question are the
       agent's. Done when a turn that starts `Working` with the user's
       message sends no text in its first progress.
+- [ ] **A 2026-07-28 client is never asked what an agent needs.**
+      `AgentToMcpBridge::ask_for_input` answers a blocking call's
+      `InputRequired` with `create_elicitation`, a server-to-client request.
+      MCP 2026-07-28 removed those and rmcp 3.6 refuses to send one, so for a
+      client at that revision the elicitation fails and the task comes back
+      suspended with its id — the same as for a client with no elicitation
+      capability, even when it declared one. That revision's answer is an
+      `InputRequiredResult` on `tools/call`, carrying the question and the
+      task id as `requestState`, with the retry's `inputResponses` becoming
+      the next A2A message. `McpToA2ABridge` already speaks the client half.
+      Done when a discover client that declares elicitation gets the
+      agent's question from a blocking call, and `ask_for_input` no longer
+      tries a request it knows will be refused. Found on the rmcp 3.12
+      upgrade, 2026-11-30.
 
 ---
 

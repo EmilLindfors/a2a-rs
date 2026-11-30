@@ -300,8 +300,14 @@ impl ElicitationRouter {
     /// Answer an elicitation the server raised mid-call, by routing it to
     /// the A2A task whose call it belongs to.
     ///
-    /// Nothing in the request names that call — MCP 2026-07-28 has no
-    /// related-task metadata on a server-to-client request — so this routes
+    /// Only a session on a legacy revision gets here. MCP 2026-07-28 removed
+    /// server-to-client requests, and since rmcp 3.6 a server refuses to
+    /// send one to a client at that revision: it pauses the call with an
+    /// `InputRequiredResult` instead, which the bridge handles without a
+    /// router.
+    ///
+    /// Nothing in the request names that call — a legacy server-to-client
+    /// request carries no related-task metadata — so this routes
     /// by what it can prove: the calls it has open. With one open the
     /// question is that call's. With two it is unknowable, and this refuses
     /// rather than pause the wrong task; a consumer that hits the refusal is

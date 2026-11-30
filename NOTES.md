@@ -884,6 +884,13 @@ unambiguous by construction, and it makes a slow tool block every other call
 through the same bridge. Refusing costs concurrency only in the case that is
 actually ambiguous: two elicitating tools called at once.
 
+Amended 2026-11-30: rmcp 3.6 refuses to send a server-to-client request to a
+client at 2026-07-28, which removed them; a server pauses that client's call
+with an `InputRequiredResult` instead. So the router sees only legacy
+sessions, and the test client that exercises it opens with `serve()` rather
+than discover. The ambiguity above is a legacy-revision problem now: the
+revision that could have named the call dropped the request instead.
+
 **An elicitation mid-call cannot be awaited in place.** (2026-09-07) The
 answer arrives as a later `message/send` on the A2A task, which cannot happen
 until `process_message` returns, which cannot happen while it is awaiting the

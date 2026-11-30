@@ -174,6 +174,8 @@ they were written with. Released sections below are untouched.
 
 ### Changed
 
+- **`a2a-mcp` builds against rmcp 3.12 (`a2a-mcp`)**: the requirement moves from `3.5` to `3.12`, so a consumer gets the 3.6–3.11 hardening too (a bounded stdio line buffer, bounded Streamable HTTP responses, unadvertised capability methods refused). The range has one behaviour change the bridge meets: since rmcp 3.6 a server refuses to send a server-to-client request (`create_elicitation` among them) to a client at MCP 2026-07-28, which removed them in favour of `InputRequiredResult`. So `ElicitationRouter` only routes questions on a legacy (`initialize`) session, which is what `ProgressClientHandler` opens with `serve()`; a discover session gets the server's `InputRequiredResult`, which the bridge already handles. On the other side, `AgentToMcpBridge` asking a 2026-07-28 client for an `InputRequired` answer now fails the elicitation and returns the task suspended with its id, as it does for a client without the capability.
+
 - **OpenRouter's default model is `openai/gpt-6-luna` (`a2a-llm`)**: it
   was `z-ai/glm-4.6`. A config or environment that names no model runs it
   without thinking and sends a request that thinks to `openai/gpt-6.1-sol`,
