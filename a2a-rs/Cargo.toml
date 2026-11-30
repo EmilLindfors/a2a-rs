@@ -23,7 +23,7 @@ url = { version = "2.4", features = ["serde"] }
 bon = { workspace = true }
 
 # Database - optional
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "chrono", "uuid", "json"], optional = true }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "chrono", "uuid", "json"], optional = true }
 
 # Async foundation
 # async-trait and futures are non-optional: the port layer (e.g. the always-on

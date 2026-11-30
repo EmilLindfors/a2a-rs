@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use serde_json;
 #[cfg(feature = "sqlx-storage")]
 use sqlx::{
-    AnyPool, ConnectOptions, Row,
+    AnyPool, AssertSqlSafe, ConnectOptions, Row, SqlSafeStr, SqlStr,
     any::{AnyConnectOptions, AnyPoolOptions},
 };
 #[cfg(feature = "sqlx-storage")]
@@ -749,7 +749,8 @@ impl SqlxTaskStorage {
         migrations: &[String],
     ) -> Result<(), A2AError> {
         for (i, migration_sql) in migrations.iter().enumerate() {
-            sqlx::raw_sql(migration_sql)
+            // The application's own migrations, which it ships as code.
+            sqlx::raw_sql(AssertSqlSafe(migration_sql.as_str()))
                 .execute(pool)
                 .await
                 .map_err(|e| {
@@ -763,8 +764,14 @@ impl SqlxTaskStorage {
     ///
     /// Every query in this file goes through here, which is where `?` becomes
     /// `$1..$n` on PostgreSQL.
-    fn sql<'a>(&self, sql: &'a str) -> std::borrow::Cow<'a, str> {
-        self.dialect.bind_params(sql)
+    ///
+    /// It is also where the SQL is asserted safe for sqlx 0.9, which refuses a
+    /// string it cannot see is a literal. What makes that true is a rule of
+    /// this file rather than of this function: a query is assembled only from
+    /// literals, [`TASK_COLUMNS`], the dialect's own fragments and integers,
+    /// and every value a caller supplies is bound, never formatted in.
+    fn sql(&self, sql: &str) -> SqlStr {
+        AssertSqlSafe(self.dialect.bind_params(sql).into_owned()).into_sql_str()
     }
 
     /// Convert database row to Task
@@ -884,7 +891,7 @@ impl SqlxTaskStorage {
         };
 
         let query_str = self.sql(&query_str);
-        let rows = sqlx::query(&query_str)
+        let rows = sqlx::query(query_str)
             .bind(task_id)
             .fetch_all(&self.pool)
             .await
@@ -933,7 +940,7 @@ impl SqlxTaskStorage {
             "INSERT INTO task_history (task_id, context_id, status_state, message) \
              VALUES (?, (SELECT context_id FROM tasks WHERE id = ?), ?, ?)",
         );
-        sqlx::query(&sql)
+        sqlx::query(sql)
             .bind(task_id)
             .bind(task_id)
             .bind(state_str)
@@ -999,7 +1006,7 @@ impl SqlxTaskStorage {
         }
 
         let sql = self.sql("SELECT owner FROM contexts WHERE id = ?");
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sql)
             .bind(context_id)
             .fetch_optional(&self.pool)
             .await
@@ -1072,7 +1079,7 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
         let context_id = context_id.as_str();
         // Check if task already exists
         let exists_sql = self.sql("SELECT id FROM tasks WHERE id = ?");
-        let existing = sqlx::query(&exists_sql)
+        let existing = sqlx::query(exists_sql)
             .bind(task_id)
             .fetch_optional(&self.pool)
             .await
@@ -1107,7 +1114,7 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
             "INSERT INTO tasks (id, context_id, status_state, status_message, metadata, artifacts) \
              VALUES (?, ?, ?, ?, ?, ?)",
         );
-        sqlx::query(&insert_sql)
+        sqlx::query(insert_sql)
             .bind(&task.id)
             .bind(&task.context_id)
             .bind("submitted")
@@ -1143,7 +1150,7 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
             "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
              WHERE id = ?",
         );
-        let result = sqlx::query(&sql)
+        let result = sqlx::query(sql)
             .bind(state_str)
             .bind(status_message_json(message.as_ref()))
             .bind(task_id)
@@ -1167,7 +1174,7 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
     async fn exists(&self, id: &TaskId) -> Result<bool, A2AError> {
         let task_id = id.as_str();
         let sql = self.sql("SELECT id FROM tasks WHERE id = ?");
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sql)
             .bind(task_id)
             .fetch_optional(&self.pool)
             .await
@@ -1183,7 +1190,7 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
         // Get task from database
         let query_str = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?");
         let sql = self.sql(&query_str);
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sql)
             .bind(task_id)
             .fetch_optional(&self.pool)
             .await
@@ -1237,7 +1244,7 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
             "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
              WHERE id = ?",
         );
-        sqlx::query(&sql)
+        sqlx::query(sql)
             .bind(state_str(TaskState::Canceled))
             .bind(status_message_json(Some(&cancel_message)))
             .bind(task_id)
@@ -1260,7 +1267,7 @@ impl SqlxTaskStorage {
     /// Read the current stored version of a task, or `None` if it doesn't exist.
     async fn current_version(&self, task_id: &str) -> Result<Option<u64>, A2AError> {
         let sql = self.sql("SELECT version FROM tasks WHERE id = ?");
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sql)
             .bind(task_id)
             .fetch_optional(&self.pool)
             .await
@@ -1312,7 +1319,7 @@ impl AsyncTaskVersioning for SqlxTaskStorage {
             "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
              WHERE id = ? AND version = ?",
         );
-        let result = sqlx::query(&sql)
+        let result = sqlx::query(sql)
             .bind(state_str)
             .bind(status_message_json(message.as_ref()))
             .bind(task_id)
@@ -1345,7 +1352,7 @@ impl AsyncTaskArtifacts for SqlxTaskStorage {
     async fn put_artifact(&self, id: &TaskId, artifact: Artifact) -> Result<(), A2AError> {
         let task_id = id.as_str();
         let sql = self.sql("UPDATE tasks SET version = version + 1 WHERE id = ?");
-        let bumped = sqlx::query(&sql)
+        let bumped = sqlx::query(sql)
             .bind(task_id)
             .execute(&self.pool)
             .await
@@ -1373,7 +1380,7 @@ impl SqlxTaskStorage {
     async fn load_artifacts(&self, task_id: &str) -> Result<Vec<Artifact>, A2AError> {
         let sql =
             self.sql("SELECT body FROM task_artifacts WHERE task_id = ? ORDER BY seq, artifact_id");
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sql)
             .bind(task_id)
             .fetch_all(&self.pool)
             .await
@@ -1443,7 +1450,7 @@ impl AsyncTaskQuery for SqlxTaskStorage {
         // First, get total count with same filters
         let count_sql = format!("SELECT COUNT(*) as count FROM tasks{}", where_clause);
         let count_query = self.sql(&count_sql);
-        let mut count_q = sqlx::query(&count_query);
+        let mut count_q = sqlx::query(count_query);
 
         // Bind parameters for count query
         if let Some(ref context_id) = params.context_id {
@@ -1485,7 +1492,7 @@ impl AsyncTaskQuery for SqlxTaskStorage {
         );
         let main_query = self.sql(&main_sql);
 
-        let mut main_q = sqlx::query(&main_query);
+        let mut main_q = sqlx::query(main_query);
 
         // Bind parameters for main query
         if let Some(ref context_id) = params.context_id {
@@ -1568,8 +1575,8 @@ impl AsyncNotificationManager for SqlxTaskStorage {
              WHERE task_id = ? ORDER BY id LIMIT 1",
         );
         let row = match params.push_notification_config_id.as_ref() {
-            Some(config_id) => sqlx::query(&by_id).bind(&params.id).bind(config_id),
-            None => sqlx::query(&by_task).bind(&params.id),
+            Some(config_id) => sqlx::query(by_id).bind(&params.id).bind(config_id),
+            None => sqlx::query(by_task).bind(&params.id),
         }
         .fetch_optional(&self.pool)
         .await
@@ -1622,7 +1629,7 @@ impl AsyncNotificationManager for SqlxTaskStorage {
             "SELECT id, task_id, url, token, authentication FROM push_notification_configs \
              WHERE task_id = ?",
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sql)
             .bind(&params.id)
             .fetch_all(&self.pool)
             .await
@@ -1667,9 +1674,9 @@ impl AsyncNotificationManager for SqlxTaskStorage {
         let all_for_task = self.sql("DELETE FROM push_notification_configs WHERE task_id = ?");
         let one = self.sql("DELETE FROM push_notification_configs WHERE task_id = ? AND id = ?");
         let query = if params.push_notification_config_id.is_empty() {
-            sqlx::query(&all_for_task).bind(&params.id)
+            sqlx::query(all_for_task).bind(&params.id)
         } else {
-            sqlx::query(&one)
+            sqlx::query(one)
                 .bind(&params.id)
                 .bind(&params.push_notification_config_id)
         };
@@ -1762,7 +1769,7 @@ impl AsyncConversationStore for SqlxTaskStorage {
              FROM context_digests WHERE context_id = ? \
              ORDER BY covers_through_seq DESC LIMIT 1",
         );
-        let digest_row = sqlx::query(&digest_sql)
+        let digest_row = sqlx::query(digest_sql)
             .bind(context_id)
             .fetch_optional(&self.pool)
             .await
@@ -1818,7 +1825,7 @@ impl AsyncConversationStore for SqlxTaskStorage {
         };
         let query = self.sql(&query);
 
-        let rows = sqlx::query(&query)
+        let rows = sqlx::query(query)
             .bind(context_id)
             .bind(watermark)
             .fetch_all(&self.pool)
@@ -1860,7 +1867,7 @@ impl AsyncConversationStore for SqlxTaskStorage {
              (context_id, covers_through_seq, summary, replaced_messages, model) \
              VALUES (?, ?, ?, ?, ?)",
         );
-        sqlx::query(&sql)
+        sqlx::query(sql)
             .bind(context_id)
             .bind(digest.covers_through.get() as i64)
             .bind(&digest.summary)
@@ -1913,7 +1920,7 @@ impl AsyncContextStateStore for SqlxTaskStorage {
              WHERE (scope = 'context' AND scope_key = ?) \
                 OR (scope = 'user' AND scope_key = ?)",
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sql)
             .bind(context_id)
             .bind(caller)
             .fetch_all(&self.pool)
@@ -1991,7 +1998,7 @@ impl AsyncContextStateStore for SqlxTaskStorage {
 
         let read = self
             .sql("SELECT value FROM context_state WHERE scope = ? AND scope_key = ? AND name = ?");
-        let previous: Option<String> = sqlx::query(&read)
+        let previous: Option<String> = sqlx::query(read)
             .bind(scope)
             .bind(scope_key)
             .bind(key.name())
@@ -2042,7 +2049,7 @@ impl AsyncContextStateStore for SqlxTaskStorage {
 
         let sql =
             self.sql("DELETE FROM context_state WHERE scope = ? AND scope_key = ? AND name = ?");
-        let deleted = sqlx::query(&sql)
+        let deleted = sqlx::query(sql)
             .bind(scope)
             .bind(scope_key)
             .bind(key.name())
@@ -2093,7 +2100,7 @@ impl AsyncEventLog for SqlxTaskStorage {
             && let Some(cutoff) = id.checked_sub(capacity)
         {
             let sql = self.sql("DELETE FROM task_events WHERE task_id = ? AND id <= ?");
-            sqlx::query(&sql)
+            sqlx::query(sql)
                 .bind(task_id)
                 .bind(cutoff as i64)
                 .execute(&self.pool)
@@ -2113,7 +2120,7 @@ impl AsyncEventLog for SqlxTaskStorage {
         // remainder of the client's gap or a fragment of it, so it is read in
         // the same breath rather than inferred from the rows that come back.
         let sql = self.sql("SELECT MIN(id) AS oldest FROM task_events WHERE task_id = ?");
-        let oldest: Option<i64> = sqlx::query(&sql)
+        let oldest: Option<i64> = sqlx::query(sql)
             .bind(task_id)
             .fetch_one(&self.pool)
             .await
@@ -2126,7 +2133,7 @@ impl AsyncEventLog for SqlxTaskStorage {
             "SELECT id, kind, payload FROM task_events \
              WHERE task_id = ? AND id > ? ORDER BY id",
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sql)
             .bind(task_id)
             .bind(from as i64)
             .fetch_all(&self.pool)
@@ -2149,7 +2156,7 @@ impl AsyncEventLog for SqlxTaskStorage {
 
     async fn discard(&self, task_id: &str) -> Result<(), A2AError> {
         let sql = self.sql("DELETE FROM task_events WHERE task_id = ?");
-        sqlx::query(&sql)
+        sqlx::query(sql)
             .bind(task_id)
             .execute(&self.pool)
             .await
@@ -2291,7 +2298,7 @@ impl SqlxTaskStorage {
         let sql = self.sql(
             "DELETE FROM push_notification_configs              WHERE task_id IN (SELECT id FROM tasks WHERE context_id = ?)",
         );
-        sqlx::query(&sql)
+        sqlx::query(sql)
             .bind(context_id)
             .execute(&mut *tx)
             .await
@@ -2306,7 +2313,7 @@ impl SqlxTaskStorage {
         let sql = self.sql(
             "SELECT COUNT(*) AS count FROM task_history              WHERE message IS NOT NULL AND (context_id = ?              OR task_id IN (SELECT id FROM tasks WHERE context_id = ?))",
         );
-        let messages: i64 = sqlx::query(&sql)
+        let messages: i64 = sqlx::query(sql)
             .bind(context_id)
             .bind(context_id)
             .fetch_one(&mut *tx)
@@ -2320,7 +2327,7 @@ impl SqlxTaskStorage {
         let sql = self.sql(
             "DELETE FROM task_history WHERE context_id = ?              OR task_id IN (SELECT id FROM tasks WHERE context_id = ?)",
         );
-        sqlx::query(&sql)
+        sqlx::query(sql)
             .bind(context_id)
             .bind(context_id)
             .execute(&mut *tx)
@@ -2332,7 +2339,7 @@ impl SqlxTaskStorage {
         let sql = self.sql(
             "DELETE FROM task_events              WHERE task_id IN (SELECT id FROM tasks WHERE context_id = ?)",
         );
-        sqlx::query(&sql)
+        sqlx::query(sql)
             .bind(context_id)
             .execute(&mut *tx)
             .await
@@ -2341,35 +2348,35 @@ impl SqlxTaskStorage {
         let sql = self.sql(
             "DELETE FROM task_artifacts WHERE task_id IN (SELECT id FROM tasks WHERE context_id = ?)",
         );
-        sqlx::query(&sql)
+        sqlx::query(sql)
             .bind(context_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| fail("artifacts", e))?;
 
         let sql = self.sql("DELETE FROM tasks WHERE context_id = ?");
-        let tasks = sqlx::query(&sql)
+        let tasks = sqlx::query(sql)
             .bind(context_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| fail("tasks", e))?;
 
         let sql = self.sql("DELETE FROM context_digests WHERE context_id = ?");
-        let digests = sqlx::query(&sql)
+        let digests = sqlx::query(sql)
             .bind(context_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| fail("digests", e))?;
 
         let sql = self.sql("DELETE FROM context_state WHERE scope = 'context' AND scope_key = ?");
-        let state_keys = sqlx::query(&sql)
+        let state_keys = sqlx::query(sql)
             .bind(context_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| fail("state", e))?;
 
         let sql = self.sql("DELETE FROM contexts WHERE id = ?");
-        sqlx::query(&sql)
+        sqlx::query(sql)
             .bind(context_id)
             .execute(&mut *tx)
             .await
@@ -2399,7 +2406,7 @@ impl SqlxTaskStorage {
     /// Delete every `user:`-scoped key one principal holds, returning how many.
     async fn delete_user_state(&self, principal: &str) -> Result<u64, A2AError> {
         let sql = self.sql("DELETE FROM context_state WHERE scope = 'user' AND scope_key = ?");
-        let deleted = sqlx::query(&sql)
+        let deleted = sqlx::query(sql)
             .bind(principal)
             .execute(&self.pool)
             .await
@@ -2688,7 +2695,7 @@ mod tests {
         let long_ago = storage
             .dialect
             .format_timestamp(chrono::Utc::now() - chrono::TimeDelta::days(7));
-        sqlx::query(&sql)
+        sqlx::query(sql)
             .bind(long_ago)
             .bind(principal)
             .execute(&storage.pool)
