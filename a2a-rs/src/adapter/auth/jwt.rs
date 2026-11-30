@@ -46,17 +46,23 @@ pub struct JwtAuthenticator {
 
 #[cfg(feature = "auth")]
 impl JwtAuthenticator {
-    /// Create a new JWT authenticator with a secret
-    pub fn new_with_secret(secret: &[u8]) -> Self {
-        Self {
-            decoding_key: DecodingKey::from_secret(secret),
+    /// Create a new JWT authenticator with an HS256 secret.
+    ///
+    /// An empty secret is refused: every token signed with it would verify,
+    /// so it is a misconfiguration rather than a key.
+    pub fn new_with_secret(secret: &[u8]) -> Result<Self, A2AError> {
+        let decoding_key = DecodingKey::from_secret(secret)
+            .map_err(|e| A2AError::Internal(format!("Invalid HMAC secret: {}", e)))?;
+
+        Ok(Self {
+            decoding_key,
             validation: Validation::new(Algorithm::HS256),
             scheme: SecurityScheme::http(
                 "bearer".to_string(),
                 Some("JWT".to_string()),
                 Some("JWT Bearer token authentication".to_string()),
             ),
-        }
+        })
     }
 
     /// Create a new JWT authenticator with an RSA public key
@@ -204,7 +210,74 @@ pub struct JwtAuthenticator;
 
 #[cfg(not(feature = "auth"))]
 impl JwtAuthenticator {
-    pub fn new_with_secret(_secret: &[u8]) -> Self {
+    pub fn new_with_secret(_secret: &[u8]) -> Result<Self, A2AError> {
         compile_error!("JWT authentication requires the 'auth' feature");
+    }
+}
+
+#[cfg(all(test, feature = "auth"))]
+mod tests {
+    use super::*;
+    use jsonwebtoken::{EncodingKey, Header, encode};
+
+    const SECRET: &[u8] = b"a-secret-long-enough-for-hs256-to-be-honest";
+
+    fn token(secret: &[u8], exp_offset: i64) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let claims = Claims {
+            sub: "agent-7".to_string(),
+            exp: now + exp_offset,
+            iat: now,
+            iss: Some("tests".to_string()),
+            aud: None,
+            additional: HashMap::new(),
+        };
+        encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(secret).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn bearer(token: String) -> AuthContext {
+        AuthContext::new("bearer".to_string(), token)
+    }
+
+    #[tokio::test]
+    async fn a_token_signed_with_the_secret_names_its_subject() {
+        let auth = JwtAuthenticator::new_with_secret(SECRET).unwrap();
+        let principal = auth
+            .authenticate(&bearer(token(SECRET, 300)))
+            .await
+            .unwrap();
+        assert_eq!(principal.id, "agent-7");
+        assert_eq!(
+            principal.attributes.get("issuer").map(String::as_str),
+            Some("tests")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_signed_with_another_secret_is_refused() {
+        let auth = JwtAuthenticator::new_with_secret(SECRET).unwrap();
+        let forged = token(b"some-other-secret-of-a-decent-length", 300);
+        assert!(auth.authenticate(&bearer(forged)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_is_refused() {
+        let auth = JwtAuthenticator::new_with_secret(SECRET).unwrap();
+        // Past the default 60-second leeway.
+        assert!(
+            auth.authenticate(&bearer(token(SECRET, -600)))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_empty_secret_is_refused() {
+        assert!(JwtAuthenticator::new_with_secret(b"").is_err());
     }
 }

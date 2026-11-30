@@ -43,7 +43,7 @@ reqwest = { workspace = true, features = ["json", "stream", "form"], optional = 
 axum = { version = "0.8", optional = true }
 
 # Authentication - optional
-jsonwebtoken = { version = "9.3", optional = true }
+jsonwebtoken = { version = "12", optional = true, features = ["aws_lc_rs"] }
 # Without their `reqwest` feature: it pins reqwest 0.12, and the workspace is
 # on 0.13. The HTTP calls they make go through `auth::oauth2::oauth_http`, a
 # closure over the workspace's reqwest that implements their `AsyncHttpClient`,
