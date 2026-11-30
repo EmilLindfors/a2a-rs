@@ -7,8 +7,9 @@ use a2a_rs::{
     adapter::SimpleAgentInfo,
     domain::{AgentSkill, Message, Part, Task, TaskState},
 };
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use serde_json::{self};
+use std::hint::black_box;
 
 /// Benchmark message serialization performance
 fn bench_message_serialization(c: &mut Criterion) {
