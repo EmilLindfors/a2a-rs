@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1](https://github.com/EmilLindfors/a2a-rs/compare/a2a-web-client-v0.8.0...a2a-web-client-v0.8.1) - 2026-12-02
+
+### Other
+
+- Updated the following local packages: a2a-rs
+
 ## [0.8.0](https://github.com/EmilLindfors/a2a-rs/compare/a2a-web-client-v0.7.3...a2a-web-client-v0.8.0) - 2026-09-23
 
 ### Fixed

@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to this project will be documented in this file.
+## [0.8.1](https://github.com/EmilLindfors/a2a-rs/compare/a2a-llm-v0.8.0...a2a-llm-v0.8.1) - 2026-12-02
+
+### Other
+
+- *(deps)* Base64 0.23, bon 3, webpki-roots 1.0, criterion 0.8
+
 ## [0.8.0](https://github.com/EmilLindfors/a2a-rs/compare/a2a-llm-v0.7.2...a2a-llm-v0.8.0) - 2026-10-20
 
 ### Added

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/EmilLindfors/a2a-rs/compare/a2a-rs-v0.10.5...a2a-rs-v0.11.0) - 2026-12-02
+
+### Fixed
+
+- *(a2a-rs)* SQL storage on sqlx 0.9
+- *(a2a-rs)* JWT on jsonwebtoken 12
+
+### Other
+
+- *(deps)* Base64 0.23, bon 3, webpki-roots 1.0, criterion 0.8
+
 ## [0.10.5](https://github.com/EmilLindfors/a2a-rs/compare/a2a-rs-v0.10.4...a2a-rs-v0.10.5) - 2026-10-20
 
 ### Fixed
