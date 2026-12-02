@@ -174,6 +174,14 @@ they were written with. Released sections below are untouched.
 
 ### Changed
 
+- **BREAKING — SQL storage on sqlx 0.9 (`a2a-rs`, `sqlx-storage`)**: `sqlx` moves from 0.8 to 0.9. A consumer that names sqlx types alongside `SqlxTaskStorage` has to move with it. TLS is unchanged: 0.8's `runtime-tokio-rustls` is `runtime-tokio` plus `tls-rustls` (ring, webpki roots) in 0.9. sqlx 0.9 refuses SQL it cannot see is a literal unless it is wrapped in `AssertSqlSafe`, so `SqlxTaskStorage` asserts it once, where every query already passes for its placeholder rewrite, on the rule that a query is built only from literals, the dialect's fragments and integers, with every caller-supplied value bound. Migrations an application passes to `SqlxStorageBuilder::migrations` are asserted as the code they are. Both backends' suites pass, PostgreSQL 16 included.
+
+- **Dependencies brought to their latest majors**: base64 0.23, bon 3, webpki-roots 1.0 (`a2a-rs`, `a2a-llm`, `a2a-mcp`), with no source changes needed; criterion 0.8 for the benches. `proptest-derive` is removed from `a2a-rs`'s dev-dependencies, as nothing used it. base64 0.22 stays in the tree as a dependency of `buffa`, `connectrpc` and rmcp.
+
+- **BREAKING — JWT on jsonwebtoken 12 (`a2a-rs`, `auth`)**: `jsonwebtoken` moves from 9.3 to 12, with the `aws_lc_rs` backend (the provider reqwest's rustls already brings, so no second crypto stack). `JwtAuthenticator::with_validation` takes jsonwebtoken 12's `Validation`, and `JwtAuthenticator::new_with_secret` returns `Result<Self, A2AError>`, like `new_with_rsa_pem`: jsonwebtoken now refuses an empty HMAC secret, which would have verified any token signed with it. The range also brings rejection of unknown critical header extensions and stricter `sub`/`iss`/`aud` typing.
+
+- **`a2a-mcp` builds against rmcp 3.12 (`a2a-mcp`)**: the requirement moves from `3.5` to `3.12`, so a consumer gets the 3.6–3.11 hardening too (a bounded stdio line buffer, bounded Streamable HTTP responses, unadvertised capability methods refused). The range has one behaviour change the bridge meets: since rmcp 3.6 a server refuses to send a server-to-client request (`create_elicitation` among them) to a client at MCP 2026-07-28, which removed them in favour of `InputRequiredResult`. So `ElicitationRouter` only routes questions on a legacy (`initialize`) session, which is what `ProgressClientHandler` opens with `serve()`; a discover session gets the server's `InputRequiredResult`, which the bridge already handles. On the other side, `AgentToMcpBridge` asking a 2026-07-28 client for an `InputRequired` answer now fails the elicitation and returns the task suspended with its id, as it does for a client without the capability.
+
 - **OpenRouter's default model is `openai/gpt-6-luna` (`a2a-llm`)**: it
   was `z-ai/glm-4.6`. A config or environment that names no model runs it
   without thinking and sends a request that thinks to `openai/gpt-6.1-sol`,

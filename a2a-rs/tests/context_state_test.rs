@@ -291,7 +291,8 @@ async fn postgres(
         format!("DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)"),
         format!("CREATE DATABASE \"{database}\""),
     ] {
-        sqlx::raw_sql(&statement)
+        // The database name is this file's own test-case name.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(statement.as_str()))
             .execute(&admin)
             .await
             .unwrap_or_else(|e| panic!("{statement}: {e}"));

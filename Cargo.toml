@@ -51,5 +51,5 @@ futures = "0.3"
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls",
 ] }
-bon = "2.3"
+bon = "3.10"
 tokio = "1.32"
