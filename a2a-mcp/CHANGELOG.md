@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.4](https://github.com/EmilLindfors/a2a-rs/compare/a2a-mcp-v0.11.3...a2a-mcp-v0.11.4) - 2026-12-02
+
+### Fixed
+
+- *(a2a-mcp)* Build against rmcp 3.12
+
+### Other
+
+- *(deps)* Base64 0.23, bon 3, webpki-roots 1.0, criterion 0.8
+
 ## [0.11.3](https://github.com/EmilLindfors/a2a-rs/compare/a2a-mcp-v0.11.2...a2a-mcp-v0.11.3) - 2026-10-20
 
 ### Other
