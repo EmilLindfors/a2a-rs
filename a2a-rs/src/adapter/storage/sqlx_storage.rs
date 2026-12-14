@@ -35,15 +35,17 @@ use crate::adapter::business::push_notification::NoopPushNotificationSender;
 
 #[cfg(feature = "sqlx-storage")]
 use crate::domain::{
-    A2AError, Artifact, ContextId, ContextState, Conversation, Digest, Message, ReadRefresh,
-    Remembered, RetentionPolicy, Seq, SequencedMessage, StateKey, StateScope, Swept, Task, TaskId,
-    TaskPushNotificationConfig, TaskState, TaskStateExt, TaskStatus, VersionedTask,
+    A2AError, Access, Artifact, Caller, ContextClaim, ContextId, ContextState, Conversation,
+    Digest, Message, ReadRefresh, Remembered, RetentionPolicy, Seq, SequencedMessage, StateKey,
+    StateScope, Swept, Task, TaskId, TaskPushNotificationConfig, TaskState, TaskStateExt,
+    TaskStatus, VersionedTask,
 };
 #[cfg(feature = "sqlx-storage")]
 use crate::port::{
-    AsyncContextStateStore, AsyncConversationStore, AsyncEventLog, AsyncNotificationManager,
-    AsyncPushNotifier, AsyncRetention, AsyncTaskArtifacts, AsyncTaskLifecycle, AsyncTaskQuery,
-    AsyncTaskVersioning, Replay, SeqEvent, UpdateEvent, context_state::scope_key,
+    AsyncContextOwnership, AsyncContextStateStore, AsyncConversationStore, AsyncEventLog,
+    AsyncNotificationManager, AsyncPushNotifier, AsyncRetention, AsyncTaskArtifacts,
+    AsyncTaskLifecycle, AsyncTaskQuery, AsyncTaskVersioning, Replay, SeqEvent, UpdateEvent,
+    context_state::scope_key,
 };
 
 #[cfg(feature = "sqlx-storage")]
@@ -147,26 +149,32 @@ const CLAIM_CACHE_CAPACITY: usize = 1024;
 
 /// The settled ownership answers this process has already read back.
 ///
-/// A cache of an authorization input needs an argument, and this is it: the
-/// value cached cannot change. `contexts.owner` is written once, by the claim,
-/// and never reassigned — `Open` stays open and `Owner(x)` stays `x`. So a hit
-/// is not a second opinion about who owns a context, it is the same answer read
-/// less often.
+/// A cache of an authorization input needs an argument, and this is it: no
+/// caller can change the value cached. A claim is written once, by the first
+/// caller that is not the agent, and a caller never reassigns it — `Open`
+/// stays open and `Owner(x)` stays `x`. So a hit is not a second opinion about
+/// who owns a context, it is the same answer read less often.
 ///
-/// What *can* happen to a row is deletion, by a retention sweep, after which a
-/// different principal may claim the id afresh. Three things bound that:
+/// Two things *can* change a row. A retention sweep deletes it, after which a
+/// different principal may claim the id afresh; and the agent may close an
+/// `Open` context with [`AsyncContextOwnership::claim_context`]. Four things
+/// bound those:
 ///
-/// - Only settled answers go in. The absent row — the one case a caller has to
-///   act on by writing — is never cached, so the claiming path is unchanged.
-/// - This store evicts what it deletes, so a sweep it runs itself cannot leave
-///   a stale entry behind.
-/// - A sweep run by *another* replica cannot, which is what the TTL is for. The
-///   window it leaves needs that replica to sweep a context idle for days, a
-///   different principal to re-claim the same id, and this replica to serve a
-///   request against it — all within a few seconds.
+/// - Only settled answers go in. The absent row and the agent's unclaimed one
+///   — the cases a caller has to act on by writing — are never cached, so the
+///   claiming path is unchanged.
+/// - This store evicts what it deletes or re-claims, so a sweep or a claim it
+///   runs itself cannot leave a stale entry behind.
+/// - A sweep or claim run by *another* replica cannot, which is what the TTL
+///   is for. The window a sweep leaves needs that replica to sweep a context
+///   idle for days, a different principal to re-claim the same id, and this
+///   replica to serve a request against it — all within a few seconds.
+/// - A claim only ever narrows `Open` to one owner, so the window it leaves is
+///   a context staying open a few seconds longer here than on the replica that
+///   closed it — which is what it was until then everywhere.
 ///
 /// Storing the claim rather than the verdict is what keeps one entry from
-/// admitting the wrong caller: [`ContextClaim::verdict`] still runs per request.
+/// admitting the wrong caller: [`ContextClaim::access`] still runs per request.
 #[cfg(feature = "sqlx-storage")]
 struct ClaimCache {
     /// Cleared whole at [`CLAIM_CACHE_CAPACITY`] rather than evicted one at a
@@ -396,32 +404,20 @@ impl SqlxStorageBuilder {
     }
 }
 
-/// What the `contexts` row says about who may read a conversation.
-///
-/// The absence of a row is a third answer and is spelled `Option<ContextClaim>`
-/// rather than a variant here: it is the one case the caller has to *act* on by
-/// writing, and folding it in would let a call site treat "nothing holds this
-/// yet" as a decision that had been made.
+/// What `contexts.owner` holds for a claim: the principal, or NULL for a
+/// context nobody owns.
 #[cfg(feature = "sqlx-storage")]
-#[derive(Clone)]
-enum ContextClaim {
-    /// A row with no owner — an agent running without an authenticator. Open to
-    /// anyone.
-    Open,
-    /// Claimed by this principal on the first write, and never reassigned.
-    Owner(String),
+fn claim_owner(claim: &ContextClaim) -> Option<&str> {
+    match claim {
+        ContextClaim::Owner(owner) => Some(owner),
+        ContextClaim::Open | ContextClaim::Unclaimed => None,
+    }
 }
 
 #[cfg(feature = "sqlx-storage")]
-impl ContextClaim {
-    fn verdict(&self, context_id: &str, caller: Option<&str>) -> Result<(), A2AError> {
-        match self {
-            Self::Open => Ok(()),
-            Self::Owner(owner) if Some(owner.as_str()) == caller => Ok(()),
-            Self::Owner(_) => Err(A2AError::ContextAccessDenied {
-                context_id: context_id.to_string(),
-            }),
-        }
+fn context_access_denied(context_id: &str) -> A2AError {
+    A2AError::ContextAccessDenied {
+        context_id: context_id.to_string(),
     }
 }
 
@@ -955,41 +951,81 @@ impl SqlxTaskStorage {
     /// Claim `context_id` for `caller` if nobody holds it, then refuse a caller
     /// that is not the holder.
     ///
-    /// Ownership is first-write and never changes afterwards, so an existing
-    /// row is the whole answer and only its absence needs a write. That is why
-    /// the read comes first: every turn after the one that opened a context
-    /// settles this in a single statement, on a path a handler takes twice a
-    /// turn (the conversation and the state bag).
-    ///
-    /// An unowned context — one claimed with no principal, which is what an
-    /// agent running without an authenticator produces — stays readable by
-    /// anyone.
+    /// A claim, once made, is never reassigned by a caller, so an existing
+    /// claimed row is the whole answer and only its absence — or a row the
+    /// agent opened without claiming — needs a write. That is why the read
+    /// comes first: every turn after the one that claimed a context settles
+    /// this in a single statement, on a path a handler takes twice a turn (the
+    /// conversation and the state bag). The rule itself is
+    /// [`ContextClaim::access`], shared with the in-memory adapter.
     async fn claim_or_check_context(
         &self,
         context_id: &str,
-        caller: Option<&str>,
+        caller: Caller<'_>,
     ) -> Result<(), A2AError> {
-        if let Some(claim) = self.read_claim(context_id).await? {
-            return claim.verdict(context_id, caller);
-        }
+        let claim = match ContextClaim::access(self.read_claim(context_id).await?.as_ref(), caller)
+        {
+            Access::Admit => return Ok(()),
+            Access::Deny => return Err(context_access_denied(context_id)),
+            // The agent's row: one a digest can refer to and retention can
+            // measure from, owned by nobody. A conflict is ignored, so the agent
+            // arriving second leaves whatever claim is there alone.
+            Access::Register => {
+                return self
+                    .insert_context(context_id, &ContextClaim::Unclaimed)
+                    .await;
+            }
+            Access::Claim(claim) => claim,
+        };
 
-        // Nothing holds it. The insert ignores a conflict, so a caller arriving
-        // second cannot take a context over.
+        // Nothing claims it. Both statements leave a claim already made alone:
+        // the insert ignores a conflict, and the update only takes a row the
+        // agent opened. Both run because either can be the one that applies —
+        // the agent may open the context between this caller's read and its
+        // insert.
+        self.insert_context(context_id, &claim).await?;
+        sqlx::query(
+            self.sql("UPDATE contexts SET owner = ?, claimed = 1 WHERE id = ? AND claimed = 0"),
+        )
+        .bind(claim_owner(&claim))
+        .bind(context_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| A2AError::DatabaseError(format!("Failed to claim context: {}", e)))?;
+
+        // Read back rather than assuming the write was ours: two callers can
+        // claim one context in the same instant, and the loser has to be
+        // refused. `rows_affected` would settle it without this statement, and
+        // would rest an access decision on how each driver counts an ignored
+        // insert.
+        match self.read_claim(context_id).await? {
+            Some(landed) => match ContextClaim::access(Some(&landed), caller) {
+                Access::Admit => Ok(()),
+                // Still unclaimed after the update means somebody deleted and
+                // reopened the row in between; refusing is the answer that
+                // cannot hand a context to the wrong caller.
+                Access::Deny | Access::Register | Access::Claim(_) => {
+                    Err(context_access_denied(context_id))
+                }
+            },
+            None => Ok(()),
+        }
+    }
+
+    /// Insert a `contexts` row carrying `claim`, unless one is already there.
+    async fn insert_context(&self, context_id: &str, claim: &ContextClaim) -> Result<(), A2AError> {
+        let claimed: i64 = match claim {
+            ContextClaim::Unclaimed => 0,
+            ContextClaim::Open | ContextClaim::Owner(_) => 1,
+        };
         sqlx::query(self.dialect.insert_context_if_absent())
             .bind(context_id)
-            .bind(caller)
+            .bind(claim_owner(claim))
+            .bind(claimed)
             .execute(&self.pool)
             .await
             .map_err(|e| A2AError::DatabaseError(format!("Failed to register context: {}", e)))?;
-
-        // Read back rather than assuming the insert was ours: two callers can
-        // open one context in the same instant, and the loser has to be refused.
-        // `rows_affected` would settle it without this statement, and would rest
-        // an access decision on how each driver counts an ignored insert.
-        match self.read_claim(context_id).await? {
-            Some(claim) => claim.verdict(context_id, caller),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// Read the claim on a context, or `None` if it has no row yet.
@@ -997,15 +1033,16 @@ impl SqlxTaskStorage {
     /// The one place the [`ClaimCache`] is consulted, which is what keeps it out
     /// of the claiming path's structure: `claim_or_check_context` still reads
     /// before it writes and still reads back afterwards rather than trusting
-    /// `rows_affected`, and the read-back is what puts a newly opened context in
-    /// the cache. Only a settled answer is cached — `None` here means the caller
-    /// has to write, and a decision nobody has made yet is not one to remember.
+    /// `rows_affected`, and the read-back is what puts a newly claimed context
+    /// in the cache. Only a settled answer is cached — `None` and
+    /// [`ContextClaim::Unclaimed`] both mean the next caller has to write, and
+    /// a decision nobody has made yet is not one to remember.
     async fn read_claim(&self, context_id: &str) -> Result<Option<ContextClaim>, A2AError> {
         if let Some(claim) = self.claim_cache.as_ref().and_then(|c| c.get(context_id)) {
             return Ok(Some(claim));
         }
 
-        let sql = self.sql("SELECT owner FROM contexts WHERE id = ?");
+        let sql = self.sql("SELECT owner, claimed FROM contexts WHERE id = ?");
         let row = sqlx::query(sql)
             .bind(context_id)
             .fetch_optional(&self.pool)
@@ -1018,10 +1055,14 @@ impl SqlxTaskStorage {
         let owner: Option<String> = row
             .try_get("owner")
             .map_err(|e| A2AError::DatabaseError(format!("Failed to get context owner: {}", e)))?;
+        let claimed: i64 = row.try_get("claimed").map_err(|e| {
+            A2AError::DatabaseError(format!("Failed to get context claimed flag: {}", e))
+        })?;
 
-        let claim = match owner {
-            Some(owner) => ContextClaim::Owner(owner),
-            None => ContextClaim::Open,
+        let claim = match (claimed, owner) {
+            (0, _) => return Ok(Some(ContextClaim::Unclaimed)),
+            (_, Some(owner)) => ContextClaim::Owner(owner),
+            (_, None) => ContextClaim::Open,
         };
         if let Some(cache) = self.claim_cache.as_ref() {
             cache.insert(context_id, &claim);
@@ -1747,11 +1788,45 @@ impl Clone for SqlxTaskStorage {
 
 #[cfg(feature = "sqlx-storage")]
 #[async_trait]
+impl AsyncContextOwnership for SqlxTaskStorage {
+    async fn claim_context(&self, context_id: &ContextId, principal: &str) -> Result<(), A2AError> {
+        let context_id = context_id.as_str();
+        let claim = ContextClaim::Owner(principal.to_string());
+
+        // Insert, or take a row nobody owns — the agent's unclaimed one, or an
+        // open one. A row another principal owns is left alone by both, and
+        // the read-back refuses it.
+        self.insert_context(context_id, &claim).await?;
+        sqlx::query(
+            self.sql("UPDATE contexts SET owner = ?, claimed = 1 WHERE id = ? AND owner IS NULL"),
+        )
+        .bind(principal)
+        .bind(context_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| A2AError::DatabaseError(format!("Failed to claim context: {}", e)))?;
+
+        // The update may have closed an `Open` context this store had cached.
+        if let Some(cache) = self.claim_cache.as_ref() {
+            cache.forget(context_id);
+        }
+        match self.read_claim(context_id).await? {
+            Some(ContextClaim::Owner(owner)) if owner == principal => Ok(()),
+            // Swept between the write and the read: nothing owns it, and the
+            // next turn claims it again.
+            None => Ok(()),
+            Some(_) => Err(context_access_denied(context_id)),
+        }
+    }
+}
+
+#[cfg(feature = "sqlx-storage")]
+#[async_trait]
 impl AsyncConversationStore for SqlxTaskStorage {
     async fn load(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         limit: Option<u32>,
     ) -> Result<Conversation, A2AError> {
         let context_id = context_id.as_str();
@@ -1856,7 +1931,7 @@ impl AsyncConversationStore for SqlxTaskStorage {
     async fn compact(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         digest: Digest,
     ) -> Result<(), A2AError> {
         let context_id = context_id.as_str();
@@ -1903,7 +1978,7 @@ impl AsyncContextStateStore for SqlxTaskStorage {
     async fn load_state(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
     ) -> Result<ContextState, A2AError> {
         let context_id = context_id.as_str();
         // The same claim-then-check the conversation gets: a context id that
@@ -1911,10 +1986,10 @@ impl AsyncContextStateStore for SqlxTaskStorage {
         // is reached on the same turn as `load`.
         self.claim_or_check_context(context_id, caller).await?;
 
-        // Both scopes in one round trip. With no principal the second parameter
-        // binds NULL, and `scope_key = NULL` matches nothing — which is the
-        // right answer, since a `user:` key cannot have been written without
-        // one.
+        // Both scopes in one round trip. With no principal — an anonymous
+        // caller, or the agent's own turn — the second parameter binds NULL,
+        // and `scope_key = NULL` matches nothing. That is the right answer,
+        // since a `user:` key cannot have been written without one.
         let sql = self.sql(
             "SELECT scope, name, value FROM context_state \
              WHERE (scope = 'context' AND scope_key = ?) \
@@ -1922,7 +1997,7 @@ impl AsyncContextStateStore for SqlxTaskStorage {
         );
         let rows = sqlx::query(sql)
             .bind(context_id)
-            .bind(caller)
+            .bind(caller.principal())
             .fetch_all(&self.pool)
             .await
             .map_err(|e| A2AError::DatabaseError(format!("Failed to load context state: {}", e)))?;
@@ -1960,7 +2035,7 @@ impl AsyncContextStateStore for SqlxTaskStorage {
             }
         }
 
-        if let Some(caller) = caller {
+        if let Some(caller) = caller.principal() {
             self.refresh_user_state(caller).await?;
         }
         Ok(state)
@@ -1969,7 +2044,7 @@ impl AsyncContextStateStore for SqlxTaskStorage {
     async fn remember(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         key: &StateKey,
         value: &str,
     ) -> Result<Remembered, A2AError> {
@@ -2034,7 +2109,7 @@ impl AsyncContextStateStore for SqlxTaskStorage {
     async fn forget(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         key: &StateKey,
     ) -> Result<bool, A2AError> {
         let context_id = context_id.as_str();
@@ -2592,7 +2667,10 @@ mod tests {
             .unwrap();
 
         let context = cid("ctx-cached");
-        storage.load_state(&context, Some("alice")).await.unwrap();
+        storage
+            .load_state(&context, Caller::Principal("alice"))
+            .await
+            .unwrap();
 
         sqlx::raw_sql("UPDATE contexts SET owner = 'bob' WHERE id = 'ctx-cached'")
             .execute(&storage.pool)
@@ -2600,7 +2678,7 @@ mod tests {
             .unwrap();
 
         storage
-            .load_state(&context, Some("alice"))
+            .load_state(&context, Caller::Principal("alice"))
             .await
             .expect("the claim alice opened is still the cached one");
 
@@ -2616,11 +2694,79 @@ mod tests {
             .unwrap();
         assert!(
             matches!(
-                uncached.load_state(&context, Some("alice")).await,
+                uncached
+                    .load_state(&context, Caller::Principal("alice"))
+                    .await,
                 Err(A2AError::ContextAccessDenied { .. })
             ),
             "a store that reads every time sees the row as it now is"
         );
+    }
+
+    /// A database from before migration 009 has no `claimed` column, and every
+    /// row in it was written by a claim. Reopened, an unowned row must still be
+    /// open and an owned one still owned — the agent is admitted to both, and
+    /// claiming the open one is how it is closed.
+    #[tokio::test]
+    async fn rows_from_before_the_claimed_column_keep_their_meaning() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}?mode=rwc", dir.path().join("a2a.db").display());
+        let open = |url: String| async move {
+            SqlxTaskStorage::builder(url)
+                .max_connections(1)
+                .connect()
+                .await
+                .unwrap()
+        };
+
+        // Wind the schema back to 008 and write what an older build wrote.
+        let storage = open(url.clone()).await;
+        sqlx::raw_sql(
+            "ALTER TABLE contexts DROP COLUMN claimed; \
+             INSERT INTO contexts (id, owner) VALUES ('legacy-open', NULL); \
+             INSERT INTO contexts (id, owner) VALUES ('legacy-owned', 'alice');",
+        )
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+        drop(storage);
+
+        let storage = open(url.clone()).await;
+        let (legacy_open, legacy_owned) = (cid("legacy-open"), cid("legacy-owned"));
+        for caller in [Caller::Anonymous, Caller::Principal("bob"), Caller::Agent] {
+            storage.load_state(&legacy_open, caller).await.unwrap();
+        }
+        storage
+            .load_state(&legacy_owned, Caller::Principal("alice"))
+            .await
+            .unwrap();
+        storage
+            .load_state(&legacy_owned, Caller::Agent)
+            .await
+            .unwrap();
+        assert!(matches!(
+            storage
+                .load_state(&legacy_owned, Caller::Principal("bob"))
+                .await,
+            Err(A2AError::ContextAccessDenied { .. })
+        ));
+
+        storage.claim_context(&legacy_open, "bridge").await.unwrap();
+        assert!(matches!(
+            storage
+                .load_state(&legacy_open, Caller::Principal("bob"))
+                .await,
+            Err(A2AError::ContextAccessDenied { .. })
+        ));
+        drop(storage);
+
+        // And a database that already has the column opens again: SQLite
+        // cannot add it idempotently, so 009 re-runs into a duplicate column.
+        let storage = open(url).await;
+        storage
+            .load_state(&legacy_open, Caller::Principal("bridge"))
+            .await
+            .unwrap();
     }
 
     /// The other half of `ReadRefresh`, which needs a bag older than the window
@@ -2645,12 +2791,15 @@ mod tests {
         let context = cid("ctx-refresh");
         let name = StateKey::scoped(StateScope::User, "name").unwrap();
         storage
-            .remember(&context, Some("alice"), &name, "Emil")
+            .remember(&context, Caller::Principal("alice"), &name, "Emil")
             .await
             .unwrap();
         age_the_bag(&storage, "alice").await;
 
-        storage.load_state(&context, Some("alice")).await.unwrap();
+        storage
+            .load_state(&context, Caller::Principal("alice"))
+            .await
+            .unwrap();
 
         let policy = RetentionPolicy::keep_everything().delete_user_state_idle_for(day);
         let swept = storage.sweep(&policy, chrono::Utc::now()).await.unwrap();
@@ -2675,12 +2824,15 @@ mod tests {
         let context = cid("ctx-no-refresh");
         let name = StateKey::scoped(StateScope::User, "name").unwrap();
         storage
-            .remember(&context, Some("alice"), &name, "Emil")
+            .remember(&context, Caller::Principal("alice"), &name, "Emil")
             .await
             .unwrap();
         age_the_bag(&storage, "alice").await;
 
-        storage.load_state(&context, Some("alice")).await.unwrap();
+        storage
+            .load_state(&context, Caller::Principal("alice"))
+            .await
+            .unwrap();
 
         let policy = RetentionPolicy::keep_everything().delete_user_state_idle_for(day);
         let swept = storage.sweep(&policy, chrono::Utc::now()).await.unwrap();
@@ -2717,7 +2869,10 @@ mod tests {
             .unwrap();
 
         let context = cid("ctx-swept");
-        storage.load_state(&context, Some("alice")).await.unwrap();
+        storage
+            .load_state(&context, Caller::Principal("alice"))
+            .await
+            .unwrap();
 
         let policy =
             RetentionPolicy::keep_everything().delete_contexts_idle_for(Duration::from_secs(60));
@@ -2728,7 +2883,7 @@ mod tests {
         assert_eq!(swept.contexts, 1);
 
         storage
-            .load_state(&context, Some("bob"))
+            .load_state(&context, Caller::Principal("bob"))
             .await
             .expect("nobody holds a context that was swept");
     }

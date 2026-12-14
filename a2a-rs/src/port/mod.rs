@@ -15,11 +15,13 @@
 //!   - `conversation_store`: Durable conversation memory for a context
 //!   - `context_state`: The facts an agent keeps about a context, apart from
 //!     the transcript
+//!   - `context_ownership`: The agent claiming a context for a principal
 //!   - `request_context`: Who is calling, carried from the transport inward
 
 // Business capability ports (focused domain interfaces)
 pub mod authenticator;
 pub mod client;
+pub mod context_ownership;
 pub mod context_state;
 pub mod conversation_store;
 pub mod event_log;
@@ -36,6 +38,7 @@ pub use authenticator::{
     AuthContext, AuthContextExtractor, AuthPrincipal, Authenticator, CompositeAuthenticator,
 };
 pub use client::{StreamEvent, StreamItem, Transport};
+pub use context_ownership::AsyncContextOwnership;
 pub use context_state::{AsyncContextStateStore, NoContextState};
 pub use conversation_store::{
     AsyncConversationStore, AsyncConversationStoreExt, NoConversationMemory,

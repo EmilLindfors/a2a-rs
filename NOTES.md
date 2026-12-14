@@ -471,6 +471,51 @@ Bounded at 1024 contexts and cleared whole when it fills. A miss costs one
 `SELECT`; that is not worth an LRU, and certainly not the dependency one would
 arrive with.
 
+**The agent is a caller of its own, not the absence of one.** (2026-12-14)
+
+The stores took `caller: Option<&str>`, and an agent's own turns — a watch
+firing, a background job waking it — passed `None`, because they serve nobody.
+`None` already meant "this agent authenticates nobody", and the ownership rule
+is right for that and wrong for the agent: a context a principal claimed first
+refused the agent's turns, and one the agent opened first was `Open` for good,
+readable by any principal that guessed `inbox`. Which happened depended only on
+write order (#126).
+
+So `domain::Caller` is `Anonymous | Principal(&str) | Agent`, and both store
+ports take it. Three shapes were on the table:
+
+- *A reserved principal string* is additive and unsafe. `bearer` and `api_key`
+  name the principal by the credential, so a token with the reserved value
+  would be the agent. korps' `korps.open-jobs` and `korps.ledger` filing rests
+  on exactly that not happening.
+- *Parallel `*_as_agent` methods* are additive and safe, and double both ports
+  for one argument's worth of meaning.
+- *The enum* breaks every caller and adapter, mechanically. Every caller has to
+  change anyway to say "I am the agent", and the crate is pre-1.0.
+
+`Agent` is unreachable from the wire by construction rather than by checking:
+`RequestContext::caller` returns `Anonymous` or `Principal`, and no string is
+`Agent`. `From<Option<&str>>` maps `None` to `Anonymous`, never to `Agent`.
+
+The agent uses any context and claims none. A context it opens first needs a
+record — a digest has a foreign key to `contexts`, and retention measures idleness
+from the row — that belongs to nobody yet, which neither NULL (`Open`) nor a
+principal can say. Hence `contexts.claimed` (migration 009), `0` only on a row
+the agent opened; the next caller that is not the agent takes it with
+`UPDATE … WHERE claimed = 0` and reads back, as the insert path already did.
+Existing rows default to `1`, so nothing already claimed changes meaning. The
+rule lives once, in `ContextClaim::access`, and both adapters call it.
+
+`AsyncContextOwnership::claim_context` is the second half: the agent claims a
+shared context for the client it shares it with at startup, so the first write
+no longer decides. It also takes an `Open` context, because an agent turn
+recorded before this change is indistinguishable from an anonymous caller's,
+and claiming it is the only way to close one. That makes the claim cache's
+"the answer cannot change" no longer literally true, and it does not need to
+be: the store evicts what it re-claims, and on another replica the change only
+narrows — the stale entry admits, for a few seconds, the callers every replica
+admitted until then. A context another principal owns is never handed over.
+
 **Neither dialect will hand back the row an upsert replaced.** (2026-08-25)
 
 `remember` reports what the key held, and getting that out of one statement

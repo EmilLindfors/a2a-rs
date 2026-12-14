@@ -57,7 +57,7 @@ impl AsyncMessageHandler for RecordingHandler {
         self.callers
             .lock()
             .expect("not poisoned")
-            .push(ctx.caller().map(str::to_string));
+            .push(ctx.caller().principal().map(str::to_string));
         Ok(Task::builder()
             .id(task_id.to_string())
             .context_id("ctx-1".to_string())

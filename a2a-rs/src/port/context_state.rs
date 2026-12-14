@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 
-use crate::domain::{A2AError, ContextId, ContextState, Remembered, StateKey, StateScope};
+use crate::domain::{A2AError, Caller, ContextId, ContextState, Remembered, StateKey, StateScope};
 
 /// Reads and writes the state bag visible from one context.
 ///
@@ -15,15 +15,17 @@ use crate::domain::{A2AError, ContextId, ContextState, Remembered, StateKey, Sta
 ///
 /// ## The caller argument
 ///
-/// As on [`AsyncConversationStore`], every method takes the authenticated
-/// principal's id. It does two jobs here. Context-scoped keys are protected the
-/// same way the transcript is — whoever holds a `context_id` would otherwise
-/// read what was remembered in it — and [`StateScope::User`] keys are filed
-/// under the principal itself, so it is the storage key rather than a check.
+/// As on [`AsyncConversationStore`], every method takes the [`Caller`] it acts
+/// for. It does two jobs here. Context-scoped keys are protected the same way
+/// the transcript is — whoever holds a `context_id` would otherwise read what
+/// was remembered in it — and [`StateScope::User`] keys are filed under the
+/// principal itself, so it is the storage key rather than a check.
 ///
-/// A `user:` key with no principal is [`A2AError::InvalidParams`]: there is
-/// nothing to file it under, and storing it against the context instead would
-/// promise a lifetime it does not have.
+/// A `user:` key written with no principal — by an anonymous caller, or by
+/// [`Caller::Agent`] on a turn of its own — is [`A2AError::InvalidParams`]:
+/// there is nothing to file it under, and storing it against the context
+/// instead would promise a lifetime it does not have. Loading the bag with no
+/// principal loads the context's own keys only.
 ///
 /// [`AsyncConversationStore`]: crate::port::AsyncConversationStore
 #[async_trait]
@@ -35,7 +37,7 @@ pub trait AsyncContextStateStore: Send + Sync {
     async fn load_state(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
     ) -> Result<ContextState, A2AError>;
 
     /// Record `value` under `key`, reporting what the key held before.
@@ -56,7 +58,7 @@ pub trait AsyncContextStateStore: Send + Sync {
     async fn remember(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         key: &StateKey,
         value: &str,
     ) -> Result<Remembered, A2AError>;
@@ -69,7 +71,7 @@ pub trait AsyncContextStateStore: Send + Sync {
     async fn forget(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         key: &StateKey,
     ) -> Result<bool, A2AError>;
 }
@@ -85,6 +87,19 @@ pub fn user_scope_needs_a_principal(key: &StateKey) -> A2AError {
     ))
 }
 
+/// The error for a `user:` key written on a turn the agent started itself.
+///
+/// Apart from [`user_scope_needs_a_principal`] because the fix is different:
+/// the agent may well authenticate its callers, but no caller started this
+/// turn, so there is no user whose bag it could go in.
+pub fn user_scope_on_an_agent_turn(key: &StateKey) -> A2AError {
+    A2AError::InvalidParams(format!(
+        "'{key}' is scoped to the user, and this turn is the agent's own — no caller started \
+         it, so there is no user to file it under. Drop the `user:` prefix to keep it against \
+         this conversation"
+    ))
+}
+
 /// Which storage key a scope files a name under: the context, or the principal.
 ///
 /// Returns `None` for [`StateScope::Temp`], which is never stored. Kept next to
@@ -92,14 +107,15 @@ pub fn user_scope_needs_a_principal(key: &StateKey) -> A2AError {
 pub fn scope_key<'a>(
     scope: StateScope,
     context_id: &'a str,
-    caller: Option<&'a str>,
+    caller: Caller<'a>,
     key: &StateKey,
 ) -> Result<Option<&'a str>, A2AError> {
     match scope {
         StateScope::Context => Ok(Some(context_id)),
         StateScope::User => match caller {
-            Some(caller) => Ok(Some(caller)),
-            None => Err(user_scope_needs_a_principal(key)),
+            Caller::Principal(id) => Ok(Some(id)),
+            Caller::Anonymous => Err(user_scope_needs_a_principal(key)),
+            Caller::Agent => Err(user_scope_on_an_agent_turn(key)),
         },
         StateScope::Temp => Ok(None),
     }
@@ -121,7 +137,7 @@ impl AsyncContextStateStore for NoContextState {
     async fn load_state(
         &self,
         _context_id: &ContextId,
-        _caller: Option<&str>,
+        _caller: Caller<'_>,
     ) -> Result<ContextState, A2AError> {
         Ok(ContextState::new())
     }
@@ -129,7 +145,7 @@ impl AsyncContextStateStore for NoContextState {
     async fn remember(
         &self,
         _context_id: &ContextId,
-        _caller: Option<&str>,
+        _caller: Caller<'_>,
         _key: &StateKey,
         _value: &str,
     ) -> Result<Remembered, A2AError> {
@@ -139,7 +155,7 @@ impl AsyncContextStateStore for NoContextState {
     async fn forget(
         &self,
         _context_id: &ContextId,
-        _caller: Option<&str>,
+        _caller: Caller<'_>,
         _key: &StateKey,
     ) -> Result<bool, A2AError> {
         Ok(false)
@@ -164,23 +180,46 @@ mod tests {
         // saying the write landed would be the one answer that is untrue.
         assert_eq!(
             store
-                .remember(&context, None, &key("project"), "a2a-rs")
+                .remember(&context, Caller::Anonymous, &key("project"), "a2a-rs")
                 .await
                 .unwrap(),
             Remembered::NotStored
         );
-        assert!(store.load_state(&context, None).await.unwrap().is_empty());
-        assert!(!store.forget(&context, None, &key("project")).await.unwrap());
+        assert!(
+            store
+                .load_state(&context, Caller::Anonymous)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !store
+                .forget(&context, Caller::Anonymous, &key("project"))
+                .await
+                .unwrap()
+        );
     }
 
     #[test]
     fn a_context_key_is_filed_under_the_context_and_a_user_key_under_the_caller() {
         assert_eq!(
-            scope_key(StateScope::Context, "ctx-1", Some("alice"), &key("project")).unwrap(),
+            scope_key(
+                StateScope::Context,
+                "ctx-1",
+                Caller::Principal("alice"),
+                &key("project")
+            )
+            .unwrap(),
             Some("ctx-1")
         );
         assert_eq!(
-            scope_key(StateScope::User, "ctx-1", Some("alice"), &key("user:tone")).unwrap(),
+            scope_key(
+                StateScope::User,
+                "ctx-1",
+                Caller::Principal("alice"),
+                &key("user:tone")
+            )
+            .unwrap(),
             Some("alice")
         );
     }
@@ -188,7 +227,13 @@ mod tests {
     #[test]
     fn a_temp_key_is_filed_nowhere() {
         assert_eq!(
-            scope_key(StateScope::Temp, "ctx-1", Some("alice"), &key("temp:draft")).unwrap(),
+            scope_key(
+                StateScope::Temp,
+                "ctx-1",
+                Caller::Principal("alice"),
+                &key("temp:draft")
+            )
+            .unwrap(),
             None
         );
     }
@@ -198,8 +243,26 @@ mod tests {
     /// it would not.
     #[test]
     fn a_user_key_with_no_principal_is_refused() {
-        let err = scope_key(StateScope::User, "ctx-1", None, &key("user:tone")).unwrap_err();
+        let err = scope_key(
+            StateScope::User,
+            "ctx-1",
+            Caller::Anonymous,
+            &key("user:tone"),
+        )
+        .unwrap_err();
         assert!(matches!(err, A2AError::InvalidParams(_)));
         assert!(err.to_string().contains("server.auth"));
+    }
+
+    /// The agent's own turn has no user either, and telling it to configure
+    /// authentication would send whoever reads the error the wrong way: the
+    /// agent may well have it on.
+    #[test]
+    fn a_user_key_on_an_agent_turn_is_refused_without_blaming_auth() {
+        let err =
+            scope_key(StateScope::User, "ctx-1", Caller::Agent, &key("user:tone")).unwrap_err();
+        assert!(matches!(err, A2AError::InvalidParams(_)));
+        assert!(!err.to_string().contains("server.auth"));
+        assert!(err.to_string().contains("agent's own"));
     }
 }

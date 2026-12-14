@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 
-use crate::domain::{A2AError, ContextId, Conversation, Digest};
+use crate::domain::{A2AError, Caller, ContextId, Conversation, Digest};
 
 /// Reads and compacts the conversation recorded against one context.
 ///
@@ -15,12 +15,17 @@ use crate::domain::{A2AError, ContextId, Conversation, Digest};
 ///
 /// ## The caller argument
 ///
-/// Every method takes the authenticated principal's id, or `None` where the
-/// agent runs without an authenticator. This is not ceremony: a `context_id`
-/// only groups tasks today, but a store that hands back a conversation turns it
-/// into a capability — whoever holds one can read what was said in it.
-/// Ownership is claimed on first write and enforced on every read, and a
-/// mismatch is [`A2AError::ContextAccessDenied`].
+/// Every method takes the [`Caller`] it acts for. This is not ceremony: a
+/// `context_id` only groups tasks today, but a store that hands back a
+/// conversation turns it into a capability — whoever holds one can read what
+/// was said in it.
+///
+/// The first caller that is not the agent claims the context: a
+/// [`Caller::Principal`] owns it from then on, and a [`Caller::Anonymous`] one
+/// leaves it open to everyone. A principal that is not the owner is refused
+/// with [`A2AError::ContextAccessDenied`]. [`Caller::Agent`] uses any context
+/// and claims none, so a context the agent opens on a turn of its own stays
+/// unclaimed until somebody else uses it.
 #[async_trait]
 pub trait AsyncConversationStore: Send + Sync {
     /// Load the newest digest and the messages recorded after its watermark.
@@ -35,7 +40,7 @@ pub trait AsyncConversationStore: Send + Sync {
     async fn load(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         limit: Option<u32>,
     ) -> Result<Conversation, A2AError>;
 
@@ -49,7 +54,7 @@ pub trait AsyncConversationStore: Send + Sync {
     async fn compact(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         digest: Digest,
     ) -> Result<(), A2AError>;
 }
@@ -64,7 +69,7 @@ pub trait AsyncConversationStoreExt: AsyncConversationStore {
     async fn load_recent(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         keep: u32,
     ) -> Result<Conversation, A2AError> {
         self.load(context_id, caller, Some(keep)).await
@@ -79,7 +84,7 @@ pub trait AsyncConversationStoreExt: AsyncConversationStore {
     async fn compact_through(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         conversation: &Conversation,
         summary: String,
         model: String,
@@ -110,7 +115,7 @@ impl AsyncConversationStore for NoConversationMemory {
     async fn load(
         &self,
         _context_id: &ContextId,
-        _caller: Option<&str>,
+        _caller: Caller<'_>,
         _limit: Option<u32>,
     ) -> Result<Conversation, A2AError> {
         Ok(Conversation::default())
@@ -119,7 +124,7 @@ impl AsyncConversationStore for NoConversationMemory {
     async fn compact(
         &self,
         _context_id: &ContextId,
-        _caller: Option<&str>,
+        _caller: Caller<'_>,
         _digest: Digest,
     ) -> Result<(), A2AError> {
         Ok(())
@@ -136,14 +141,14 @@ mod tests {
         let store = NoConversationMemory;
         let context = ContextId::from_str("ctx-1").unwrap();
 
-        let conversation = store.load(&context, None, None).await.unwrap();
+        let conversation = store.load(&context, Caller::Anonymous, None).await.unwrap();
         assert!(conversation.is_empty());
 
         // And compacting it is not an error, so a handler needs no branch.
         store
             .compact_through(
                 &context,
-                None,
+                Caller::Anonymous,
                 &conversation,
                 "nothing happened".to_string(),
                 "test".to_string(),

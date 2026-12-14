@@ -1,5 +1,6 @@
 //! Domain models for the A2A protocol
 
+pub mod caller;
 pub mod conversation;
 pub mod core;
 pub mod error;
@@ -15,6 +16,9 @@ mod tests;
 pub mod validation;
 
 // Re-export key types for convenience
+pub use caller::Caller;
+#[cfg(feature = "server")]
+pub(crate) use caller::{Access, ContextClaim};
 pub use conversation::{Conversation, Digest, Seq, SequencedMessage};
 pub use core::{
     AgentCapabilities, AgentCard, AgentCardBuilder, AgentCardSignature, AgentExtension,

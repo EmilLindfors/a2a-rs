@@ -73,16 +73,18 @@ impl Dialect {
         }
     }
 
-    /// Claim a context for an owner, leaving an existing claim alone.
+    /// Record a context with an owner and a `claimed` flag, leaving an
+    /// existing row alone.
     ///
     /// The whole statement per dialect rather than an "insert or ignore"
     /// fragment: PostgreSQL puts the conflict clause at the end and names the
     /// conflicting column, so there is no shared skeleton to fill in.
     pub(super) fn insert_context_if_absent(self) -> &'static str {
         match self {
-            Self::Sqlite => "INSERT OR IGNORE INTO contexts (id, owner) VALUES (?, ?)",
+            Self::Sqlite => "INSERT OR IGNORE INTO contexts (id, owner, claimed) VALUES (?, ?, ?)",
             Self::Postgres => {
-                "INSERT INTO contexts (id, owner) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING"
+                "INSERT INTO contexts (id, owner, claimed) VALUES ($1, $2, $3) \
+                 ON CONFLICT (id) DO NOTHING"
             }
         }
     }
@@ -340,7 +342,7 @@ impl Dialect {
     }
 
     /// The base migrations, in order.
-    pub(super) fn migrations(self) -> [Migration; 8] {
+    pub(super) fn migrations(self) -> [Migration; 9] {
         match self {
             Self::Sqlite => [
                 Migration {
@@ -383,6 +385,11 @@ impl Dialect {
                     sql: include_str!("../../../migrations/sqlite/008_task_artifacts.sql"),
                     tolerates_existing_column: false,
                 },
+                Migration {
+                    name: "009_context_claimed",
+                    sql: include_str!("../../../migrations/sqlite/009_context_claimed.sql"),
+                    tolerates_existing_column: true,
+                },
             ],
             Self::Postgres => [
                 Migration {
@@ -423,6 +430,11 @@ impl Dialect {
                 Migration {
                     name: "008_task_artifacts",
                     sql: include_str!("../../../migrations/postgres/008_task_artifacts.sql"),
+                    tolerates_existing_column: false,
+                },
+                Migration {
+                    name: "009_context_claimed",
+                    sql: include_str!("../../../migrations/postgres/009_context_claimed.sql"),
                     tolerates_existing_column: false,
                 },
             ],
