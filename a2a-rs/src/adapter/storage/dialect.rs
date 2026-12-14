@@ -258,11 +258,19 @@ impl Dialect {
     /// derived table. `input-required` and `auth-required` are deliberately not
     /// in the list — they wait on a caller who, past the retention window, is
     /// not coming back.
+    ///
+    /// Two kinds of `contexts` row are treated apart. A row the agent claimed
+    /// for a principal (`claim = 3`) does not count its own timestamp, so it is
+    /// idle by its contents alone: a sweep empties it and keeps the row, and an
+    /// emptied one has nothing left to find here. A row reserved for the agent
+    /// (`claim = 2`), or one carrying a marker this build does not know, is
+    /// never idle — the second `EXCEPT`.
     pub(super) fn idle_contexts(self) -> &'static str {
         match self {
             Self::Sqlite => concat!(
                 "SELECT ctx FROM (",
                 "SELECT id AS ctx, updated_at AS last_write FROM contexts",
+                " WHERE claim IN (0, 1)",
                 " UNION ALL SELECT context_id, updated_at FROM tasks",
                 " UNION ALL SELECT context_id, \"timestamp\" FROM task_history",
                 " WHERE context_id IS NOT NULL",
@@ -272,10 +280,12 @@ impl Dialect {
                 ") AS activity GROUP BY ctx HAVING MAX(last_write) < ?",
                 " EXCEPT SELECT context_id FROM tasks",
                 " WHERE status_state IN ('submitted', 'working', 'unknown')",
+                " EXCEPT SELECT id FROM contexts WHERE claim NOT IN (0, 1, 3)",
             ),
             Self::Postgres => concat!(
                 "SELECT ctx FROM (",
                 "SELECT id AS ctx, updated_at AS last_write FROM contexts",
+                " WHERE claim IN (0, 1)",
                 " UNION ALL SELECT context_id, updated_at FROM tasks",
                 " UNION ALL SELECT context_id, \"timestamp\" FROM task_history",
                 " WHERE context_id IS NOT NULL",
@@ -285,6 +295,7 @@ impl Dialect {
                 ") AS activity GROUP BY ctx HAVING MAX(last_write) < $1::timestamptz",
                 " EXCEPT SELECT context_id FROM tasks",
                 " WHERE status_state IN ('submitted', 'working', 'unknown')",
+                " EXCEPT SELECT id FROM contexts WHERE claim NOT IN (0, 1, 3)",
             ),
         }
     }

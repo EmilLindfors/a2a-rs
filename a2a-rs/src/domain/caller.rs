@@ -108,10 +108,17 @@ pub(crate) enum ContextClaim {
     Open,
     /// Claimed by this principal. Only it, and the agent, may use the context.
     Owner(String),
+    /// Claimed for this principal by the agent, with
+    /// [`AsyncContextOwnership::claim_context`](crate::port::AsyncContextOwnership::claim_context).
+    /// Admits the same callers as [`Owner`](Self::Owner); the difference is
+    /// retention. A sweep deletes an idle assigned context's contents but keeps
+    /// the claim, because the agent made it once, at startup, and would not
+    /// make it again before the next caller arrived to take the id.
+    Assigned(String),
     /// Reserved for the agent, by
     /// [`AsyncContextOwnership::reserve_context`](crate::port::AsyncContextOwnership::reserve_context):
     /// somewhere it keeps its own records. No caller may use it, whatever it is
-    /// called.
+    /// called. A sweep never touches it: the records are the agent's to keep.
     Reserved,
 }
 
@@ -158,8 +165,12 @@ impl ContextClaim {
             },
             (Some(Self::Reserved), _) => Access::Deny,
             (Some(Self::Open), _) => Access::Admit,
-            (Some(Self::Owner(owner)), Caller::Principal(id)) if owner == id => Access::Admit,
-            (Some(Self::Owner(_)), _) => Access::Deny,
+            (Some(Self::Owner(owner) | Self::Assigned(owner)), Caller::Principal(id))
+                if owner == id =>
+            {
+                Access::Admit
+            }
+            (Some(Self::Owner(_) | Self::Assigned(_)), _) => Access::Deny,
         }
     }
 }
@@ -197,6 +208,7 @@ mod tests {
                 ContextClaim::Unclaimed,
                 ContextClaim::Open,
                 owner("alice"),
+                ContextClaim::Assigned("alice".to_string()),
                 ContextClaim::Reserved,
             ] {
                 assert_eq!(
@@ -223,19 +235,24 @@ mod tests {
 
         #[test]
         fn an_owned_context_admits_its_owner_only() {
-            let claim = owner("alice");
-            assert_eq!(
-                ContextClaim::access(Some(&claim), Caller::Principal("alice")),
-                Access::Admit
-            );
-            assert_eq!(
-                ContextClaim::access(Some(&claim), Caller::Principal("bob")),
-                Access::Deny
-            );
-            assert_eq!(
-                ContextClaim::access(Some(&claim), Caller::Anonymous),
-                Access::Deny
-            );
+            for claim in [owner("alice"), ContextClaim::Assigned("alice".to_string())] {
+                assert_eq!(
+                    ContextClaim::access(Some(&claim), Caller::Principal("alice")),
+                    Access::Admit
+                );
+                assert_eq!(
+                    ContextClaim::access(Some(&claim), Caller::Principal("bob")),
+                    Access::Deny
+                );
+                assert_eq!(
+                    ContextClaim::access(Some(&claim), Caller::Anonymous),
+                    Access::Deny
+                );
+                assert_eq!(
+                    ContextClaim::access(Some(&claim), Caller::Agent),
+                    Access::Admit
+                );
+            }
         }
 
         #[test]

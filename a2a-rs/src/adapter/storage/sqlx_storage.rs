@@ -157,8 +157,8 @@ const CLAIM_CACHE_CAPACITY: usize = 1024;
 ///
 /// Two things *can* change a row. A retention sweep deletes it, after which a
 /// different principal may claim the id afresh; and the agent may close an
-/// `Open` context with [`AsyncContextOwnership::claim_context`] or
-/// [`AsyncContextOwnership::reserve_context`]. Four things bound those:
+/// `Open` context with [`AsyncContextOwnership::claim_context`], or make a
+/// principal's own claim an assigned one. Four things bound those:
 ///
 /// - Only settled answers go in. The absent row and the agent's unclaimed one
 ///   — the cases a caller has to act on by writing — are never cached, so the
@@ -169,10 +169,12 @@ const CLAIM_CACHE_CAPACITY: usize = 1024;
 ///   is for. The window a sweep leaves needs that replica to sweep a context
 ///   idle for days, a different principal to re-claim the same id, and this
 ///   replica to serve a request against it — all within a few seconds.
-/// - A claim or a reservation only ever narrows `Open` (to one owner, or to
-///   the agent), so the window it leaves is a context staying open a few
-///   seconds longer here than on the replica that closed it — which is what it
-///   was until then everywhere.
+/// - A claim only ever narrows `Open` to one owner, or turns `Owner(x)` into
+///   `Assigned(x)`, which admits the same callers. So the window it leaves is
+///   a context staying open a few seconds longer here than on the replica that
+///   closed it — which is what it was until then everywhere. A reservation
+///   leaves no window at all: it takes only an absent or unclaimed context,
+///   and neither is ever cached.
 ///
 /// Storing the claim rather than the verdict is what keeps one entry from
 /// admitting the wrong caller: [`ContextClaim::access`] still runs per request.
@@ -405,13 +407,24 @@ impl SqlxStorageBuilder {
     }
 }
 
-/// What `contexts.owner` holds for a claim: the principal, or NULL for a
-/// context nobody owns.
+/// What `contexts.owner` holds for a claim: the principal, NULL for an open
+/// context, and for the two states only this build understands — unclaimed
+/// and reserved — a placeholder no principal can be.
+///
+/// The placeholder is for builds from before migration 009, which read
+/// `owner` alone: to them NULL is open to everyone, so an unclaimed or
+/// reserved row written with NULL would admit every caller while old and new
+/// replicas run side by side, or after a rollback. A random value per row
+/// makes them refuse everybody instead, since no authenticator will name a
+/// principal it has never seen. This build ignores `owner` on those rows.
 #[cfg(feature = "sqlx-storage")]
-fn claim_owner(claim: &ContextClaim) -> Option<&str> {
+fn claim_owner(claim: &ContextClaim) -> Option<String> {
     match claim {
-        ContextClaim::Owner(owner) => Some(owner),
-        ContextClaim::Open | ContextClaim::Unclaimed | ContextClaim::Reserved => None,
+        ContextClaim::Owner(owner) | ContextClaim::Assigned(owner) => Some(owner.clone()),
+        ContextClaim::Open => None,
+        ContextClaim::Unclaimed | ContextClaim::Reserved => {
+            Some(format!("a2a.unowned:{}", uuid::Uuid::new_v4()))
+        }
     }
 }
 
@@ -425,6 +438,10 @@ const CLAIM_BY_CALLER: i64 = 1;
 /// `contexts.claim` for a row reserved for the agent.
 #[cfg(feature = "sqlx-storage")]
 const CLAIM_RESERVED: i64 = 2;
+/// `contexts.claim` for a row the agent claimed for the principal in `owner`.
+/// Kept, ownership and all, when a sweep empties it.
+#[cfg(feature = "sqlx-storage")]
+const CLAIM_ASSIGNED: i64 = 3;
 
 /// What `contexts.claim` holds for a claim. Paired with [`claim_owner`]: the
 /// two columns together are the claim.
@@ -434,8 +451,14 @@ fn claim_marker(claim: &ContextClaim) -> i64 {
         ContextClaim::Unclaimed => CLAIM_UNCLAIMED,
         ContextClaim::Open | ContextClaim::Owner(_) => CLAIM_BY_CALLER,
         ContextClaim::Reserved => CLAIM_RESERVED,
+        ContextClaim::Assigned(_) => CLAIM_ASSIGNED,
     }
 }
+
+/// How many times [`AsyncContextOwnership`] writes a claim before giving up
+/// on one a sweep keeps deleting under it.
+#[cfg(feature = "sqlx-storage")]
+const OWNERSHIP_ATTEMPTS: usize = 3;
 
 #[cfg(feature = "sqlx-storage")]
 fn context_access_denied(context_id: &str) -> A2AError {
@@ -1082,8 +1105,19 @@ impl SqlxTaskStorage {
         let claim = match (marker, owner) {
             (CLAIM_UNCLAIMED, _) => return Ok(Some(ContextClaim::Unclaimed)),
             (CLAIM_RESERVED, _) => ContextClaim::Reserved,
-            (_, Some(owner)) => ContextClaim::Owner(owner),
-            (_, None) => ContextClaim::Open,
+            (CLAIM_BY_CALLER, Some(owner)) => ContextClaim::Owner(owner),
+            (CLAIM_BY_CALLER, None) => ContextClaim::Open,
+            (CLAIM_ASSIGNED, Some(owner)) => ContextClaim::Assigned(owner),
+            // A marker this build does not know — written by a newer one — or
+            // an assigned row with nobody in it. Guessing would most likely
+            // guess "open", so refuse every caller, the agent included, until
+            // a build that knows the row reads it.
+            (marker, _) => {
+                return Err(A2AError::DatabaseError(format!(
+                    "context {context_id} carries claim marker {marker}, which this build \
+                     cannot read; refusing it rather than guessing who may use it"
+                )));
+            }
         };
         if let Some(cache) = self.claim_cache.as_ref() {
             cache.insert(context_id, &claim);
@@ -1812,57 +1846,78 @@ impl Clone for SqlxTaskStorage {
 impl AsyncContextOwnership for SqlxTaskStorage {
     async fn claim_context(&self, context_id: &ContextId, principal: &str) -> Result<(), A2AError> {
         let context_id = context_id.as_str();
-        let claim = ContextClaim::Owner(principal.to_string());
+        let claim = ContextClaim::Assigned(principal.to_string());
 
-        // Insert, or take a row nobody owns — the agent's unclaimed one, or an
-        // open one. A row another principal owns, or one reserved for the
-        // agent, is left alone by both, and the read-back refuses it.
-        self.insert_context(context_id, &claim).await?;
-        sqlx::query(
-            self.sql("UPDATE contexts SET owner = ?, claim = 1 WHERE id = ? AND claim <> 2 AND owner IS NULL"),
-        )
-        .bind(principal)
-        .bind(context_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| A2AError::DatabaseError(format!("Failed to claim context: {}", e)))?;
+        for _ in 0..OWNERSHIP_ATTEMPTS {
+            // Insert, or take a row nobody owns — the agent's unclaimed one, or
+            // an open one — or one this principal claimed itself, which
+            // becomes assigned. A row another principal owns, or one reserved
+            // for the agent, is left alone by both, and the read-back refuses
+            // it.
+            self.insert_context(context_id, &claim).await?;
+            sqlx::query(self.sql(
+                "UPDATE contexts SET owner = ?, claim = 3 WHERE id = ? \
+                 AND (claim = 0 OR (claim = 1 AND (owner IS NULL OR owner = ?)))",
+            ))
+            .bind(principal)
+            .bind(context_id)
+            .bind(principal)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| A2AError::DatabaseError(format!("Failed to claim context: {}", e)))?;
 
-        // The update may have closed an `Open` context this store had cached.
-        if let Some(cache) = self.claim_cache.as_ref() {
-            cache.forget(context_id);
+            // The update may have closed an `Open` context this store had cached.
+            if let Some(cache) = self.claim_cache.as_ref() {
+                cache.forget(context_id);
+            }
+            match self.read_claim(context_id).await? {
+                Some(ContextClaim::Assigned(owner)) if owner == principal => return Ok(()),
+                Some(_) => return Err(context_access_denied(context_id)),
+                // A sweep deleted the open row this claim was about to take,
+                // between the insert and the read. Nothing holds the id, and
+                // reporting success would leave it to the next caller: write
+                // the claim again.
+                None => continue,
+            }
         }
-        match self.read_claim(context_id).await? {
-            Some(ContextClaim::Owner(owner)) if owner == principal => Ok(()),
-            // Swept between the write and the read: nothing owns it, and the
-            // next turn claims it again.
-            None => Ok(()),
-            Some(_) => Err(context_access_denied(context_id)),
-        }
+        Err(A2AError::DatabaseError(format!(
+            "context {context_id} was swept {OWNERSHIP_ATTEMPTS} times while being claimed"
+        )))
     }
 
     async fn reserve_context(&self, context_id: &ContextId) -> Result<(), A2AError> {
         let context_id = context_id.as_str();
+        let reserved = ContextClaim::Reserved;
 
-        // The same shape as a claim: insert, or take a row no principal owns,
-        // then read back what landed. A principal's row is left alone.
-        self.insert_context(context_id, &ContextClaim::Reserved)
-            .await?;
-        sqlx::query(
-            self.sql("UPDATE contexts SET claim = 2 WHERE id = ? AND claim <> 2 AND owner IS NULL"),
-        )
-        .bind(context_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| A2AError::DatabaseError(format!("Failed to reserve context: {}", e)))?;
+        for _ in 0..OWNERSHIP_ATTEMPTS {
+            // The same shape as a claim: insert, or take a row only the agent
+            // has used, then read back what landed. An open row is left alone —
+            // any caller may have written in it, and the agent would take that
+            // for its own records — and so is a principal's.
+            self.insert_context(context_id, &reserved).await?;
+            sqlx::query(
+                self.sql("UPDATE contexts SET owner = ?, claim = 2 WHERE id = ? AND claim = 0"),
+            )
+            .bind(claim_owner(&reserved))
+            .bind(context_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| A2AError::DatabaseError(format!("Failed to reserve context: {}", e)))?;
 
-        // The update may have closed an `Open` context this store had cached.
-        if let Some(cache) = self.claim_cache.as_ref() {
-            cache.forget(context_id);
+            // Nothing to evict: a reservation takes only an absent or unclaimed
+            // row, and neither is ever cached.
+            match self.read_claim(context_id).await? {
+                Some(ContextClaim::Reserved) => return Ok(()),
+                Some(_) => return Err(context_access_denied(context_id)),
+                // A sweep deleted the unclaimed row between the insert and the
+                // read. Reporting success would leave the id to the next caller
+                // that names it: write the reservation again.
+                None => continue,
+            }
         }
-        match self.read_claim(context_id).await? {
-            Some(ContextClaim::Reserved) | None => Ok(()),
-            Some(_) => Err(context_access_denied(context_id)),
-        }
+        Err(A2AError::DatabaseError(format!(
+            "context {context_id} was swept {OWNERSHIP_ATTEMPTS} times while being reserved"
+        )))
     }
 }
 
@@ -2496,7 +2551,11 @@ impl SqlxTaskStorage {
             .await
             .map_err(|e| fail("state", e))?;
 
-        let sql = self.sql("DELETE FROM contexts WHERE id = ?");
+        // Only a row a caller claimed or the agent merely opened. An assigned
+        // row keeps its owner with its contents gone, and a reserved one is
+        // never chosen as idle — the condition covers one reserved between
+        // `idle_contexts` and here, which a plain delete would undo.
+        let sql = self.sql("DELETE FROM contexts WHERE id = ? AND claim IN (0, 1)");
         sqlx::query(sql)
             .bind(context_id)
             .execute(&mut *tx)
@@ -2508,9 +2567,8 @@ impl SqlxTaskStorage {
         })?;
 
         // After the commit, not before: a sweep that rolls back must not leave
-        // this process re-reading an answer it still holds. Deletion is the only
-        // thing that can invalidate a cached claim, so this is the only eviction
-        // there is.
+        // this process re-reading an answer it still holds. The row may be
+        // gone, or still there as an assigned one; either way, read it again.
         if let Some(cache) = self.claim_cache.as_ref() {
             cache.forget(context_id);
         }
@@ -2828,6 +2886,81 @@ mod tests {
             .load_state(&legacy_open, Caller::Principal("bridge"))
             .await
             .unwrap();
+    }
+
+    /// A build from before migration 009 reads `owner` alone, and NULL there is
+    /// open to everyone. The rows only this build understands — unclaimed and
+    /// reserved — must not look open to it: each carries a placeholder owner
+    /// that no principal is, distinct per row, so an old replica refuses every
+    /// caller rather than admitting them all.
+    #[tokio::test]
+    async fn an_older_build_sees_no_open_context_where_there_is_none() {
+        let storage = SqlxTaskStorage::new("sqlite::memory:").await.unwrap();
+        let (unclaimed, reserved, other) = (cid("ctx-agent"), cid("ctx-index"), cid("ctx-other"));
+        storage.load_state(&unclaimed, Caller::Agent).await.unwrap();
+        storage.reserve_context(&reserved).await.unwrap();
+        storage.load_state(&other, Caller::Agent).await.unwrap();
+
+        let owner = |id: &'static str| {
+            let pool = storage.pool.clone();
+            async move {
+                sqlx::query("SELECT owner FROM contexts WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                    .try_get::<Option<String>, _>("owner")
+                    .unwrap()
+                    .expect("an unclaimed or reserved row has no NULL owner")
+            }
+        };
+        let (a, b, c) = (
+            owner("ctx-agent").await,
+            owner("ctx-index").await,
+            owner("ctx-other").await,
+        );
+        assert!(a.starts_with("a2a.unowned:"), "{a}");
+        assert!(a != b && a != c && b != c, "placeholders are per row");
+
+        // And this build still reads them by `claim`, not by that owner.
+        storage
+            .load_state(&unclaimed, Caller::Principal("alice"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            storage.load_state(&reserved, Caller::Principal(&b)).await,
+            Err(A2AError::ContextAccessDenied { .. })
+        ));
+    }
+
+    /// A marker this build does not know is a row written by a newer one.
+    /// Guessing would most likely guess "open"; refuse instead, the agent too.
+    #[tokio::test]
+    async fn an_unknown_claim_marker_is_refused_rather_than_read_as_open() {
+        let storage = SqlxTaskStorage::new("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("INSERT INTO contexts (id, owner, claim) VALUES ('ctx-future', NULL, 7)")
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+
+        let context = cid("ctx-future");
+        for caller in [Caller::Anonymous, Caller::Principal("alice"), Caller::Agent] {
+            assert!(
+                matches!(
+                    storage.load_state(&context, caller).await,
+                    Err(A2AError::DatabaseError(_))
+                ),
+                "{caller:?} was let into a context this build cannot read"
+            );
+        }
+        assert!(storage.reserve_context(&context).await.is_err());
+        assert!(storage.claim_context(&context, "alice").await.is_err());
+
+        // Nor does a sweep take it for idle.
+        let policy =
+            RetentionPolicy::keep_everything().delete_contexts_idle_for(Duration::from_secs(60));
+        let later = chrono::Utc::now() + chrono::TimeDelta::days(30);
+        assert!(storage.sweep(&policy, later).await.unwrap().is_empty());
     }
 
     /// The other half of `ReadRefresh`, which needs a bag older than the window

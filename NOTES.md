@@ -527,6 +527,31 @@ be: the store evicts what it re-claims, and on another replica the change only
 narrows — the stale entry admits, for a few seconds, the callers every replica
 admitted until then. A context another principal owns is never handed over.
 
+An adversarial review turned up four ways the first cut of this fell short,
+and the shape changed with them:
+
+- *A sweep undid both.* Retention deleted a reserved row like any other, and
+  the agent's next write recreated it unclaimed, so the first principal to name
+  `korps.open-jobs` took the agent's records. A claimed `inbox` went the same
+  way back to write order, until the next restart. A reserved context is now
+  never idle, and `claim_context` writes `claim = 3`, *assigned*: it admits the
+  same callers as an owner, and a sweep empties it but keeps the row. The idle
+  query leaves an assigned row's own timestamp out, so an emptied one is not
+  found again, and the agent re-claiming at every startup does not keep a
+  conversation alive. The context-row delete is conditional (`claim IN (0, 1)`)
+  so a reservation landing mid-sweep survives it.
+- *Older builds read NULL as open.* They select `owner` alone, so unclaimed and
+  reserved rows written with NULL would admit every principal while replicas
+  overlap or after a rollback. Those rows now carry a random per-row
+  placeholder owner; an older build refuses everyone, and this one reads them
+  by `claim`.
+- *Reserving an open context adopted what was in it.* Any caller could have
+  written there. `reserve_context` now takes only an absent or agent-opened
+  context. That also removes the one cross-replica cache window that mattered:
+  neither of those is ever cached.
+- *An unknown marker read as open.* It is now an error for every caller, and
+  never idle, until a build that knows it reads the row.
+
 **Neither dialect will hand back the row an upsert replaced.** (2026-08-25)
 
 `remember` reports what the key held, and getting that out of one statement

@@ -10,7 +10,16 @@
 --              the next caller that is not the agent claims it.
 --   claim = 1  claimed by a caller: `owner` is the principal, or NULL for open.
 --   claim = 2  reserved for the agent, which keeps its own records there. No
---              caller may use it, whatever principal it names. `owner` is NULL.
+--              caller may use it, whatever principal it names, and retention
+--              never sweeps it.
+--   claim = 3  claimed by the agent for the principal in `owner`. Admits the
+--              same callers as 1 with an owner; a sweep empties it and keeps
+--              the row, so the claim outlives retention.
+--
+-- Rows at 0 and 2 carry a random placeholder in `owner`, never NULL: a build
+-- from before this column reads `owner` alone and takes NULL for open, so a
+-- placeholder makes it refuse every caller instead of admitting them all while
+-- old and new replicas overlap, or after a rollback.
 --
 -- Every row already here was written by a caller's claim, so the default marks
 -- it so. An agent turn recorded before this column existed is indistinguishable

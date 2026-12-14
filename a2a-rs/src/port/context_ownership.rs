@@ -31,7 +31,7 @@ pub trait AsyncContextOwnership: Send + Sync {
     ///
     /// - A context nothing records yet, or one only the agent has used, is
     ///   claimed for `principal`.
-    /// - A context `principal` already owns is left as it is: claiming at every
+    /// - A context `principal` already owns is kept for it: claiming at every
     ///   startup is the expected use.
     /// - A context another principal owns, or one reserved for the agent, is
     ///   refused with [`A2AError::ContextAccessDenied`]. Ownership is never
@@ -43,6 +43,11 @@ pub trait AsyncContextOwnership: Send + Sync {
     ///   turn opened to everyone before [`Caller::Agent`] existed, since such a
     ///   context is recorded exactly as an anonymous caller's is.
     ///
+    /// The claim outlives retention. A sweep deletes an idle claimed context's
+    /// tasks, conversation and state, and keeps who owns it: otherwise the
+    /// agent's next turn there would reopen it unclaimed, and the first caller
+    /// to name it would take it until the agent next started.
+    ///
     /// [`Caller::Agent`]: crate::domain::Caller::Agent
     async fn claim_context(&self, context_id: &ContextId, principal: &str) -> Result<(), A2AError>;
 
@@ -50,16 +55,23 @@ pub trait AsyncContextOwnership: Send + Sync {
     /// [`Caller::Agent`] may use it, and every caller is refused with
     /// [`A2AError::ContextAccessDenied`], whatever principal it names.
     ///
-    /// - A context nothing records yet, one only the agent has used, or one
-    ///   an anonymous caller opened to everyone is reserved.
+    /// - A context nothing records yet, or one only the agent has used, is
+    ///   reserved.
     /// - A context already reserved is left as it is: reserving at every
     ///   startup is the expected use.
     /// - A context a principal owns is refused. It holds that principal's
     ///   conversation, and the agent's records do not belong in it — reserve
     ///   a context of their own.
+    /// - A context open to everyone is refused too. Any caller may have
+    ///   written in it, and once reserved the agent would read that back as
+    ///   its own records.
     ///
-    /// Reserve before the first write. Until then the context is an ordinary
-    /// one, and the first caller to name it claims it.
+    /// Reserve before the first write, and name a context no caller would:
+    /// until it is reserved it is an ordinary one, and a caller that names it
+    /// first holds it, so that the reservation is refused.
+    ///
+    /// A reservation outlives retention: a sweep never deletes a reserved
+    /// context or what is in it.
     ///
     /// [`Caller::Agent`]: crate::domain::Caller::Agent
     async fn reserve_context(&self, context_id: &ContextId) -> Result<(), A2AError>;

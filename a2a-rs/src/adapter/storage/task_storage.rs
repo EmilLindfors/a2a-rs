@@ -293,12 +293,20 @@ impl InMemoryTaskStorage {
 
 #[async_trait]
 impl AsyncContextOwnership for InMemoryTaskStorage {
+    // Neither method touches the context. Retention measures an assigned or
+    // reserved context by what is written in it, not by when the agent last
+    // asserted who it belongs to — the SQL adapter leaves those rows' own
+    // timestamp out of the idle query for the same reason — so a claim the
+    // agent repeats at every startup cannot keep a conversation alive forever.
     async fn claim_context(&self, context_id: &ContextId, principal: &str) -> Result<(), A2AError> {
         let context_id = context_id.as_str();
         let mut owners = self.context_owners.lock().await;
         match owners.get(context_id) {
-            Some(ContextClaim::Owner(owner)) if owner == principal => return Ok(()),
-            Some(ContextClaim::Owner(_) | ContextClaim::Reserved) => {
+            Some(ContextClaim::Assigned(owner)) if owner == principal => return Ok(()),
+            // The principal claimed it itself: the agent's claim makes the
+            // same owner durable.
+            Some(ContextClaim::Owner(owner)) if owner == principal => {}
+            Some(ContextClaim::Owner(_) | ContextClaim::Assigned(_) | ContextClaim::Reserved) => {
                 return Err(A2AError::ContextAccessDenied {
                     context_id: context_id.to_string(),
                 });
@@ -307,10 +315,8 @@ impl AsyncContextOwnership for InMemoryTaskStorage {
         }
         owners.insert(
             context_id.to_string(),
-            ContextClaim::Owner(principal.to_string()),
+            ContextClaim::Assigned(principal.to_string()),
         );
-        drop(owners);
-        self.touch_context(context_id).await;
         Ok(())
     }
 
@@ -319,16 +325,16 @@ impl AsyncContextOwnership for InMemoryTaskStorage {
         let mut owners = self.context_owners.lock().await;
         match owners.get(context_id) {
             Some(ContextClaim::Reserved) => return Ok(()),
-            Some(ContextClaim::Owner(_)) => {
+            // An open context may hold whatever any caller wrote in it, and
+            // the agent would read that back as its own records.
+            Some(ContextClaim::Open | ContextClaim::Owner(_) | ContextClaim::Assigned(_)) => {
                 return Err(A2AError::ContextAccessDenied {
                     context_id: context_id.to_string(),
                 });
             }
-            Some(ContextClaim::Unclaimed | ContextClaim::Open) | None => {}
+            Some(ContextClaim::Unclaimed) | None => {}
         }
         owners.insert(context_id.to_string(), ContextClaim::Reserved);
-        drop(owners);
-        self.touch_context(context_id).await;
         Ok(())
     }
 }
@@ -918,9 +924,16 @@ impl AsyncRetention for InMemoryTaskStorage {
             // A context is idle when its last write is older than the cutoff.
             // One with no entry at all was never written and has nothing to
             // sweep, so it is skipped rather than treated as infinitely old.
+            //
+            // A context reserved for the agent is never idle: what is in it is
+            // the agent's to keep, and deleting the row would hand the id to
+            // whichever caller named it next.
             let idle: Vec<String> = touched
                 .iter()
                 .filter(|(_, at)| **at < cutoff)
+                .filter(|(context_id, _)| {
+                    !matches!(owners.get(*context_id), Some(ContextClaim::Reserved))
+                })
                 .map(|(context_id, _)| context_id.clone())
                 .collect();
 
@@ -959,6 +972,7 @@ impl AsyncRetention for InMemoryTaskStorage {
             drop(by_context);
 
             for (context_id, doomed) in sweepable {
+                let before = swept;
                 for task_id in &doomed {
                     tasks.remove(task_id);
                     versions.remove(task_id);
@@ -981,9 +995,21 @@ impl AsyncRetention for InMemoryTaskStorage {
                 swept.state_keys += state
                     .remove(&(StateScope::Context, context_id.clone()))
                     .map_or(0, |bucket| bucket.len() as u64);
-                owners.remove(&context_id);
+                // An assigned context loses its contents and keeps its owner:
+                // the agent claimed it once, at startup, and would not claim it
+                // again before the next caller arrived to take the id. Counted
+                // only when something went, as the SQL adapter only finds one
+                // that held something.
+                let removed = !doomed.is_empty() || before != swept;
                 touched.remove(&context_id);
-                swept.contexts += 1;
+                if matches!(owners.get(&context_id), Some(ContextClaim::Assigned(_))) {
+                    if removed {
+                        swept.contexts += 1;
+                    }
+                } else {
+                    owners.remove(&context_id);
+                    swept.contexts += 1;
+                }
             }
         }
 

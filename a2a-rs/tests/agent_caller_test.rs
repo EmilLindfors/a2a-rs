@@ -263,6 +263,26 @@ async fn the_agent_claims_a_context_for_a_principal(store: &dyn Store) {
     );
 }
 
+/// A principal that claimed the context itself keeps it when the agent claims
+/// it for that same principal — and from then on the claim is the agent's to
+/// keep through a sweep.
+async fn claiming_a_context_its_principal_already_holds(store: &dyn Store) {
+    let inbox = cid("inbox-bridge-first");
+    uses(store, &inbox, Caller::Principal("bridge"))
+        .await
+        .unwrap();
+
+    store.claim_context(&inbox, "bridge").await.unwrap();
+    uses(store, &inbox, Caller::Principal("bridge"))
+        .await
+        .unwrap();
+    refused(store, &inbox, ALICE).await;
+
+    sweep_everything_idle(store).await;
+    uses(store, &inbox, Caller::Agent).await.unwrap();
+    refused(store, &inbox, ALICE).await;
+}
+
 async fn claiming_a_context_the_agent_opened(store: &dyn Store) {
     let inbox = cid("inbox-claimed-after-agent");
     uses(store, &inbox, Caller::Agent).await.unwrap();
@@ -357,17 +377,24 @@ async fn reserving_a_context_the_agent_opened(store: &dyn Store) {
     uses(store, &index, Caller::Agent).await.unwrap();
 }
 
-/// An open context is closed by reserving it, and a cached open answer does
-/// not outlive the reservation.
-async fn reserving_an_open_context_closes_it(store: &dyn Store) {
+/// An open context is refused: whatever any caller wrote in it would become
+/// the agent's own records the moment it was reserved.
+async fn reserving_an_open_context_is_refused(store: &dyn Store) {
     let index = cid("index-open");
-    uses(store, &index, Caller::Anonymous).await.unwrap();
+    store
+        .remember(&index, Caller::Anonymous, &key("job-9"), "planted")
+        .await
+        .unwrap();
     uses(store, &index, ALICE).await.unwrap();
 
-    store.reserve_context(&index).await.unwrap();
-    refused(store, &index, ALICE).await;
-    refused(store, &index, Caller::Anonymous).await;
-    uses(store, &index, Caller::Agent).await.unwrap();
+    let err = store.reserve_context(&index).await.unwrap_err();
+    assert!(
+        matches!(err, A2AError::ContextAccessDenied { .. }),
+        "{err:?}"
+    );
+    // Still the open context it was, for everyone.
+    uses(store, &index, ALICE).await.unwrap();
+    uses(store, &index, Caller::Anonymous).await.unwrap();
 }
 
 /// A principal's conversation is not where the agent's records go.
@@ -419,6 +446,72 @@ async fn a_context_the_agent_opened_is_swept_when_idle(store: &dyn Store) {
     refused(store, &inbox, ALICE).await;
 }
 
+/// Sweep with a 60-second window as seen from a month ahead: every context
+/// that can be swept is.
+async fn sweep_everything_idle(store: &dyn Store) -> a2a_rs::domain::Swept {
+    store
+        .sweep(
+            &RetentionPolicy::keep_everything().delete_contexts_idle_for(Duration::from_secs(60)),
+            Utc::now() + TimeDelta::days(30),
+        )
+        .await
+        .unwrap()
+}
+
+/// The reservation is the agent's for good. A sweep that deleted the row would
+/// let the agent's next write reopen it unclaimed, and the first principal to
+/// name it would read and rewrite the agent's records.
+async fn a_reservation_outlives_a_sweep(store: &dyn Store) {
+    let index = cid("korps.open-jobs-kept");
+    store.reserve_context(&index).await.unwrap();
+    store
+        .remember(&index, Caller::Agent, &key("job-1"), "running")
+        .await
+        .unwrap();
+
+    let swept = sweep_everything_idle(store).await;
+    assert_eq!(swept.contexts, 0, "{swept:?}");
+    assert_eq!(swept.state_keys, 0, "{swept:?}");
+
+    store
+        .remember(&index, Caller::Agent, &key("lease"), "held")
+        .await
+        .unwrap();
+    for caller in [Caller::Principal("mallory"), Caller::Anonymous] {
+        refused(store, &index, caller).await;
+    }
+    let state = store.load_state(&index, Caller::Agent).await.unwrap();
+    assert_eq!(state.get(&key("job-1")), Some("running"));
+    assert_eq!(state.get(&key("lease")), Some("held"));
+}
+
+/// A context the agent claimed for a principal is emptied by a sweep like any
+/// other, and stays that principal's: the agent's next turn there must not
+/// reopen it for whoever names it first.
+async fn a_claim_the_agent_made_outlives_a_sweep(store: &dyn Store) {
+    let inbox = cid("inbox-kept");
+    store.claim_context(&inbox, "bridge").await.unwrap();
+    store
+        .remember(&inbox, Caller::Principal("bridge"), &key("topic"), "stale")
+        .await
+        .unwrap();
+
+    let swept = sweep_everything_idle(store).await;
+    assert_eq!(swept.contexts, 1, "{swept:?}");
+    assert_eq!(swept.state_keys, 1, "{swept:?}");
+
+    // Emptied once, there is nothing left to sweep.
+    assert!(sweep_everything_idle(store).await.is_empty());
+
+    uses(store, &inbox, Caller::Agent).await.unwrap();
+    refused(store, &inbox, Caller::Principal("mallory")).await;
+    let state = store
+        .load_state(&inbox, Caller::Principal("bridge"))
+        .await
+        .unwrap();
+    assert_eq!(state.get(&key("topic")), None);
+}
+
 // ---------------------------------------------------------------- the stores
 
 macro_rules! for_each_case {
@@ -434,14 +527,17 @@ macro_rules! for_each_case {
                 no_principal_acts_as_the_agent,
                 the_agent_has_no_user_bag,
                 the_agent_claims_a_context_for_a_principal,
+                claiming_a_context_its_principal_already_holds,
                 claiming_a_context_the_agent_opened,
                 claiming_a_context_another_principal_owns,
                 claiming_an_open_context_closes_it,
                 a_reserved_context_refuses_every_caller,
                 reserving_a_context_the_agent_opened,
-                reserving_an_open_context_closes_it,
+                reserving_an_open_context_is_refused,
                 reserving_a_principals_context_is_refused,
                 a_context_the_agent_opened_is_swept_when_idle,
+                a_reservation_outlives_a_sweep,
+                a_claim_the_agent_made_outlives_a_sweep,
             );
         }
     };
