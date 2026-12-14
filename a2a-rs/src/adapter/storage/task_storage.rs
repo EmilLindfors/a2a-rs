@@ -19,14 +19,15 @@ use crate::adapter::business::push_notification::HttpPushNotificationSender;
 #[cfg(not(feature = "http-client"))]
 use crate::adapter::business::push_notification::NoopPushNotificationSender;
 use crate::domain::{
-    A2AError, Artifact, ContextId, ContextState, Conversation, Digest, Message, ReadRefresh,
-    Remembered, RetentionPolicy, Seq, SequencedMessage, StateKey, StateScope, Swept, Task, TaskId,
-    TaskPushNotificationConfig, TaskState, TaskStateExt, VersionedTask,
+    A2AError, Access, Artifact, Caller, ContextClaim, ContextId, ContextState, Conversation,
+    Digest, Message, ReadRefresh, Remembered, RetentionPolicy, Seq, SequencedMessage, StateKey,
+    StateScope, Swept, Task, TaskId, TaskPushNotificationConfig, TaskState, TaskStateExt,
+    VersionedTask,
 };
 use crate::port::{
-    AsyncContextStateStore, AsyncConversationStore, AsyncNotificationManager, AsyncPushNotifier,
-    AsyncRetention, AsyncTaskArtifacts, AsyncTaskLifecycle, AsyncTaskQuery, AsyncTaskVersioning,
-    context_state::scope_key,
+    AsyncContextOwnership, AsyncContextStateStore, AsyncConversationStore,
+    AsyncNotificationManager, AsyncPushNotifier, AsyncRetention, AsyncTaskArtifacts,
+    AsyncTaskLifecycle, AsyncTaskQuery, AsyncTaskVersioning, context_state::scope_key,
 };
 
 /// The state bag's buckets: a scope and what that scope files under, to the
@@ -67,9 +68,10 @@ pub struct InMemoryTaskStorage {
     /// rather than by position, since two concurrent compactions can append out
     /// of watermark order.
     pub(crate) digests: Arc<Mutex<HashMap<String, Vec<Digest>>>>,
-    /// The principal that first wrote to each context. `None` is unowned and
-    /// stays readable by anyone.
-    pub(crate) context_owners: Arc<Mutex<HashMap<String, Option<String>>>>,
+    /// Who may use each context: the principal that claimed it, open to
+    /// everyone, or opened by the agent and not claimed yet. A context with no
+    /// entry has never been used.
+    pub(crate) context_owners: Arc<Mutex<HashMap<String, ContextClaim>>>,
     /// The state bag, in the two buckets it is partitioned into: keyed by scope
     /// and by whatever that scope files under — a context id for
     /// [`StateScope::Context`], a principal for [`StateScope::User`]. Held apart
@@ -256,31 +258,84 @@ impl InMemoryTaskStorage {
     /// that is not the holder.
     ///
     /// One method because claim and check race otherwise: two first-turn
-    /// requests would both see "unclaimed" and both write an owner.
+    /// requests would both see "unclaimed" and both write an owner. The rule
+    /// itself is [`ContextClaim::access`], shared with the SQL adapter.
     async fn claim_or_check_context(
         &self,
         context_id: &str,
-        caller: Option<&str>,
+        caller: Caller<'_>,
     ) -> Result<(), A2AError> {
         let mut owners = self.context_owners.lock().await;
-        match owners.get(context_id) {
-            // Unowned, either because nothing claimed it or because it was
-            // claimed with no principal. Both stay open.
-            Some(None) => Ok(()),
-            Some(Some(owner)) if Some(owner.as_str()) == caller => Ok(()),
-            Some(Some(_)) => Err(A2AError::ContextAccessDenied {
-                context_id: context_id.to_string(),
-            }),
-            None => {
-                owners.insert(context_id.to_string(), caller.map(str::to_string));
-                drop(owners);
-                // The claim itself is a write — it is what inserts the SQL
-                // adapter's `contexts` row — so a context opened and then only
-                // read is idle from the moment it was opened, not never.
-                self.touch_context(context_id).await;
-                Ok(())
+        match ContextClaim::access(owners.get(context_id), caller) {
+            Access::Admit => return Ok(()),
+            Access::Deny => {
+                return Err(A2AError::ContextAccessDenied {
+                    context_id: context_id.to_string(),
+                });
+            }
+            Access::Register => {
+                owners.insert(context_id.to_string(), ContextClaim::Unclaimed);
+            }
+            // Under the lock, so nobody claimed it in between: what is written
+            // is what landed, and the caller that wrote it is admitted.
+            Access::Claim(claim) => {
+                owners.insert(context_id.to_string(), claim);
             }
         }
+        drop(owners);
+        // A claim is a write — it is what inserts or updates the SQL adapter's
+        // `contexts` row — so a context opened and then only read is idle from
+        // the moment it was opened, not never.
+        self.touch_context(context_id).await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AsyncContextOwnership for InMemoryTaskStorage {
+    // Neither method touches the context. Retention measures an assigned or
+    // reserved context by what is written in it, not by when the agent last
+    // asserted who it belongs to — the SQL adapter leaves those rows' own
+    // timestamp out of the idle query for the same reason — so a claim the
+    // agent repeats at every startup cannot keep a conversation alive forever.
+    async fn claim_context(&self, context_id: &ContextId, principal: &str) -> Result<(), A2AError> {
+        let context_id = context_id.as_str();
+        let mut owners = self.context_owners.lock().await;
+        match owners.get(context_id) {
+            Some(ContextClaim::Assigned(owner)) if owner == principal => return Ok(()),
+            // The principal claimed it itself: the agent's claim makes the
+            // same owner durable.
+            Some(ContextClaim::Owner(owner)) if owner == principal => {}
+            Some(ContextClaim::Owner(_) | ContextClaim::Assigned(_) | ContextClaim::Reserved) => {
+                return Err(A2AError::ContextAccessDenied {
+                    context_id: context_id.to_string(),
+                });
+            }
+            Some(ContextClaim::Unclaimed | ContextClaim::Open) | None => {}
+        }
+        owners.insert(
+            context_id.to_string(),
+            ContextClaim::Assigned(principal.to_string()),
+        );
+        Ok(())
+    }
+
+    async fn reserve_context(&self, context_id: &ContextId) -> Result<(), A2AError> {
+        let context_id = context_id.as_str();
+        let mut owners = self.context_owners.lock().await;
+        match owners.get(context_id) {
+            Some(ContextClaim::Reserved) => return Ok(()),
+            // An open context may hold whatever any caller wrote in it, and
+            // the agent would read that back as its own records.
+            Some(ContextClaim::Open | ContextClaim::Owner(_) | ContextClaim::Assigned(_)) => {
+                return Err(A2AError::ContextAccessDenied {
+                    context_id: context_id.to_string(),
+                });
+            }
+            Some(ContextClaim::Unclaimed) | None => {}
+        }
+        owners.insert(context_id.to_string(), ContextClaim::Reserved);
+        Ok(())
     }
 }
 
@@ -289,7 +344,7 @@ impl AsyncConversationStore for InMemoryTaskStorage {
     async fn load(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         limit: Option<u32>,
     ) -> Result<Conversation, A2AError> {
         let context_id = context_id.as_str();
@@ -343,7 +398,7 @@ impl AsyncConversationStore for InMemoryTaskStorage {
     async fn compact(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         digest: Digest,
     ) -> Result<(), A2AError> {
         let context_id = context_id.as_str();
@@ -366,7 +421,7 @@ impl AsyncContextStateStore for InMemoryTaskStorage {
     async fn load_state(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
     ) -> Result<ContextState, A2AError> {
         let context_id = context_id.as_str();
         // Claimed on read for the same reason the conversation is: whoever holds
@@ -375,12 +430,12 @@ impl AsyncContextStateStore for InMemoryTaskStorage {
 
         let state = self.context_state.lock().await;
         let mut loaded = ContextState::new();
-        // The context's own keys, then the caller's. A principal has none when
-        // the agent authenticates nobody, and nothing could have been written
-        // under one either.
+        // The context's own keys, then the caller's. Only a principal has any:
+        // nothing could have been written under an anonymous caller or the
+        // agent itself.
         let buckets = [
             Some((StateScope::Context, context_id)),
-            caller.map(|caller| (StateScope::User, caller)),
+            caller.principal().map(|caller| (StateScope::User, caller)),
         ];
         for (scope, scope_key) in buckets.into_iter().flatten() {
             let Some(bucket) = state.get(&(scope, scope_key.to_string())) else {
@@ -398,7 +453,7 @@ impl AsyncContextStateStore for InMemoryTaskStorage {
         }
         drop(state);
 
-        if let Some(caller) = caller {
+        if let Some(caller) = caller.principal() {
             self.refresh_principal(caller).await;
         }
         Ok(loaded)
@@ -407,7 +462,7 @@ impl AsyncContextStateStore for InMemoryTaskStorage {
     async fn remember(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         key: &StateKey,
         value: &str,
     ) -> Result<Remembered, A2AError> {
@@ -446,7 +501,7 @@ impl AsyncContextStateStore for InMemoryTaskStorage {
     async fn forget(
         &self,
         context_id: &ContextId,
-        caller: Option<&str>,
+        caller: Caller<'_>,
         key: &StateKey,
     ) -> Result<bool, A2AError> {
         let context_id = context_id.as_str();
@@ -869,9 +924,16 @@ impl AsyncRetention for InMemoryTaskStorage {
             // A context is idle when its last write is older than the cutoff.
             // One with no entry at all was never written and has nothing to
             // sweep, so it is skipped rather than treated as infinitely old.
+            //
+            // A context reserved for the agent is never idle: what is in it is
+            // the agent's to keep, and deleting the row would hand the id to
+            // whichever caller named it next.
             let idle: Vec<String> = touched
                 .iter()
                 .filter(|(_, at)| **at < cutoff)
+                .filter(|(context_id, _)| {
+                    !matches!(owners.get(*context_id), Some(ContextClaim::Reserved))
+                })
                 .map(|(context_id, _)| context_id.clone())
                 .collect();
 
@@ -910,6 +972,7 @@ impl AsyncRetention for InMemoryTaskStorage {
             drop(by_context);
 
             for (context_id, doomed) in sweepable {
+                let before = swept;
                 for task_id in &doomed {
                     tasks.remove(task_id);
                     versions.remove(task_id);
@@ -932,9 +995,21 @@ impl AsyncRetention for InMemoryTaskStorage {
                 swept.state_keys += state
                     .remove(&(StateScope::Context, context_id.clone()))
                     .map_or(0, |bucket| bucket.len() as u64);
-                owners.remove(&context_id);
+                // An assigned context loses its contents and keeps its owner:
+                // the agent claimed it once, at startup, and would not claim it
+                // again before the next caller arrived to take the id. Counted
+                // only when something went, as the SQL adapter only finds one
+                // that held something.
+                let removed = !doomed.is_empty() || before != swept;
                 touched.remove(&context_id);
-                swept.contexts += 1;
+                if matches!(owners.get(&context_id), Some(ContextClaim::Assigned(_))) {
+                    if removed {
+                        swept.contexts += 1;
+                    }
+                } else {
+                    owners.remove(&context_id);
+                    swept.contexts += 1;
+                }
             }
         }
 
@@ -1015,7 +1090,7 @@ mod tests {
         store
             .remember(
                 &context,
-                Some("alice"),
+                Caller::Principal("alice"),
                 &StateKey::scoped(StateScope::User, "name").unwrap(),
                 "Emil",
             )
@@ -1025,7 +1100,10 @@ mod tests {
         let long_ago = Utc::now() - chrono::TimeDelta::days(7);
         age_the_bag(&store, "alice", long_ago).await;
 
-        store.load_state(&context, Some("alice")).await.unwrap();
+        store
+            .load_state(&context, Caller::Principal("alice"))
+            .await
+            .unwrap();
 
         assert!(
             bag_written_at(&store, "alice").await > long_ago,
@@ -1045,7 +1123,7 @@ mod tests {
         store
             .remember(
                 &context,
-                Some("alice"),
+                Caller::Principal("alice"),
                 &StateKey::scoped(StateScope::User, "name").unwrap(),
                 "Emil",
             )
@@ -1053,9 +1131,15 @@ mod tests {
             .unwrap();
         age_the_bag(&store, "alice", Utc::now() - chrono::TimeDelta::days(7)).await;
 
-        store.load_state(&context, Some("alice")).await.unwrap();
+        store
+            .load_state(&context, Caller::Principal("alice"))
+            .await
+            .unwrap();
         let after_first = bag_written_at(&store, "alice").await;
-        store.load_state(&context, Some("alice")).await.unwrap();
+        store
+            .load_state(&context, Caller::Principal("alice"))
+            .await
+            .unwrap();
 
         assert_eq!(
             bag_written_at(&store, "alice").await,
@@ -1074,7 +1158,7 @@ mod tests {
         store
             .remember(
                 &context,
-                Some("alice"),
+                Caller::Principal("alice"),
                 &StateKey::scoped(StateScope::User, "name").unwrap(),
                 "Emil",
             )
@@ -1083,7 +1167,10 @@ mod tests {
         let long_ago = Utc::now() - chrono::TimeDelta::days(7);
         age_the_bag(&store, "alice", long_ago).await;
 
-        store.load_state(&context, Some("alice")).await.unwrap();
+        store
+            .load_state(&context, Caller::Principal("alice"))
+            .await
+            .unwrap();
 
         assert_eq!(bag_written_at(&store, "alice").await, long_ago);
     }
@@ -1096,7 +1183,7 @@ mod tests {
             .with_read_refresh(ReadRefresh::after(std::time::Duration::ZERO));
 
         store
-            .load_state(&cid("ctx-empty"), Some("alice"))
+            .load_state(&cid("ctx-empty"), Caller::Principal("alice"))
             .await
             .unwrap();
 
@@ -1152,7 +1239,10 @@ mod tests {
             .await
             .unwrap();
 
-        let conversation = store.load(&cid("c1"), None, None).await.unwrap();
+        let conversation = store
+            .load(&cid("c1"), Caller::Anonymous, None)
+            .await
+            .unwrap();
         assert_eq!(
             texts(&conversation),
             vec!["what is it", "Oslo", "and the population"]
@@ -1170,7 +1260,13 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(store.load(&cid("c1"), None, None).await.unwrap().is_empty());
+        assert!(
+            store
+                .load(&cid("c1"), Caller::Anonymous, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// Contexts do not leak into one another. This is the whole reason the log
@@ -1189,7 +1285,10 @@ mod tests {
             .await
             .unwrap();
 
-        let one = store.load(&cid("c1"), None, None).await.unwrap();
+        let one = store
+            .load(&cid("c1"), Caller::Anonymous, None)
+            .await
+            .unwrap();
         assert_eq!(texts(&one), vec!["in one"]);
     }
 
@@ -1207,12 +1306,15 @@ mod tests {
                 .unwrap();
         }
 
-        let before = store.load(&cid("c1"), None, None).await.unwrap();
+        let before = store
+            .load(&cid("c1"), Caller::Anonymous, None)
+            .await
+            .unwrap();
         let watermark = before.tail[1].seq;
         store
             .compact(
                 &cid("c1"),
-                None,
+                Caller::Anonymous,
                 Digest {
                     covers_through: watermark,
                     summary: "they said one and two".to_string(),
@@ -1223,7 +1325,10 @@ mod tests {
             .await
             .unwrap();
 
-        let after = store.load(&cid("c1"), None, None).await.unwrap();
+        let after = store
+            .load(&cid("c1"), Caller::Anonymous, None)
+            .await
+            .unwrap();
         assert_eq!(after.summary(), Some("they said one and two"));
         assert_eq!(texts(&after), vec!["three"]);
     }
@@ -1241,7 +1346,10 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let loaded = store.load(&cid("c1"), None, None).await.unwrap();
+        let loaded = store
+            .load(&cid("c1"), Caller::Anonymous, None)
+            .await
+            .unwrap();
 
         // The wider digest is written first, so "newest row wins" would pick the
         // narrow one and re-feed a message the summary already covers.
@@ -1252,7 +1360,7 @@ mod tests {
             store
                 .compact(
                     &cid("c1"),
-                    None,
+                    Caller::Anonymous,
                     Digest {
                         covers_through: seq,
                         summary: summary.to_string(),
@@ -1264,7 +1372,10 @@ mod tests {
                 .unwrap();
         }
 
-        let after = store.load(&cid("c1"), None, None).await.unwrap();
+        let after = store
+            .load(&cid("c1"), Caller::Anonymous, None)
+            .await
+            .unwrap();
         assert_eq!(after.summary(), Some("covers all three"));
         assert!(after.tail.is_empty(), "{:?}", texts(&after));
     }
@@ -1282,7 +1393,10 @@ mod tests {
                 .unwrap();
         }
 
-        let conversation = store.load(&cid("c1"), None, Some(2)).await.unwrap();
+        let conversation = store
+            .load(&cid("c1"), Caller::Anonymous, Some(2))
+            .await
+            .unwrap();
         assert_eq!(texts(&conversation), vec!["three", "four"]);
     }
 
@@ -1298,14 +1412,22 @@ mod tests {
             .unwrap();
 
         // First read claims it.
-        store.load(&cid("c1"), Some("alice"), None).await.unwrap();
+        store
+            .load(&cid("c1"), Caller::Principal("alice"), None)
+            .await
+            .unwrap();
         assert_eq!(
-            texts(&store.load(&cid("c1"), Some("alice"), None).await.unwrap()),
+            texts(
+                &store
+                    .load(&cid("c1"), Caller::Principal("alice"), None)
+                    .await
+                    .unwrap()
+            ),
             vec!["private"]
         );
 
         let err = store
-            .load(&cid("c1"), Some("mallory"), None)
+            .load(&cid("c1"), Caller::Principal("mallory"), None)
             .await
             .unwrap_err();
         assert!(
@@ -1317,7 +1439,7 @@ mod tests {
         let err = store
             .compact(
                 &cid("c1"),
-                Some("mallory"),
+                Caller::Principal("mallory"),
                 Digest {
                     covers_through: Seq::new(1),
                     summary: "mine now".to_string(),
@@ -1342,9 +1464,17 @@ mod tests {
             .await
             .unwrap();
 
-        store.load(&cid("c1"), None, None).await.unwrap();
+        store
+            .load(&cid("c1"), Caller::Anonymous, None)
+            .await
+            .unwrap();
         assert_eq!(
-            texts(&store.load(&cid("c1"), Some("anyone"), None).await.unwrap()),
+            texts(
+                &store
+                    .load(&cid("c1"), Caller::Principal("anyone"), None)
+                    .await
+                    .unwrap()
+            ),
             vec!["open"]
         );
     }
@@ -1354,7 +1484,7 @@ mod tests {
         let store = InMemoryTaskStorage::new();
         assert!(
             store
-                .load(&cid("never-seen"), None, None)
+                .load(&cid("never-seen"), Caller::Anonymous, None)
                 .await
                 .unwrap()
                 .is_empty()

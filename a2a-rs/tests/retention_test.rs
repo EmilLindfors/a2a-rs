@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use a2a_rs::adapter::storage::InMemoryTaskStorage;
 use a2a_rs::domain::{
-    ContextId, Message, Part, RetentionPolicy, Role, StateKey, StateScope, TaskId, TaskState,
+    Caller, ContextId, Message, Part, RetentionPolicy, Role, StateKey, StateScope, TaskId,
+    TaskState,
 };
 use a2a_rs::port::{
     AsyncContextStateStore, AsyncConversationStore, AsyncConversationStoreExt,
@@ -81,7 +82,7 @@ async fn write_a_finished_context(store: &dyn Store, context: &str, task: &str) 
     store
         .remember(
             &context,
-            Some("alice"),
+            Caller::Principal("alice"),
             &StateKey::scoped(StateScope::Context, "topic").unwrap(),
             "retention",
         )
@@ -106,7 +107,7 @@ async fn an_idle_context_is_swept_whole(store: &dyn Store) {
     );
     assert!(
         store
-            .load(&cid("ctx-idle"), Some("alice"), None)
+            .load(&cid("ctx-idle"), Caller::Principal("alice"), None)
             .await
             .unwrap()
             .is_empty(),
@@ -114,7 +115,7 @@ async fn an_idle_context_is_swept_whole(store: &dyn Store) {
     );
     assert!(
         store
-            .load_state(&cid("ctx-idle"), Some("alice"))
+            .load_state(&cid("ctx-idle"), Caller::Principal("alice"))
             .await
             .unwrap()
             .is_empty(),
@@ -175,7 +176,7 @@ async fn sweeping_contexts_leaves_user_state_alone(store: &dyn Store) {
     let context = cid("ctx-with-user-state");
     let remembered = StateKey::scoped(StateScope::User, "name").unwrap();
     store
-        .remember(&context, Some("bob"), &remembered, "Bob")
+        .remember(&context, Caller::Principal("bob"), &remembered, "Bob")
         .await
         .unwrap();
 
@@ -183,7 +184,7 @@ async fn sweeping_contexts_leaves_user_state_alone(store: &dyn Store) {
     sweep_a_month_on(store, &policy).await;
 
     let state = store
-        .load_state(&cid("some-other-context"), Some("bob"))
+        .load_state(&cid("some-other-context"), Caller::Principal("bob"))
         .await
         .unwrap();
     assert_eq!(
@@ -197,7 +198,7 @@ async fn idle_user_state_is_swept_by_its_own_knob(store: &dyn Store) {
     let context = cid("ctx-for-carol");
     let remembered = StateKey::scoped(StateScope::User, "city").unwrap();
     store
-        .remember(&context, Some("carol"), &remembered, "Bergen")
+        .remember(&context, Caller::Principal("carol"), &remembered, "Bergen")
         .await
         .unwrap();
 
@@ -208,7 +209,7 @@ async fn idle_user_state_is_swept_by_its_own_knob(store: &dyn Store) {
     assert_eq!(swept.contexts, 0, "this knob does not touch contexts");
     assert!(
         store
-            .load_state(&context, Some("carol"))
+            .load_state(&context, Caller::Principal("carol"))
             .await
             .unwrap()
             .is_empty()
@@ -276,11 +277,14 @@ async fn a_compacted_context_takes_its_digest_with_it(store: &dyn Store) {
         .await
         .unwrap();
 
-    let conversation = store.load(&context, Some("alice"), None).await.unwrap();
+    let conversation = store
+        .load(&context, Caller::Principal("alice"), None)
+        .await
+        .unwrap();
     store
         .compact_through(
             &context,
-            Some("alice"),
+            Caller::Principal("alice"),
             &conversation,
             "the short version".to_string(),
             "test-model".to_string(),
@@ -296,7 +300,7 @@ async fn a_compacted_context_takes_its_digest_with_it(store: &dyn Store) {
     assert_eq!(swept.messages, 1);
     assert!(
         store
-            .load(&context, Some("alice"), None)
+            .load(&context, Caller::Principal("alice"), None)
             .await
             .unwrap()
             .is_empty()

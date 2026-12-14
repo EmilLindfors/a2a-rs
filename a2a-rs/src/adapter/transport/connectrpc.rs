@@ -632,7 +632,10 @@ mod tests {
 
         let request_ctx = request_context(&ctx, "ctx-1");
 
-        assert_eq!(request_ctx.caller(), Some("alice"));
+        assert_eq!(
+            request_ctx.caller(),
+            crate::domain::Caller::Principal("alice")
+        );
         assert_eq!(request_ctx.context_id(), Some("ctx-1"));
     }
 
@@ -644,7 +647,7 @@ mod tests {
 
         let request_ctx = request_context(&ctx, "");
 
-        assert_eq!(request_ctx.caller(), None);
+        assert_eq!(request_ctx.caller(), crate::domain::Caller::Anonymous);
         assert_eq!(request_ctx.context_id(), None);
     }
 }

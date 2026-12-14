@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use a2a_rs::adapter::storage::InMemoryTaskStorage;
 use a2a_rs::domain::{
-    ContextId, ReadRefresh, Remembered, RetentionPolicy, StateKey, StateScope, Swept,
+    Caller, ContextId, ReadRefresh, Remembered, RetentionPolicy, StateKey, StateScope, Swept,
 };
 use a2a_rs::port::{AsyncContextStateStore, AsyncRetention};
 use chrono::{TimeDelta, Utc};
@@ -58,7 +58,7 @@ async fn a_write_says_what_the_key_held(store: &dyn Store) {
 
     assert_eq!(
         store
-            .remember(&context, Some("alice"), &topic, "retention")
+            .remember(&context, Caller::Principal("alice"), &topic, "retention")
             .await
             .unwrap(),
         Remembered::Stored,
@@ -67,7 +67,7 @@ async fn a_write_says_what_the_key_held(store: &dyn Store) {
 
     assert_eq!(
         store
-            .remember(&context, Some("alice"), &topic, "retention")
+            .remember(&context, Caller::Principal("alice"), &topic, "retention")
             .await
             .unwrap(),
         Remembered::Unchanged,
@@ -75,7 +75,7 @@ async fn a_write_says_what_the_key_held(store: &dyn Store) {
     );
 
     let replaced = store
-        .remember(&context, Some("alice"), &topic, "ownership")
+        .remember(&context, Caller::Principal("alice"), &topic, "ownership")
         .await
         .unwrap();
     assert_eq!(
@@ -91,7 +91,10 @@ async fn a_write_says_what_the_key_held(store: &dyn Store) {
     );
 
     // And the write landed, rather than the report having cost it.
-    let bag = store.load_state(&context, Some("alice")).await.unwrap();
+    let bag = store
+        .load_state(&context, Caller::Principal("alice"))
+        .await
+        .unwrap();
     assert_eq!(bag.get(&topic), Some("ownership"));
 }
 
@@ -103,14 +106,19 @@ async fn a_temp_key_reports_that_it_was_not_stored(store: &dyn Store) {
 
     assert_eq!(
         store
-            .remember(&context, Some("alice"), &draft, "half a sentence")
+            .remember(
+                &context,
+                Caller::Principal("alice"),
+                &draft,
+                "half a sentence"
+            )
             .await
             .unwrap(),
         Remembered::NotStored
     );
     assert!(
         store
-            .load_state(&context, Some("alice"))
+            .load_state(&context, Caller::Principal("alice"))
             .await
             .unwrap()
             .is_empty()
@@ -124,14 +132,24 @@ async fn a_user_key_reports_across_contexts(store: &dyn Store) {
 
     assert_eq!(
         store
-            .remember(&cid("ctx-user-a"), Some("alice"), &tone, "brief")
+            .remember(
+                &cid("ctx-user-a"),
+                Caller::Principal("alice"),
+                &tone,
+                "brief"
+            )
             .await
             .unwrap(),
         Remembered::Stored
     );
     assert_eq!(
         store
-            .remember(&cid("ctx-user-b"), Some("alice"), &tone, "thorough")
+            .remember(
+                &cid("ctx-user-b"),
+                Caller::Principal("alice"),
+                &tone,
+                "thorough"
+            )
             .await
             .unwrap(),
         Remembered::Replaced {
@@ -150,14 +168,17 @@ async fn without_a_refresh_a_read_bag_still_expires(store: &dyn Store) {
     store
         .remember(
             &context,
-            Some("alice"),
+            Caller::Principal("alice"),
             &key(StateScope::User, "name"),
             "Emil",
         )
         .await
         .unwrap();
 
-    store.load_state(&context, Some("alice")).await.unwrap();
+    store
+        .load_state(&context, Caller::Principal("alice"))
+        .await
+        .unwrap();
 
     let policy = RetentionPolicy::keep_everything().delete_user_state_idle_for(WEEK);
     assert_eq!(
@@ -175,14 +196,17 @@ async fn a_refresh_does_not_keep_the_context_alive(store: &dyn Store) {
     store
         .remember(
             &context,
-            Some("alice"),
+            Caller::Principal("alice"),
             &key(StateScope::Context, "topic"),
             "memory",
         )
         .await
         .unwrap();
 
-    store.load_state(&context, Some("alice")).await.unwrap();
+    store
+        .load_state(&context, Caller::Principal("alice"))
+        .await
+        .unwrap();
 
     let policy = RetentionPolicy::keep_everything().delete_contexts_idle_for(WEEK);
     assert_eq!(

@@ -18,7 +18,8 @@
 
 use a2a_rs::adapter::storage::SqlxTaskStorage;
 use a2a_rs::domain::{
-    ContextId, Digest, ListTasksParams, Message, Part, Role, Seq, StateKey, TaskId, TaskState,
+    Caller, ContextId, Digest, ListTasksParams, Message, Part, Role, Seq, StateKey, TaskId,
+    TaskState,
 };
 use a2a_rs::port::{
     AsyncContextStateStore, AsyncConversationStore, AsyncNotificationManager, AsyncTaskLifecycle,
@@ -296,14 +297,17 @@ async fn a_conversation_reads_back_after_its_digest() {
             .expect("update");
     }
 
-    let full = storage.load(&context, None, None).await.expect("load");
+    let full = storage
+        .load(&context, Caller::Anonymous, None)
+        .await
+        .expect("load");
     assert_eq!(texts(&full), vec!["first", "second", "third"]);
 
     let watermark = full.tail[1].seq;
     storage
         .compact(
             &context,
-            None,
+            Caller::Anonymous,
             Digest {
                 covers_through: watermark,
                 summary: "they said two things".to_string(),
@@ -314,7 +318,10 @@ async fn a_conversation_reads_back_after_its_digest() {
         .await
         .expect("compact");
 
-    let compacted = storage.load(&context, None, None).await.expect("reload");
+    let compacted = storage
+        .load(&context, Caller::Anonymous, None)
+        .await
+        .expect("reload");
     assert_eq!(
         compacted.digest.as_ref().map(|d| d.summary.as_str()),
         Some("they said two things")
@@ -338,15 +345,15 @@ async fn a_context_belongs_to_whoever_started_it() {
     let context = ctx();
 
     storage
-        .load(&context, Some("alice"), None)
+        .load(&context, Caller::Principal("alice"), None)
         .await
         .expect("alice claims it");
     storage
-        .load(&context, Some("alice"), None)
+        .load(&context, Caller::Principal("alice"), None)
         .await
         .expect("and can read it again");
 
-    let denied = storage.load(&context, Some("bob"), None).await;
+    let denied = storage.load(&context, Caller::Principal("bob"), None).await;
     assert!(
         matches!(denied, Err(A2AError::ContextAccessDenied { .. })),
         "bob must not read alice's conversation, got {denied:?}"
@@ -364,21 +371,21 @@ async fn remembered_values_round_trip_through_both_scopes() {
     let tone: StateKey = "user:tone".parse().unwrap();
 
     storage
-        .remember(&context, Some(&caller), &project, "a2a-rs")
+        .remember(&context, Caller::Principal(&caller), &project, "a2a-rs")
         .await
         .expect("write a context-scoped value");
     storage
-        .remember(&context, Some(&caller), &tone, "brief")
+        .remember(&context, Caller::Principal(&caller), &tone, "brief")
         .await
         .expect("write a user-scoped value");
     // Again, to exercise the conflict branch rather than the insert.
     storage
-        .remember(&context, Some(&caller), &project, "korps")
+        .remember(&context, Caller::Principal(&caller), &project, "korps")
         .await
         .expect("replace it");
 
     let state = storage
-        .load_state(&context, Some(&caller))
+        .load_state(&context, Caller::Principal(&caller))
         .await
         .expect("read both scopes back");
     assert_eq!(state.get(&project), Some("korps"));
@@ -387,7 +394,7 @@ async fn remembered_values_round_trip_through_both_scopes() {
     // The user-scoped half is filed under the principal, so another context of
     // the same caller reads it and nothing else.
     let elsewhere = storage
-        .load_state(&ctx(), Some(&caller))
+        .load_state(&ctx(), Caller::Principal(&caller))
         .await
         .expect("read from a context that has never seen it");
     assert_eq!(elsewhere.get(&tone), Some("brief"));
@@ -395,13 +402,13 @@ async fn remembered_values_round_trip_through_both_scopes() {
 
     assert!(
         storage
-            .forget(&context, Some(&caller), &project)
+            .forget(&context, Caller::Principal(&caller), &project)
             .await
             .expect("delete it")
     );
     assert!(
         !storage
-            .forget(&context, Some(&caller), &project)
+            .forget(&context, Caller::Principal(&caller), &project)
             .await
             .expect("and report that it was already gone")
     );

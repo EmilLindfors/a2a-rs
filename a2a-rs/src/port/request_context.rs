@@ -1,5 +1,6 @@
 //! What a transport knows about an inbound call, beyond its payload.
 
+use crate::domain::Caller;
 use crate::port::authenticator::AuthPrincipal;
 
 /// Who is calling, and which conversation the call belongs to.
@@ -23,6 +24,11 @@ use crate::port::authenticator::AuthPrincipal;
 /// against a context's recorded owner, which is why the transport has to carry
 /// it rather than the handler guessing: a handler that cannot tell two callers
 /// apart hands the second one the first one's conversation.
+///
+/// A request is never [`Caller::Agent`]: [`caller`](Self::caller) answers
+/// [`Caller::Anonymous`] or [`Caller::Principal`], whatever the authenticator
+/// named the principal. The agent's own turns are not requests, and the code
+/// that starts one names the agent itself.
 #[derive(Debug, Clone, Default)]
 pub struct RequestContext {
     /// The context id the caller supplied, if any. Empty on a first turn that
@@ -71,10 +77,15 @@ impl RequestContext {
         self.principal.as_ref()
     }
 
-    /// The authenticated principal's id — the identity a conversation is owned
-    /// by.
-    pub fn caller(&self) -> Option<&str> {
-        self.principal.as_ref().map(|p| p.id.as_str())
+    /// Who the stores act for on this request: the authenticated principal,
+    /// or [`Caller::Anonymous`] on an agent that does not authenticate.
+    ///
+    /// Never [`Caller::Agent`] — see the type's docs.
+    pub fn caller(&self) -> Caller<'_> {
+        match &self.principal {
+            Some(principal) => Caller::Principal(&principal.id),
+            None => Caller::Anonymous,
+        }
     }
 }
 
@@ -86,7 +97,7 @@ mod tests {
     fn an_anonymous_call_names_nobody() {
         let ctx = RequestContext::anonymous();
         assert_eq!(ctx.context_id(), None);
-        assert_eq!(ctx.caller(), None);
+        assert_eq!(ctx.caller(), Caller::Anonymous);
     }
 
     #[test]
@@ -104,7 +115,21 @@ mod tests {
             .with_principal(AuthPrincipal::new("alice".to_string(), "jwt".to_string()));
 
         assert_eq!(ctx.context_id(), Some("ctx-1"));
-        assert_eq!(ctx.caller(), Some("alice"));
+        assert_eq!(ctx.caller(), Caller::Principal("alice"));
         assert_eq!(ctx.principal().map(|p| p.scheme.as_str()), Some("jwt"));
+    }
+
+    /// Whatever an authenticator calls the principal — including names a
+    /// reserved-string scheme would have set aside for the agent — the request
+    /// is that principal's, never the agent's.
+    #[test]
+    fn no_principal_id_makes_a_request_the_agents() {
+        for id in ["agent", "", "korps.ledger", "Agent", "__agent__"] {
+            let ctx = RequestContext::anonymous()
+                .with_principal(AuthPrincipal::new(id.to_string(), "bearer".to_string()));
+            assert_eq!(ctx.caller(), Caller::Principal(id));
+            assert!(!ctx.caller().is_agent());
+        }
+        assert!(!RequestContext::anonymous().caller().is_agent());
     }
 }

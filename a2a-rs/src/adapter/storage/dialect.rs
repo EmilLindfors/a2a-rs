@@ -73,16 +73,18 @@ impl Dialect {
         }
     }
 
-    /// Claim a context for an owner, leaving an existing claim alone.
+    /// Record a context with an owner and a `claim` marker, leaving an
+    /// existing row alone.
     ///
     /// The whole statement per dialect rather than an "insert or ignore"
     /// fragment: PostgreSQL puts the conflict clause at the end and names the
     /// conflicting column, so there is no shared skeleton to fill in.
     pub(super) fn insert_context_if_absent(self) -> &'static str {
         match self {
-            Self::Sqlite => "INSERT OR IGNORE INTO contexts (id, owner) VALUES (?, ?)",
+            Self::Sqlite => "INSERT OR IGNORE INTO contexts (id, owner, claim) VALUES (?, ?, ?)",
             Self::Postgres => {
-                "INSERT INTO contexts (id, owner) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING"
+                "INSERT INTO contexts (id, owner, claim) VALUES ($1, $2, $3) \
+                 ON CONFLICT (id) DO NOTHING"
             }
         }
     }
@@ -256,11 +258,19 @@ impl Dialect {
     /// derived table. `input-required` and `auth-required` are deliberately not
     /// in the list — they wait on a caller who, past the retention window, is
     /// not coming back.
+    ///
+    /// Two kinds of `contexts` row are treated apart. A row the agent claimed
+    /// for a principal (`claim = 3`) does not count its own timestamp, so it is
+    /// idle by its contents alone: a sweep empties it and keeps the row, and an
+    /// emptied one has nothing left to find here. A row reserved for the agent
+    /// (`claim = 2`), or one carrying a marker this build does not know, is
+    /// never idle — the second `EXCEPT`.
     pub(super) fn idle_contexts(self) -> &'static str {
         match self {
             Self::Sqlite => concat!(
                 "SELECT ctx FROM (",
                 "SELECT id AS ctx, updated_at AS last_write FROM contexts",
+                " WHERE claim IN (0, 1)",
                 " UNION ALL SELECT context_id, updated_at FROM tasks",
                 " UNION ALL SELECT context_id, \"timestamp\" FROM task_history",
                 " WHERE context_id IS NOT NULL",
@@ -270,10 +280,12 @@ impl Dialect {
                 ") AS activity GROUP BY ctx HAVING MAX(last_write) < ?",
                 " EXCEPT SELECT context_id FROM tasks",
                 " WHERE status_state IN ('submitted', 'working', 'unknown')",
+                " EXCEPT SELECT id FROM contexts WHERE claim NOT IN (0, 1, 3)",
             ),
             Self::Postgres => concat!(
                 "SELECT ctx FROM (",
                 "SELECT id AS ctx, updated_at AS last_write FROM contexts",
+                " WHERE claim IN (0, 1)",
                 " UNION ALL SELECT context_id, updated_at FROM tasks",
                 " UNION ALL SELECT context_id, \"timestamp\" FROM task_history",
                 " WHERE context_id IS NOT NULL",
@@ -283,6 +295,7 @@ impl Dialect {
                 ") AS activity GROUP BY ctx HAVING MAX(last_write) < $1::timestamptz",
                 " EXCEPT SELECT context_id FROM tasks",
                 " WHERE status_state IN ('submitted', 'working', 'unknown')",
+                " EXCEPT SELECT id FROM contexts WHERE claim NOT IN (0, 1, 3)",
             ),
         }
     }
@@ -340,7 +353,7 @@ impl Dialect {
     }
 
     /// The base migrations, in order.
-    pub(super) fn migrations(self) -> [Migration; 8] {
+    pub(super) fn migrations(self) -> [Migration; 9] {
         match self {
             Self::Sqlite => [
                 Migration {
@@ -383,6 +396,11 @@ impl Dialect {
                     sql: include_str!("../../../migrations/sqlite/008_task_artifacts.sql"),
                     tolerates_existing_column: false,
                 },
+                Migration {
+                    name: "009_context_claim",
+                    sql: include_str!("../../../migrations/sqlite/009_context_claim.sql"),
+                    tolerates_existing_column: true,
+                },
             ],
             Self::Postgres => [
                 Migration {
@@ -423,6 +441,11 @@ impl Dialect {
                 Migration {
                     name: "008_task_artifacts",
                     sql: include_str!("../../../migrations/postgres/008_task_artifacts.sql"),
+                    tolerates_existing_column: false,
+                },
+                Migration {
+                    name: "009_context_claim",
+                    sql: include_str!("../../../migrations/postgres/009_context_claim.sql"),
                     tolerates_existing_column: false,
                 },
             ],

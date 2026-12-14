@@ -471,6 +471,87 @@ Bounded at 1024 contexts and cleared whole when it fills. A miss costs one
 `SELECT`; that is not worth an LRU, and certainly not the dependency one would
 arrive with.
 
+**The agent is a caller of its own, not the absence of one.** (2026-12-14)
+
+The stores took `caller: Option<&str>`, and an agent's own turns — a watch
+firing, a background job waking it — passed `None`, because they serve nobody.
+`None` already meant "this agent authenticates nobody", and the ownership rule
+is right for that and wrong for the agent: a context a principal claimed first
+refused the agent's turns, and one the agent opened first was `Open` for good,
+readable by any principal that guessed `inbox`. Which happened depended only on
+write order (#126).
+
+So `domain::Caller` is `Anonymous | Principal(&str) | Agent`, and both store
+ports take it. Three shapes were on the table:
+
+- *A reserved principal string* is additive and unsafe. `bearer` and `api_key`
+  name the principal by the credential, so a token with the reserved value
+  would be the agent. korps' `korps.open-jobs` and `korps.ledger` filing rests
+  on exactly that not happening.
+- *Parallel `*_as_agent` methods* are additive and safe, and double both ports
+  for one argument's worth of meaning.
+- *The enum* breaks every caller and adapter, mechanically. Every caller has to
+  change anyway to say "I am the agent", and the crate is pre-1.0.
+
+`Agent` is unreachable from the wire by construction rather than by checking:
+`RequestContext::caller` returns `Anonymous` or `Principal`, and no string is
+`Agent`. `From<Option<&str>>` maps `None` to `Anonymous`, never to `Agent`.
+
+The agent uses any context and claims none. A context it opens first needs a
+record — a digest has a foreign key to `contexts`, and retention measures idleness
+from the row — that belongs to nobody yet, which neither NULL (`Open`) nor a
+principal can say. Hence `contexts.claim` (migration 009): `0` on a row the
+agent opened, `1` on one a caller claimed (with `owner` as before), `2` on one
+reserved for the agent. The next caller that is not the agent takes a `0` row
+with `UPDATE … WHERE claim = 0` and reads back, as the insert path already did.
+Existing rows default to `1`, so nothing already claimed changes meaning. The
+rule lives once, in `ContextClaim::access`, and both adapters call it.
+
+"Claims none" is the wrong rule for the agent's *own* records — korps' index of
+open jobs and its leases on running turns, which live in a context of their own
+because the bag has no scan. Under it, the first caller to name that context
+would claim it. Those were filed under reserved principal names, which is the
+unsafe shape above. `AsyncContextOwnership::reserve_context` makes such a
+context the agent's alone: only `Caller::Agent` passes, whatever principal a
+caller names. It refuses a context a principal owns, including one an older
+build filed under a reserved name, so those records move to a context of their
+own rather than being taken over.
+
+`AsyncContextOwnership::claim_context` is the other half: the agent claims a
+shared context for the client it shares it with at startup, so the first write
+no longer decides. It also takes an `Open` context, because an agent turn
+recorded before this change is indistinguishable from an anonymous caller's,
+and claiming it is the only way to close one. That makes the claim cache's
+"the answer cannot change" no longer literally true, and it does not need to
+be: the store evicts what it re-claims, and on another replica the change only
+narrows — the stale entry admits, for a few seconds, the callers every replica
+admitted until then. A context another principal owns is never handed over.
+
+An adversarial review turned up four ways the first cut of this fell short,
+and the shape changed with them:
+
+- *A sweep undid both.* Retention deleted a reserved row like any other, and
+  the agent's next write recreated it unclaimed, so the first principal to name
+  `korps.open-jobs` took the agent's records. A claimed `inbox` went the same
+  way back to write order, until the next restart. A reserved context is now
+  never idle, and `claim_context` writes `claim = 3`, *assigned*: it admits the
+  same callers as an owner, and a sweep empties it but keeps the row. The idle
+  query leaves an assigned row's own timestamp out, so an emptied one is not
+  found again, and the agent re-claiming at every startup does not keep a
+  conversation alive. The context-row delete is conditional (`claim IN (0, 1)`)
+  so a reservation landing mid-sweep survives it.
+- *Older builds read NULL as open.* They select `owner` alone, so unclaimed and
+  reserved rows written with NULL would admit every principal while replicas
+  overlap or after a rollback. Those rows now carry a random per-row
+  placeholder owner; an older build refuses everyone, and this one reads them
+  by `claim`.
+- *Reserving an open context adopted what was in it.* Any caller could have
+  written there. `reserve_context` now takes only an absent or agent-opened
+  context. That also removes the one cross-replica cache window that mattered:
+  neither of those is ever cached.
+- *An unknown marker read as open.* It is now an error for every caller, and
+  never idle, until a build that knows it reads the row.
+
 **Neither dialect will hand back the row an upsert replaced.** (2026-08-25)
 
 `remember` reports what the key held, and getting that out of one statement

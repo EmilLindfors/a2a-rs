@@ -56,7 +56,7 @@ impl AsyncMessageHandler for RecordingHandler {
         ctx: &RequestContext,
     ) -> Result<Task, A2AError> {
         self.seen.lock().expect("not poisoned").push((
-            ctx.caller().map(str::to_string),
+            ctx.caller().principal().map(str::to_string),
             ctx.context_id().map(str::to_string),
         ));
         Ok(Task::builder()

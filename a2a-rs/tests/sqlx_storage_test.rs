@@ -3,7 +3,7 @@
 #[cfg(feature = "sqlx-storage")]
 mod sqlx_tests {
     use a2a_rs::adapter::storage::{DatabaseConfig, SqlxStorageBuilder, SqlxTaskStorage};
-    use a2a_rs::domain::TaskState;
+    use a2a_rs::domain::{Caller, TaskState};
     use a2a_rs::port::{
         AsyncContextStateStore, AsyncConversationStore, AsyncNotificationManager,
         AsyncStreamingHandler, AsyncTaskLifecycle, AsyncTaskQuery, AsyncTaskVersioning,
@@ -80,7 +80,7 @@ mod sqlx_tests {
             )
             .await?;
 
-        let conversation = storage.load(&cid("c1"), None, None).await?;
+        let conversation = storage.load(&cid("c1"), Caller::Anonymous, None).await?;
         assert_eq!(
             texts(&conversation),
             vec!["what is it", "Oslo", "and the population"]
@@ -104,7 +104,10 @@ mod sqlx_tests {
                 .await?;
         }
 
-        assert_eq!(texts(&storage.load(&cid("c1"), None, None).await?), written);
+        assert_eq!(
+            texts(&storage.load(&cid("c1"), Caller::Anonymous, None).await?),
+            written
+        );
         Ok(())
     }
 
@@ -122,7 +125,7 @@ mod sqlx_tests {
             .await?;
 
         assert_eq!(
-            texts(&storage.load(&cid("c1"), None, None).await?),
+            texts(&storage.load(&cid("c1"), Caller::Anonymous, None).await?),
             vec!["in one"]
         );
         Ok(())
@@ -142,11 +145,11 @@ mod sqlx_tests {
                 .await?;
         }
 
-        let before = storage.load(&cid("c1"), None, None).await?;
+        let before = storage.load(&cid("c1"), Caller::Anonymous, None).await?;
         storage
             .compact(
                 &cid("c1"),
-                None,
+                Caller::Anonymous,
                 Digest {
                     covers_through: before.tail[1].seq,
                     summary: "they said one and two".to_string(),
@@ -156,7 +159,7 @@ mod sqlx_tests {
             )
             .await?;
 
-        let after = storage.load(&cid("c1"), None, None).await?;
+        let after = storage.load(&cid("c1"), Caller::Anonymous, None).await?;
         assert_eq!(after.summary(), Some("they said one and two"));
         assert_eq!(texts(&after), vec!["three"]);
         Ok(())
@@ -177,7 +180,7 @@ mod sqlx_tests {
                 .update_status(&tid("t1"), TaskState::Working, Some(said(text)))
                 .await?;
         }
-        let loaded = storage.load(&cid("c1"), None, None).await?;
+        let loaded = storage.load(&cid("c1"), Caller::Anonymous, None).await?;
 
         // Widest written first, so "newest row wins" would pick the narrow one
         // and re-feed a message the summary already covers.
@@ -188,7 +191,7 @@ mod sqlx_tests {
             storage
                 .compact(
                     &cid("c1"),
-                    None,
+                    Caller::Anonymous,
                     Digest {
                         covers_through: seq,
                         summary: summary.to_string(),
@@ -199,7 +202,7 @@ mod sqlx_tests {
                 .await?;
         }
 
-        let after = storage.load(&cid("c1"), None, None).await?;
+        let after = storage.load(&cid("c1"), Caller::Anonymous, None).await?;
         assert_eq!(after.summary(), Some("covers all three"));
         assert!(after.tail.is_empty(), "{:?}", texts(&after));
         Ok(())
@@ -218,7 +221,7 @@ mod sqlx_tests {
         }
 
         assert_eq!(
-            texts(&storage.load(&cid("c1"), None, Some(2)).await?),
+            texts(&storage.load(&cid("c1"), Caller::Anonymous, Some(2)).await?),
             vec!["three", "four"]
         );
         Ok(())
@@ -235,14 +238,20 @@ mod sqlx_tests {
             .update_status(&tid("t1"), TaskState::Completed, Some(said("private")))
             .await?;
 
-        storage.load(&cid("c1"), Some("alice"), None).await?;
+        storage
+            .load(&cid("c1"), Caller::Principal("alice"), None)
+            .await?;
         assert_eq!(
-            texts(&storage.load(&cid("c1"), Some("alice"), None).await?),
+            texts(
+                &storage
+                    .load(&cid("c1"), Caller::Principal("alice"), None)
+                    .await?
+            ),
             vec!["private"]
         );
 
         let err = storage
-            .load(&cid("c1"), Some("mallory"), None)
+            .load(&cid("c1"), Caller::Principal("mallory"), None)
             .await
             .expect_err("another principal must be refused");
         assert!(
@@ -275,7 +284,11 @@ mod sqlx_tests {
             let storage = storage.clone();
             claimants.spawn(async move {
                 storage
-                    .load(&cid("c1"), Some(&format!("principal-{n}")), None)
+                    .load(
+                        &cid("c1"),
+                        Caller::Principal(&format!("principal-{n}")),
+                        None,
+                    )
                     .await
             });
         }
@@ -303,9 +316,13 @@ mod sqlx_tests {
             .update_status(&tid("t1"), TaskState::Completed, Some(said("open")))
             .await?;
 
-        storage.load(&cid("c1"), None, None).await?;
+        storage.load(&cid("c1"), Caller::Anonymous, None).await?;
         assert_eq!(
-            texts(&storage.load(&cid("c1"), Some("anyone"), None).await?),
+            texts(
+                &storage
+                    .load(&cid("c1"), Caller::Principal("anyone"), None)
+                    .await?
+            ),
             vec!["open"]
         );
         Ok(())
@@ -318,7 +335,7 @@ mod sqlx_tests {
         let storage = create_test_storage().await?;
         assert!(
             storage
-                .load(&cid("never-seen"), None, None)
+                .load(&cid("never-seen"), Caller::Anonymous, None)
                 .await?
                 .is_empty()
         );
@@ -882,12 +899,17 @@ mod sqlx_tests {
         let storage = create_test_storage().await?;
 
         storage
-            .remember(&cid("c1"), None, &key("project"), "a2a-rs")
+            .remember(&cid("c1"), Caller::Anonymous, &key("project"), "a2a-rs")
             .await?;
 
-        let here = storage.load_state(&cid("c1"), None).await?;
+        let here = storage.load_state(&cid("c1"), Caller::Anonymous).await?;
         assert_eq!(here.get(&key("project")), Some("a2a-rs"));
-        assert!(storage.load_state(&cid("c2"), None).await?.is_empty());
+        assert!(
+            storage
+                .load_state(&cid("c2"), Caller::Anonymous)
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -899,13 +921,22 @@ mod sqlx_tests {
         let storage = create_test_storage().await?;
 
         storage
-            .remember(&cid("c1"), Some("alice"), &key("user:tone"), "brief")
+            .remember(
+                &cid("c1"),
+                Caller::Principal("alice"),
+                &key("user:tone"),
+                "brief",
+            )
             .await?;
 
-        let elsewhere = storage.load_state(&cid("c2"), Some("alice")).await?;
+        let elsewhere = storage
+            .load_state(&cid("c2"), Caller::Principal("alice"))
+            .await?;
         assert_eq!(elsewhere.get(&key("user:tone")), Some("brief"));
 
-        let someone_else = storage.load_state(&cid("c3"), Some("bob")).await?;
+        let someone_else = storage
+            .load_state(&cid("c3"), Caller::Principal("bob"))
+            .await?;
         assert!(someone_else.is_empty());
         Ok(())
     }
@@ -918,10 +949,15 @@ mod sqlx_tests {
         let storage = create_test_storage().await?;
 
         let refused = storage
-            .remember(&cid("c1"), None, &key("user:tone"), "brief")
+            .remember(&cid("c1"), Caller::Anonymous, &key("user:tone"), "brief")
             .await;
         assert!(matches!(refused, Err(A2AError::InvalidParams(_))));
-        assert!(storage.load_state(&cid("c1"), None).await?.is_empty());
+        assert!(
+            storage
+                .load_state(&cid("c1"), Caller::Anonymous)
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -932,13 +968,13 @@ mod sqlx_tests {
         let storage = create_test_storage().await?;
 
         storage
-            .remember(&cid("c1"), None, &key("project"), "old")
+            .remember(&cid("c1"), Caller::Anonymous, &key("project"), "old")
             .await?;
         storage
-            .remember(&cid("c1"), None, &key("project"), "new")
+            .remember(&cid("c1"), Caller::Anonymous, &key("project"), "new")
             .await?;
 
-        let state = storage.load_state(&cid("c1"), None).await?;
+        let state = storage.load_state(&cid("c1"), Caller::Anonymous).await?;
         assert_eq!(state.len(), 1);
         assert_eq!(state.get(&key("project")), Some("new"));
         Ok(())
@@ -950,11 +986,24 @@ mod sqlx_tests {
         let storage = create_test_storage().await?;
 
         storage
-            .remember(&cid("c1"), None, &key("project"), "a2a-rs")
+            .remember(&cid("c1"), Caller::Anonymous, &key("project"), "a2a-rs")
             .await?;
-        assert!(storage.forget(&cid("c1"), None, &key("project")).await?);
-        assert!(!storage.forget(&cid("c1"), None, &key("project")).await?);
-        assert!(storage.load_state(&cid("c1"), None).await?.is_empty());
+        assert!(
+            storage
+                .forget(&cid("c1"), Caller::Anonymous, &key("project"))
+                .await?
+        );
+        assert!(
+            !storage
+                .forget(&cid("c1"), Caller::Anonymous, &key("project"))
+                .await?
+        );
+        assert!(
+            storage
+                .load_state(&cid("c1"), Caller::Anonymous)
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -966,16 +1015,28 @@ mod sqlx_tests {
         let storage = create_test_storage().await?;
 
         storage
-            .remember(&cid("c1"), Some("alice"), &key("project"), "a2a-rs")
+            .remember(
+                &cid("c1"),
+                Caller::Principal("alice"),
+                &key("project"),
+                "a2a-rs",
+            )
             .await?;
 
         assert!(matches!(
-            storage.load_state(&cid("c1"), Some("bob")).await,
+            storage
+                .load_state(&cid("c1"), Caller::Principal("bob"))
+                .await,
             Err(A2AError::ContextAccessDenied { .. })
         ));
         assert!(matches!(
             storage
-                .remember(&cid("c1"), Some("bob"), &key("project"), "theirs")
+                .remember(
+                    &cid("c1"),
+                    Caller::Principal("bob"),
+                    &key("project"),
+                    "theirs"
+                )
                 .await,
             Err(A2AError::ContextAccessDenied { .. })
         ));
@@ -992,15 +1053,27 @@ mod sqlx_tests {
 
         let storage = SqlxTaskStorage::new(&url).await?;
         storage
-            .remember(&cid("c1"), Some("alice"), &key("project"), "a2a-rs")
+            .remember(
+                &cid("c1"),
+                Caller::Principal("alice"),
+                &key("project"),
+                "a2a-rs",
+            )
             .await?;
         storage
-            .remember(&cid("c1"), Some("alice"), &key("user:tone"), "brief")
+            .remember(
+                &cid("c1"),
+                Caller::Principal("alice"),
+                &key("user:tone"),
+                "brief",
+            )
             .await?;
         drop(storage);
 
         let restarted = SqlxTaskStorage::new(&url).await?;
-        let state = restarted.load_state(&cid("c1"), Some("alice")).await?;
+        let state = restarted
+            .load_state(&cid("c1"), Caller::Principal("alice"))
+            .await?;
         assert_eq!(state.get(&key("project")), Some("a2a-rs"));
         assert_eq!(state.get(&key("user:tone")), Some("brief"));
         Ok(())
