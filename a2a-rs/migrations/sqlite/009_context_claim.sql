@@ -1,0 +1,23 @@
+-- v0.12.0 Migration: who may use a context, beyond its owner.
+--
+-- `contexts.owner` could say two things: a principal, or NULL for a context
+-- opened by an anonymous caller and so open to everyone. The agent's own turns
+-- (a watch firing, a background job waking it) need two more answers, and
+-- neither NULL nor a principal can give them:
+--
+--   claim = 0  opened by the agent and not claimed yet. The row exists (a
+--              digest has to refer to it, and retention measures from it), and
+--              the next caller that is not the agent claims it.
+--   claim = 1  claimed by a caller: `owner` is the principal, or NULL for open.
+--   claim = 2  reserved for the agent, which keeps its own records there. No
+--              caller may use it, whatever principal it names. `owner` is NULL.
+--
+-- Every row already here was written by a caller's claim, so the default marks
+-- it so. An agent turn recorded before this column existed is indistinguishable
+-- from an anonymous caller's and stays open; `AsyncContextOwnership` is how an
+-- agent closes one.
+--
+-- Kept in its own file because SQLite cannot express ADD COLUMN idempotently;
+-- see `run_base_migrations`, which tolerates the duplicate-column error.
+
+ALTER TABLE contexts ADD COLUMN claim INTEGER NOT NULL DEFAULT 1;

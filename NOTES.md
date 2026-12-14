@@ -500,13 +500,24 @@ ports take it. Three shapes were on the table:
 The agent uses any context and claims none. A context it opens first needs a
 record — a digest has a foreign key to `contexts`, and retention measures idleness
 from the row — that belongs to nobody yet, which neither NULL (`Open`) nor a
-principal can say. Hence `contexts.claimed` (migration 009), `0` only on a row
-the agent opened; the next caller that is not the agent takes it with
-`UPDATE … WHERE claimed = 0` and reads back, as the insert path already did.
+principal can say. Hence `contexts.claim` (migration 009): `0` on a row the
+agent opened, `1` on one a caller claimed (with `owner` as before), `2` on one
+reserved for the agent. The next caller that is not the agent takes a `0` row
+with `UPDATE … WHERE claim = 0` and reads back, as the insert path already did.
 Existing rows default to `1`, so nothing already claimed changes meaning. The
 rule lives once, in `ContextClaim::access`, and both adapters call it.
 
-`AsyncContextOwnership::claim_context` is the second half: the agent claims a
+"Claims none" is the wrong rule for the agent's *own* records — korps' index of
+open jobs and its leases on running turns, which live in a context of their own
+because the bag has no scan. Under it, the first caller to name that context
+would claim it. Those were filed under reserved principal names, which is the
+unsafe shape above. `AsyncContextOwnership::reserve_context` makes such a
+context the agent's alone: only `Caller::Agent` passes, whatever principal a
+caller names. It refuses a context a principal owns, including one an older
+build filed under a reserved name, so those records move to a context of their
+own rather than being taken over.
+
+`AsyncContextOwnership::claim_context` is the other half: the agent claims a
 shared context for the client it shares it with at startup, so the first write
 no longer decides. It also takes an `Open` context, because an agent turn
 recorded before this change is indistinguishable from an anonymous caller's,

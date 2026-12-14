@@ -73,7 +73,7 @@ impl Dialect {
         }
     }
 
-    /// Record a context with an owner and a `claimed` flag, leaving an
+    /// Record a context with an owner and a `claim` marker, leaving an
     /// existing row alone.
     ///
     /// The whole statement per dialect rather than an "insert or ignore"
@@ -81,9 +81,9 @@ impl Dialect {
     /// conflicting column, so there is no shared skeleton to fill in.
     pub(super) fn insert_context_if_absent(self) -> &'static str {
         match self {
-            Self::Sqlite => "INSERT OR IGNORE INTO contexts (id, owner, claimed) VALUES (?, ?, ?)",
+            Self::Sqlite => "INSERT OR IGNORE INTO contexts (id, owner, claim) VALUES (?, ?, ?)",
             Self::Postgres => {
-                "INSERT INTO contexts (id, owner, claimed) VALUES ($1, $2, $3) \
+                "INSERT INTO contexts (id, owner, claim) VALUES ($1, $2, $3) \
                  ON CONFLICT (id) DO NOTHING"
             }
         }
@@ -386,8 +386,8 @@ impl Dialect {
                     tolerates_existing_column: false,
                 },
                 Migration {
-                    name: "009_context_claimed",
-                    sql: include_str!("../../../migrations/sqlite/009_context_claimed.sql"),
+                    name: "009_context_claim",
+                    sql: include_str!("../../../migrations/sqlite/009_context_claim.sql"),
                     tolerates_existing_column: true,
                 },
             ],
@@ -433,8 +433,8 @@ impl Dialect {
                     tolerates_existing_column: false,
                 },
                 Migration {
-                    name: "009_context_claimed",
-                    sql: include_str!("../../../migrations/postgres/009_context_claimed.sql"),
+                    name: "009_context_claim",
+                    sql: include_str!("../../../migrations/postgres/009_context_claim.sql"),
                     tolerates_existing_column: false,
                 },
             ],

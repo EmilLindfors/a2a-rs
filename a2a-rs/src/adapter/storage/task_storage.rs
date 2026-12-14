@@ -298,7 +298,7 @@ impl AsyncContextOwnership for InMemoryTaskStorage {
         let mut owners = self.context_owners.lock().await;
         match owners.get(context_id) {
             Some(ContextClaim::Owner(owner)) if owner == principal => return Ok(()),
-            Some(ContextClaim::Owner(_)) => {
+            Some(ContextClaim::Owner(_) | ContextClaim::Reserved) => {
                 return Err(A2AError::ContextAccessDenied {
                     context_id: context_id.to_string(),
                 });
@@ -309,6 +309,24 @@ impl AsyncContextOwnership for InMemoryTaskStorage {
             context_id.to_string(),
             ContextClaim::Owner(principal.to_string()),
         );
+        drop(owners);
+        self.touch_context(context_id).await;
+        Ok(())
+    }
+
+    async fn reserve_context(&self, context_id: &ContextId) -> Result<(), A2AError> {
+        let context_id = context_id.as_str();
+        let mut owners = self.context_owners.lock().await;
+        match owners.get(context_id) {
+            Some(ContextClaim::Reserved) => return Ok(()),
+            Some(ContextClaim::Owner(_)) => {
+                return Err(A2AError::ContextAccessDenied {
+                    context_id: context_id.to_string(),
+                });
+            }
+            Some(ContextClaim::Unclaimed | ContextClaim::Open) | None => {}
+        }
+        owners.insert(context_id.to_string(), ContextClaim::Reserved);
         drop(owners);
         self.touch_context(context_id).await;
         Ok(())

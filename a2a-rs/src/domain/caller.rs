@@ -21,7 +21,9 @@
 /// - [`Agent`](Self::Agent): a turn the agent starts on its own — a watch firing,
 ///   a background job waking it — which serves no caller. It may use any
 ///   context, and claims none: a context it opens stays unclaimed until a
-///   principal (or an anonymous caller) uses it.
+///   principal (or an anonymous caller) uses it. A context the agent keeps its
+///   own records in is reserved for it instead, with
+///   [`AsyncContextOwnership::reserve_context`](crate::port::AsyncContextOwnership::reserve_context).
 ///
 /// The first two used to be one `Option<&str>`, with `None` standing for both
 /// "this agent authenticates nobody" and "the agent itself". The ownership rule
@@ -106,6 +108,11 @@ pub(crate) enum ContextClaim {
     Open,
     /// Claimed by this principal. Only it, and the agent, may use the context.
     Owner(String),
+    /// Reserved for the agent, by
+    /// [`AsyncContextOwnership::reserve_context`](crate::port::AsyncContextOwnership::reserve_context):
+    /// somewhere it keeps its own records. No caller may use it, whatever it is
+    /// called.
+    Reserved,
 }
 
 /// What a store has to do before serving a call, given the claim it read.
@@ -149,6 +156,7 @@ impl ContextClaim {
                 Some(claim) => Access::Claim(claim),
                 None => Access::Admit,
             },
+            (Some(Self::Reserved), _) => Access::Deny,
             (Some(Self::Open), _) => Access::Admit,
             (Some(Self::Owner(owner)), Caller::Principal(id)) if owner == id => Access::Admit,
             (Some(Self::Owner(_)), _) => Access::Deny,
@@ -185,7 +193,12 @@ mod tests {
 
         #[test]
         fn the_agent_uses_any_context_and_claims_none() {
-            for claim in [ContextClaim::Unclaimed, ContextClaim::Open, owner("alice")] {
+            for claim in [
+                ContextClaim::Unclaimed,
+                ContextClaim::Open,
+                owner("alice"),
+                ContextClaim::Reserved,
+            ] {
                 assert_eq!(
                     ContextClaim::access(Some(&claim), Caller::Agent),
                     Access::Admit
@@ -223,6 +236,18 @@ mod tests {
                 ContextClaim::access(Some(&claim), Caller::Anonymous),
                 Access::Deny
             );
+        }
+
+        #[test]
+        fn a_reserved_context_admits_the_agent_only() {
+            let claim = ContextClaim::Reserved;
+            assert_eq!(
+                ContextClaim::access(Some(&claim), Caller::Agent),
+                Access::Admit
+            );
+            for caller in [Caller::Anonymous, Caller::Principal("korps.open-jobs")] {
+                assert_eq!(ContextClaim::access(Some(&claim), caller), Access::Deny);
+            }
         }
 
         #[test]

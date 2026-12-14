@@ -306,6 +306,84 @@ async fn claiming_an_open_context_closes_it(store: &dyn Store) {
     uses(store, &inbox, Caller::Agent).await.unwrap();
 }
 
+// ---------------------------------------------------------- reserve_context
+
+/// Where the agent keeps its own records: no caller gets in, whatever it is
+/// called — including the reserved principal names this replaces, and one a
+/// bearer token produces.
+async fn a_reserved_context_refuses_every_caller(store: &dyn Store) {
+    let index = cid("korps.open-jobs");
+    store.reserve_context(&index).await.unwrap();
+    // Every startup reserves again.
+    store.reserve_context(&index).await.unwrap();
+
+    uses(store, &index, Caller::Agent).await.unwrap();
+    for caller in [
+        Caller::Anonymous,
+        BOB,
+        Caller::Principal("korps.open-jobs"),
+        Caller::Principal("agent"),
+    ] {
+        refused(store, &index, caller).await;
+    }
+    let principal = BearerTokenAuthenticator::new(vec!["korps.open-jobs".to_string()])
+        .authenticate(&AuthContext::new(
+            "bearer".to_string(),
+            "korps.open-jobs".to_string(),
+        ))
+        .await
+        .unwrap();
+    let request = RequestContext::anonymous()
+        .with_context(index.as_str())
+        .with_principal(principal);
+    refused(store, &index, request.caller()).await;
+
+    // Nor can it be handed to a principal afterwards.
+    let err = store.claim_context(&index, "bridge").await.unwrap_err();
+    assert!(
+        matches!(err, A2AError::ContextAccessDenied { .. }),
+        "{err:?}"
+    );
+    uses(store, &index, Caller::Agent).await.unwrap();
+}
+
+async fn reserving_a_context_the_agent_opened(store: &dyn Store) {
+    let index = cid("index-after-agent");
+    uses(store, &index, Caller::Agent).await.unwrap();
+
+    store.reserve_context(&index).await.unwrap();
+    refused(store, &index, ALICE).await;
+    refused(store, &index, Caller::Anonymous).await;
+    uses(store, &index, Caller::Agent).await.unwrap();
+}
+
+/// An open context is closed by reserving it, and a cached open answer does
+/// not outlive the reservation.
+async fn reserving_an_open_context_closes_it(store: &dyn Store) {
+    let index = cid("index-open");
+    uses(store, &index, Caller::Anonymous).await.unwrap();
+    uses(store, &index, ALICE).await.unwrap();
+
+    store.reserve_context(&index).await.unwrap();
+    refused(store, &index, ALICE).await;
+    refused(store, &index, Caller::Anonymous).await;
+    uses(store, &index, Caller::Agent).await.unwrap();
+}
+
+/// A principal's conversation is not where the agent's records go.
+async fn reserving_a_principals_context_is_refused(store: &dyn Store) {
+    let inbox = cid("index-owned");
+    uses(store, &inbox, ALICE).await.unwrap();
+
+    let err = store.reserve_context(&inbox).await.unwrap_err();
+    assert!(
+        matches!(err, A2AError::ContextAccessDenied { .. }),
+        "{err:?}"
+    );
+    uses(store, &inbox, ALICE).await.unwrap();
+    refused(store, &inbox, BOB).await;
+}
+
 // ------------------------------------------------------------------ retention
 
 /// A context the agent opened ages like any other, and once swept its id is
@@ -359,6 +437,10 @@ macro_rules! for_each_case {
                 claiming_a_context_the_agent_opened,
                 claiming_a_context_another_principal_owns,
                 claiming_an_open_context_closes_it,
+                a_reserved_context_refuses_every_caller,
+                reserving_a_context_the_agent_opened,
+                reserving_an_open_context_closes_it,
+                reserving_a_principals_context_is_refused,
                 a_context_the_agent_opened_is_swept_when_idle,
             );
         }
