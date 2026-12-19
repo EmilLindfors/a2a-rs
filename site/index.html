@@ -11,6 +11,7 @@
 <meta property="og:url" content="https://emillindfors.github.io/a2a-rs/">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="application/atom+xml" title="a2a-rs news" href="https://emillindfors.github.io/a2a-rs/news/feed.xml">
 <style>
   :root {
     --bg: #fbfaf8;
@@ -241,6 +242,14 @@
   .callout h2 { font-size: 26px; }
   .callout p { color: var(--muted); margin: 0; }
 
+  /* Latest news strip */
+  .latest { margin: 20px 0 0; font-size: 15px; color: var(--muted); }
+  .latest .tag {
+    font: 600 11px var(--sans); text-transform: uppercase; letter-spacing: .05em;
+    color: var(--accent); background: var(--accent-soft);
+    padding: 3px 8px; border-radius: 999px; margin-right: 6px;
+  }
+
   footer { padding: 40px 0 56px; color: var(--muted); font-size: 14px; border-top: 1px solid var(--border); }
   footer .wrap { display: flex; gap: 24px; flex-wrap: wrap; justify-content: space-between; }
   footer ul { display: flex; gap: 20px; list-style: none; margin: 0; padding: 0; }
@@ -261,6 +270,7 @@
       <li class="opt"><a href="#start">Quick start</a></li>
       <li class="opt"><a href="#crates">Crates</a></li>
       <li class="opt"><a href="#protocol">Protocol</a></li>
+      <li><a href="news/">News</a></li>
       <li><a href="https://docs.rs/a2a-rs">Docs</a></li>
       <li><a href="https://github.com/EmilLindfors/a2a-rs">GitHub</a></li>
     </ul>
@@ -336,6 +346,10 @@
       <li><strong>3 transports</strong><span>ConnectRPC, JSON-RPC 2.0, HTTP+JSON</span></li>
       <li><strong>MIT</strong><span>Use it, ship it, sell it</span></li>
     </ul>
+    <p class="latest">
+      <span class="tag">New</span>
+      <a href="news/ap2-v0-2/">AP2 v0.2 support in a2a-ap2 0.6.0</a>
+    </p>
   </div>
 </header>
 
@@ -503,7 +517,7 @@ a2acli stream t1 --resilient          # follow a task, reconnecting on drop</cod
       <div class="tabpanel" role="tabpanel" id="tab-toml" aria-labelledby="t-toml" hidden>
         <span class="no-js-label">Cargo.toml</span>
 <pre><code data-lang="toml">[dependencies]
-a2a-rs = { version = "0.10", features = ["http-server", "http-client"] }
+a2a-rs = { version = "0.12", features = ["http-server", "http-client"] }
 
 # Or pick other features:
 #   jsonrpc-server / jsonrpc-client   the spec's JSON-RPC 2.0 and HTTP+JSON bindings
@@ -559,9 +573,9 @@ a2a-rs = { version = "0.10", features = ["http-server", "http-client"] }
       </div>
       <div class="card crate">
         <div class="head"><h3>a2a-ap2</h3><img src="https://img.shields.io/crates/v/a2a-ap2.svg?label=" alt="latest a2a-ap2 version" loading="lazy"></div>
-        <p>The Agent Payments Protocol: typed, validated mandates, payment
-          requests and receipts, and helpers to carry them in A2A messages and
-          agent cards.</p>
+        <p>AP2 v0.2: payment and checkout mandates as SD-JWT delegation
+          chains, constraint evaluation, signed receipts, and helpers to carry
+          them in A2A messages and agent cards.</p>
         <div class="links"><a href="https://docs.rs/a2a-ap2">docs.rs</a><a href="https://crates.io/crates/a2a-ap2">crates.io</a><a href="https://github.com/EmilLindfors/a2a-rs/tree/master/a2a-ap2">source</a></div>
       </div>
       <div class="card crate">
@@ -660,6 +674,7 @@ a2a-rs = { version = "0.10", features = ["http-server", "http-client"] }
   <div class="wrap">
     <span>a2a-rs · MIT licensed · an implementation of the <a href="https://a2a-protocol.org/">A2A protocol</a></span>
     <ul>
+      <li><a href="news/">News</a></li>
       <li><a href="https://github.com/EmilLindfors/a2a-rs">GitHub</a></li>
       <li><a href="https://docs.rs/a2a-rs">docs.rs</a></li>
       <li><a href="https://crates.io/crates/a2a-rs">crates.io</a></li>
