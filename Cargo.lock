@@ -10,6 +10,7 @@ dependencies = [
  "base64 0.23.1",
  "buffa",
  "buffa-types",
+ "chrono",
  "getrandom 0.4.3",
  "p256",
  "serde",

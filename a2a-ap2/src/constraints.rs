@@ -6,13 +6,18 @@
 //! means the closed mandate satisfies every constraint.
 //!
 //! The line-item constraint evaluation uses a maximal-flow matching over
-//! requirement slots and checkout items, mirroring the upstream AP2 SDK.
+//! requirement slots and checkout items; every requirement slot must be filled
+//! and every positive-quantity cart item assigned.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use chrono::{DateTime, Months, Utc};
+
+use crate::crypto::now_unix_seconds;
+
 use super::types::{
     Checkout, CheckoutConstraint, LineItem, LineItemRequirement, Merchant, OpenCheckoutMandate,
-    OpenPaymentMandate, PaymentConstraint, PaymentMandate,
+    OpenPaymentMandate, PaymentConstraint, PaymentMandate, RecurrenceFrequency,
 };
 
 /// Aggregated usage context for a mandate, required by stateful constraints
@@ -23,7 +28,9 @@ pub struct MandateContext {
     pub total_amount: i64,
     /// Number of times this open mandate has already been used.
     pub total_uses: u32,
-    /// Unix timestamp (seconds) of the most recent use, if any.
+    /// Unix timestamp (seconds) of the most recent use, if any. Required to
+    /// evaluate the `frequency` of `payment.agent_recurrence` when
+    /// `total_uses > 0`.
     pub last_used_date: Option<f64>,
 }
 
@@ -77,12 +84,14 @@ pub fn check_payment_constraints(
         }
     }
 
+    let now = now_unix_seconds() as f64;
     for constraint in &open_mandate.constraints {
         evaluate_payment_constraint(
             constraint,
             closed_payment,
             open_checkout_hash,
             mandate_context,
+            now,
             &mut violations,
         );
     }
@@ -141,6 +150,7 @@ fn evaluate_payment_constraint(
     closed: &PaymentMandate,
     open_checkout_hash: Option<&str>,
     mandate_context: Option<&MandateContext>,
+    now: f64,
     violations: &mut Vec<String>,
 ) {
     match constraint {
@@ -188,20 +198,28 @@ fn evaluate_payment_constraint(
             Some(_) => {}
         },
         PaymentConstraint::AgentRecurrence {
-            max_occurrences, ..
+            frequency,
+            max_occurrences,
         } => {
-            if let Some(limit) = max_occurrences {
-                match mandate_context {
-                    None => violations.push(
+            let needs_context = max_occurrences.is_some()
+                || !matches!(frequency, RecurrenceFrequency::OnDemand);
+            let Some(ctx) = mandate_context else {
+                if needs_context {
+                    violations.push(
                         "Missing mandate context required to evaluate recurrence".into(),
-                    ),
-                    Some(ctx) if ctx.total_uses >= *limit => violations.push(format!(
-                        "Maximum occurrences exceeded: {} >= {limit}",
-                        ctx.total_uses
-                    )),
-                    Some(_) => {}
+                    );
                 }
+                return;
+            };
+            if let Some(limit) = max_occurrences
+                && ctx.total_uses >= *limit
+            {
+                violations.push(format!(
+                    "Maximum occurrences exceeded: {} >= {limit}",
+                    ctx.total_uses
+                ));
             }
+            evaluate_recurrence_frequency(*frequency, ctx, now, violations);
         }
         PaymentConstraint::AllowedPaymentInstruments { allowed } => {
             let instrument = &closed.payment_instrument;
@@ -240,10 +258,15 @@ fn evaluate_payment_constraint(
                     "Missing mandate context required to evaluate budget".into(),
                 ),
                 Some(ctx) => {
-                    let past_spend = ctx.total_amount;
-                    let total_spend = past_spend + closed.payment_amount.amount;
-                    let budget_max_cents = (*max * 100.0) as i64;
-                    if total_spend > budget_max_cents {
+                    let Some(budget_max_cents) = budget_limit_minor(*max) else {
+                        violations.push(format!(
+                            "Invalid payment.budget maximum {max}: must be a finite non-negative number"
+                        ));
+                        return;
+                    };
+                    let past_spend = i128::from(ctx.total_amount);
+                    let total_spend = past_spend + i128::from(closed.payment_amount.amount);
+                    if total_spend > i128::from(budget_max_cents) {
                         violations.push(format!(
                             "Cumulative spend {total_spend} exceeds budget limit {budget_max_cents} (past spend: {past_spend})"
                         ));
@@ -273,6 +296,74 @@ fn evaluate_payment_constraint(
                 ));
             }
         }
+    }
+}
+
+fn budget_limit_minor(max: f64) -> Option<i64> {
+    if !max.is_finite() || max < 0.0 {
+        return None;
+    }
+    let minor = (max * 100.0).round();
+    if minor >= i64::MAX as f64 {
+        return Some(i64::MAX);
+    }
+    Some(minor as i64)
+}
+
+fn add_months_timestamp(last_used: f64, months: u32) -> Option<f64> {
+    if !last_used.is_finite() {
+        return None;
+    }
+    let secs_f = last_used.floor();
+    if secs_f < i64::MIN as f64 || secs_f >= i64::MAX as f64 {
+        return None;
+    }
+    let dt = DateTime::<Utc>::from_timestamp(secs_f as i64, 0)?;
+    let shifted = dt.checked_add_months(Months::new(months))?;
+    Some(shifted.timestamp() as f64)
+}
+
+fn evaluate_recurrence_frequency(
+    frequency: RecurrenceFrequency,
+    ctx: &MandateContext,
+    now: f64,
+    violations: &mut Vec<String>,
+) {
+    if matches!(frequency, RecurrenceFrequency::OnDemand) {
+        return;
+    }
+    let Some(last_used) = ctx.last_used_date else {
+        if ctx.total_uses > 0 {
+            violations.push(
+                "Missing last_used_date in mandate context required to evaluate recurrence frequency"
+                    .into(),
+            );
+        }
+        return;
+    };
+    if !last_used.is_finite() || !now.is_finite() {
+        violations.push("Invalid timestamp in mandate context for recurrence frequency".into());
+        return;
+    }
+    let satisfied = match frequency {
+        RecurrenceFrequency::OnDemand => true,
+        RecurrenceFrequency::Daily => now - last_used >= 86_400.0,
+        RecurrenceFrequency::Weekly => now - last_used >= 7.0 * 86_400.0,
+        RecurrenceFrequency::Biweekly => now - last_used >= 14.0 * 86_400.0,
+        RecurrenceFrequency::Monthly => {
+            add_months_timestamp(last_used, 1).is_some_and(|t| now >= t)
+        }
+        RecurrenceFrequency::Quarterly => {
+            add_months_timestamp(last_used, 3).is_some_and(|t| now >= t)
+        }
+        RecurrenceFrequency::Annually => {
+            add_months_timestamp(last_used, 12).is_some_and(|t| now >= t)
+        }
+    };
+    if !satisfied {
+        violations.push(format!(
+            "Payment recurrence frequency {frequency:?} not satisfied: last use at {last_used} is too recent for {frequency:?}"
+        ));
     }
 }
 
@@ -311,11 +402,12 @@ const INF: i64 = 1_000_000_000_000_000;
 
 /// Validate checkout line items against a `checkout.line_items` constraint.
 ///
-/// Each requirement provides a capacity of `quantity` slots, each accepting
+/// Each requirement requires exactly `quantity` matching items, each accepting
 /// the SKUs listed in `acceptable_items` (or any SKU when that list is empty).
-/// Every positive-quantity checkout item must be assigned to a slot. Assignment
-/// is resolved with a bipartite maximal-flow computation after eliminating
-/// degree-1 matches greedily.
+/// Every requirement slot must be filled and every positive-quantity checkout
+/// item must be assigned to a slot, so the cart's total quantity must equal the
+/// total required quantity. Assignment is resolved with a bipartite
+/// maximal-flow computation after eliminating degree-1 matches greedily.
 pub fn evaluate_line_items_max_flow(
     checkout_items: &[LineItem],
     requirements: &[LineItemRequirement],
@@ -352,18 +444,27 @@ pub fn evaluate_line_items_max_flow(
         }
     }
 
+    let total_required: i64 = requirements.iter().map(|r| i64::from(r.quantity)).sum();
+    let total_cart: i64 = cart_qty.values().filter(|q| **q > 0).sum();
     let mut violations = Vec::new();
+    if total_cart != total_required {
+        violations.push(format!(
+            "Cannot satisfy line item constraints: cart quantity {total_cart} does not match required quantity {total_required}"
+        ));
+    }
+    let mut disallowed = Vec::new();
     for sku in &order {
         if cart_qty[sku] <= 0 {
             continue;
         }
         if !has_wildcard && !all_acceptable.contains(sku) {
-            violations.push(format!(
+            disallowed.push(format!(
                 "Item {sku} not in any requirement's acceptable items"
             ));
         }
     }
-    if !violations.is_empty() {
+    if !disallowed.is_empty() {
+        violations.extend(disallowed);
         return violations;
     }
 
@@ -430,14 +531,13 @@ pub fn evaluate_line_items_max_flow(
         }
     }
 
-    if unassigned_items.is_empty() {
-        Vec::new()
-    } else {
-        vec![format!(
+    if !unassigned_items.is_empty() {
+        violations.push(format!(
             "Cannot satisfy line item constraints: {} could not be assigned to any requirement slot",
             unassigned_items.join(", ")
-        )]
+        ));
     }
+    violations
 }
 
 fn build_flow_graph(
@@ -785,6 +885,32 @@ mod tests {
     }
 
     #[test]
+    fn budget_rounds_minor_units_and_handles_large_amounts() {
+        let open = open_payment(vec![PaymentConstraint::Budget {
+            max: 19.99,
+            currency: "USD".into(),
+        }]);
+        let ctx = MandateContext::default();
+        // $19.99 is 1999 minor units; the exact limit must be accepted.
+        let mut closed = closed_payment();
+        closed.payment_amount.amount = 1999;
+        assert!(check_payment_constraints(&open, &closed, None, Some(&ctx)).is_empty());
+        closed.payment_amount.amount = 2000;
+        let v = check_payment_constraints(&open, &closed, None, Some(&ctx));
+        assert!(v.iter().any(|m| m.contains("exceeds budget limit 1999")));
+
+        // i64::MAX plus past spend must not overflow (debug panic or wrap).
+        closed.payment_amount.amount = i64::MAX;
+        let ctx = MandateContext {
+            total_amount: 1,
+            total_uses: 1,
+            last_used_date: None,
+        };
+        let v = check_payment_constraints(&open, &closed, None, Some(&ctx));
+        assert!(v.iter().any(|m| m.contains("exceeds budget limit 1999")));
+    }
+
+    #[test]
     fn execution_date_window() {
         let open = open_payment(vec![PaymentConstraint::ExecutionDate {
             not_before: Some("2025-01-01".into()),
@@ -820,6 +946,81 @@ mod tests {
         };
         let v = check_payment_constraints(&open, &closed_payment(), None, Some(&ctx));
         assert!(v.iter().any(|m| m.contains("Maximum occurrences exceeded")));
+    }
+
+    #[test]
+    fn recurrence_frequency_is_enforced() {
+        let now = crate::crypto::now_unix_seconds() as f64;
+        let open = |frequency| {
+            open_payment(vec![
+                PaymentConstraint::AgentRecurrence {
+                    frequency,
+                    max_occurrences: Some(12),
+                },
+                PaymentConstraint::AmountRange {
+                    currency: "USD".into(),
+                    max: 5000,
+                    min: None,
+                },
+                PaymentConstraint::Budget {
+                    max: 100.0,
+                    currency: "USD".into(),
+                },
+            ])
+        };
+
+        // Reused a minute after the previous use: Daily is violated.
+        let open_daily = open(RecurrenceFrequency::Daily);
+        let recent = MandateContext {
+            total_amount: 1000,
+            total_uses: 1,
+            last_used_date: Some(now - 60.0),
+        };
+        let v = check_payment_constraints(&open_daily, &closed_payment(), None, Some(&recent));
+        assert!(
+            v.iter()
+                .any(|m| m.contains("recurrence frequency Daily not satisfied")),
+            "expected frequency violation, got {v:?}"
+        );
+
+        // Two days later: Daily is satisfied.
+        let old = MandateContext {
+            last_used_date: Some(now - 2.0 * 86_400.0),
+            ..recent
+        };
+        assert!(
+            check_payment_constraints(&open_daily, &closed_payment(), None, Some(&old)).is_empty()
+        );
+
+        // Missing last_used_date after prior use cannot be evaluated.
+        let unknown = MandateContext {
+            last_used_date: None,
+            ..recent
+        };
+        let v = check_payment_constraints(&open_daily, &closed_payment(), None, Some(&unknown));
+        assert!(v.iter().any(|m| m.contains("Missing last_used_date")));
+
+        // Monthly requires a month to pass; OnDemand ignores spacing.
+        let open_monthly = open(RecurrenceFrequency::Monthly);
+        let last_month = MandateContext {
+            last_used_date: Some(now - 40.0 * 86_400.0),
+            ..recent
+        };
+        assert!(
+            check_payment_constraints(&open_monthly, &closed_payment(), None, Some(&last_month))
+                .is_empty()
+        );
+        let v = check_payment_constraints(&open_monthly, &closed_payment(), None, Some(&recent));
+        assert!(
+            v.iter()
+                .any(|m| m.contains("recurrence frequency Monthly not satisfied"))
+        );
+
+        let open_on_demand = open(RecurrenceFrequency::OnDemand);
+        assert!(
+            check_payment_constraints(&open_on_demand, &closed_payment(), None, Some(&recent))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -898,15 +1099,21 @@ mod tests {
     }
 
     #[test]
-    fn line_items_single_sku_within_and_over_quantity() {
+    fn line_items_single_sku_exact_quantity() {
         let open = open_checkout(vec![CheckoutConstraint::LineItems {
             items: vec![req("r1", &["A"], 3)],
         }]);
-        assert!(check_checkout_constraints(&open, &checkout(&[("A", 2)])).is_empty());
+        // Fewer items than required does not satisfy the constraint.
+        let v = check_checkout_constraints(&open, &checkout(&[("A", 2)]));
+        assert!(
+            v.iter()
+                .any(|m| m.contains("does not match required quantity"))
+        );
 
         let open = open_checkout(vec![CheckoutConstraint::LineItems {
             items: vec![req("r1", &["A"], 2)],
         }]);
+        assert!(check_checkout_constraints(&open, &checkout(&[("A", 2)])).is_empty());
         let v = check_checkout_constraints(&open, &checkout(&[("A", 3)]));
         assert!(v.iter().any(|m| m.contains("could not be assigned")));
     }
@@ -922,7 +1129,12 @@ mod tests {
         let wildcard = open_checkout(vec![CheckoutConstraint::LineItems {
             items: vec![req("wild", &[], 10)],
         }]);
-        assert!(check_checkout_constraints(&wildcard, &checkout(&[("ANY", 5)])).is_empty());
+        let v = check_checkout_constraints(&wildcard, &checkout(&[("ANY", 5)]));
+        assert!(
+            v.iter()
+                .any(|m| m.contains("does not match required quantity"))
+        );
+        assert!(check_checkout_constraints(&wildcard, &checkout(&[("ANY", 10)])).is_empty());
     }
 
     #[test]

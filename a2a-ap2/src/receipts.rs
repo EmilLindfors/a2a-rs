@@ -9,6 +9,7 @@ use super::crypto::{
     EcSigningKey, EcVerifyingKey, jose_header, now_unix_seconds, sign_jwt, verify_jwt,
 };
 use super::types::{CheckoutReceipt, PaymentMandate, PaymentReceipt};
+use super::validation::Validate;
 
 /// A client for creating and verifying AP2 receipts.
 #[derive(Debug, Clone, Copy, Default)]
@@ -88,6 +89,7 @@ impl ReceiptClient {
     ) -> Result<PaymentReceipt> {
         let payload = verify_jwt(receipt_jwt, issuer_key)?;
         let receipt: PaymentReceipt = serde_json::from_value(Value::Object(payload))?;
+        receipt.validate()?;
         if let Some(callback) = has_reference_in_store
             && !callback(receipt.reference())
         {
@@ -109,6 +111,7 @@ impl ReceiptClient {
     ) -> Result<CheckoutReceipt> {
         let payload = verify_jwt(receipt_jwt, issuer_key)?;
         let receipt: CheckoutReceipt = serde_json::from_value(Value::Object(payload))?;
+        receipt.validate()?;
         if let Some(callback) = has_reference_in_store
             && !callback(receipt.reference())
         {
@@ -241,5 +244,19 @@ mod tests {
             .verify_checkout_receipt(&jwt, &verifying, Some(&|r| r == "ref_456"))
             .unwrap();
         assert_eq!(verified, receipt);
+    }
+
+    #[test]
+    fn verify_rejects_receipt_missing_required_fields() {
+        let client = ReceiptClient::new();
+        let signing = key();
+        let verifying = signing.verifying_key();
+        let receipt = PaymentReceipt::success("issuer.com", 100, "", "pid", "psp", "net");
+        let jwt = client.sign_receipt(&receipt, &signing).unwrap();
+        assert!(
+            client
+                .verify_payment_receipt(&jwt, &verifying, None)
+                .is_err()
+        );
     }
 }

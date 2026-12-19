@@ -1,8 +1,8 @@
 //! AP2 v0.2 checkout and payment receipts.
 //!
 //! Receipts are discriminated by the `status` field (`Success` or `Error`).
-//! A receipt's `reference` binds it to the SHA-256 hash of the closed mandate
-//! it concludes (see [`crate::closed_mandate_reference`]).
+//! A receipt's `reference` binds it to the hash of the closed mandate it
+//! concludes (see [`crate::closed_mandate_reference`]).
 
 use serde::{Deserialize, Serialize};
 

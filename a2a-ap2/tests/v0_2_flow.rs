@@ -6,8 +6,8 @@ use a2a_ap2::{
     OpenCheckoutMandate, OpenPaymentMandate, PAYMENT_MANDATE_VCT, PaymentConstraint,
     PaymentInstrument, PaymentMandate, PaymentMandateChain, PresentOptions, ReceiptClient,
     SdMetadata, VerifyOptions, closed_mandate_reference, compute_disclosure_digest,
-    find_payment_mandate_sd_jwt, get_closed_mandate_jwt, parse_token,
-    payment_mandate_sd_jwt_message,
+    compute_sd_hash, find_payment_mandate_sd_jwt, get_closed_mandate_jwt, parse_chain, parse_token,
+    payment_mandate_sd_jwt_message, sign_jwt,
 };
 use serde_json::json;
 
@@ -447,6 +447,7 @@ fn mandate_expiry_and_future_iat_are_enforced() {
 fn checkout_mandate_and_chain_roundtrip() {
     let user = key(1, "user-key-1");
     let agent = key(2, "agent-key-1");
+    let merchant = key(9, "merchant-key-1");
     let client = MandateClient::new();
 
     let checkout_payload = json!({
@@ -466,10 +467,9 @@ fn checkout_mandate_and_chain_roundtrip() {
         ],
         "links": []
     });
-    let checkout_jwt = format!(
-        "hdr.{}.sig",
-        a2a_ap2::b64url_encode(&serde_json::to_vec(&checkout_payload).unwrap())
-    );
+    let header = json!({"alg": "ES256"}).as_object().unwrap().clone();
+    let checkout_jwt = sign_jwt(&header, checkout_payload.as_object().unwrap(), &merchant).unwrap();
+    let checkout_hash = a2a_ap2::compute_sha256_b64url(&checkout_jwt);
 
     let open = OpenCheckoutMandate {
         vct: OPEN_CHECKOUT_MANDATE_VCT.into(),
@@ -501,7 +501,7 @@ fn checkout_mandate_and_chain_roundtrip() {
     let closed = CheckoutMandate {
         vct: CHECKOUT_MANDATE_VCT.into(),
         checkout_jwt: checkout_jwt.clone(),
-        checkout_hash: a2a_ap2::compute_sha256_b64url(&checkout_jwt),
+        checkout_hash: checkout_hash.clone(),
         iat: None,
         exp: None,
     };
@@ -513,7 +513,15 @@ fn checkout_mandate_and_chain_roundtrip() {
         .unwrap();
     let typed = CheckoutMandateChain::parse(&payloads).unwrap();
     assert_eq!(typed.closed_mandate.checkout_jwt, checkout_jwt);
-    assert!(typed.verify(None, Some(&checkout_jwt)).is_empty());
+    assert!(
+        typed
+            .verify(&merchant.verifying_key(), Some(&checkout_hash))
+            .is_empty()
+    );
+    assert!(
+        !typed.verify(&user.verifying_key(), None).is_empty(),
+        "wrong merchant key must reject the checkout"
+    );
     let extracted = typed.extract_parsed_checkout_object(&checkout_jwt).unwrap();
     assert_eq!(extracted.merchant.unwrap().id, "m-1");
     assert_eq!(extracted.line_items[0].quantity, 2);
@@ -582,15 +590,20 @@ fn receipt_reference_binds_to_closed_leaf_jwt() {
     let leaf = get_closed_mandate_jwt(&chain);
     assert_eq!(leaf.split('.').count(), 3);
     assert_eq!(leaf, get_closed_mandate_jwt(leaf));
-    let reference = closed_mandate_reference(&chain);
-    assert_eq!(reference, a2a_ap2::compute_sha256_b64url(leaf));
+    let reference = closed_mandate_reference(&chain).unwrap();
+    let parsed_chain = parse_chain(&chain).unwrap();
+    assert_eq!(
+        reference,
+        compute_sd_hash(parsed_chain.last().unwrap()).unwrap()
+    );
+    assert_ne!(reference, a2a_ap2::compute_sha256_b64url(leaf));
 
     let receipt_client = ReceiptClient::new();
     let payloads = client
         .verify_chain(&chain, &user.verifying_key(), &VerifyOptions::default())
         .unwrap();
     let typed = PaymentMandateChain::parse(&payloads).unwrap();
-    let receipt = receipt_client.create_payment_receipt(&typed.closed_mandate, &reference);
+    let receipt = receipt_client.create_payment_receipt(&typed.closed_mandate, reference.clone());
     assert_eq!(receipt.reference(), reference);
     let jwt = receipt_client.sign_receipt(&receipt, &agent).unwrap();
     let verified = receipt_client
@@ -674,4 +687,248 @@ fn upstream_doc_fixture_parses_and_hashes_consistently() {
     assert_eq!(decoded_payload[1]["vct"], "mandate.payment.open.1");
     assert_eq!(decoded_payload[1]["cnf"]["jwk"]["kty"], "EC");
     assert_eq!(decoded_payload[1]["cnf"]["jwk"]["crv"], "P-256");
+}
+
+fn unsigned_jwt(payload: &serde_json::Value) -> String {
+    let header = a2a_ap2::b64url_encode(br#"{"alg":"ES256"}"#);
+    let body = a2a_ap2::b64url_encode(&serde_json::to_vec(payload).unwrap());
+    format!("{header}.{body}.not-a-valid-signature")
+}
+
+#[test]
+fn trailing_kb_jwt_is_rejected_and_single_expected_claims_checked() {
+    let user = key(1, "user-key-1");
+    let agent = key(2, "agent-key-1");
+    let client = MandateClient::new();
+    let open_token = client
+        .create(&sample_open_payment(&agent), &user, None)
+        .unwrap();
+
+    let fake_kb = unsigned_jwt(&json!({
+        "aud": "someone-else",
+        "nonce": "other-nonce",
+        "iat": a2a_ap2::now_unix_seconds(),
+        "sd_hash": "bogus"
+    }));
+    let token_with_kb = format!("{}~{fake_kb}", open_token.trim_end_matches('~'));
+    assert!(parse_token(&token_with_kb).unwrap().kb_jwt.is_some());
+    assert!(
+        client
+            .verify::<OpenPaymentMandate>(
+                &token_with_kb,
+                &user.verifying_key(),
+                &VerifyOptions::default()
+            )
+            .is_err()
+    );
+    assert!(
+        client
+            .verify_chain(
+                &token_with_kb,
+                &user.verifying_key(),
+                &VerifyOptions::default()
+            )
+            .is_err()
+    );
+
+    // Expected aud/nonce must not be silently ignored on a single token.
+    let opts = VerifyOptions {
+        expected_aud: Some("merchant"),
+        expected_nonce: Some("nonce-1"),
+        ..VerifyOptions::default()
+    };
+    assert!(
+        client
+            .verify::<OpenPaymentMandate>(&open_token, &user.verifying_key(), &opts)
+            .is_err()
+    );
+    assert!(
+        client
+            .verify_chain(&open_token, &user.verifying_key(), &opts)
+            .is_err()
+    );
+}
+
+#[test]
+fn chain_ending_in_intermediate_hop_is_rejected() {
+    let user = key(1, "user-key-1");
+    let agent = key(2, "agent-key-1");
+    let other = key(3, "other-key");
+    let client = MandateClient::new();
+    let open_token = client
+        .create(&sample_open_payment(&agent), &user, None)
+        .unwrap();
+
+    let mut closed_value = serde_json::to_value(sample_closed_payment(1000)).unwrap();
+    closed_value["cnf"] = serde_json::to_value(other.verifying_key().to_confirmation()).unwrap();
+    let chain = client
+        .present(
+            &agent,
+            &open_token,
+            &closed_value,
+            "wrong-aud",
+            "wrong-nonce",
+        )
+        .unwrap();
+    let last = parse_token(chain.rsplit("~~").next().unwrap()).unwrap();
+    assert_eq!(last.typ(), Some("kb+sd-jwt+kb"));
+
+    assert!(
+        client
+            .verify_chain(&chain, &user.verifying_key(), &VerifyOptions::default())
+            .is_err()
+    );
+    assert!(
+        client
+            .verify_chain(
+                &chain,
+                &user.verifying_key(),
+                &VerifyOptions {
+                    expected_aud: Some("merchant"),
+                    expected_nonce: Some("nonce-1"),
+                    ..VerifyOptions::default()
+                }
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn withheld_payload_disclosure_is_rejected() {
+    let user = key(1, "user-key-1");
+    let agent = key(2, "agent-key-1");
+    let client = MandateClient::new();
+    let open_token = client
+        .create(&sample_open_payment(&agent), &user, None)
+        .unwrap();
+    let issuer_jwt = open_token.split('~').next().unwrap();
+    let bare = format!("{issuer_jwt}~");
+    let err = client
+        .verify_chain(&bare, &user.verifying_key(), &VerifyOptions::default())
+        .unwrap_err();
+    assert!(err.to_string().contains("unresolved disclosure digest"));
+}
+
+#[test]
+fn selective_presentation_keeps_selected_constraint_disclosures() {
+    let user = key(1, "user-key-1");
+    let agent = key(2, "agent-key-1");
+    let client = MandateClient::new();
+
+    let mut open = sample_open_payment(&agent);
+    open.constraints.push(PaymentConstraint::AllowedPayees {
+        allowed: vec![
+            Merchant {
+                id: "s-1".into(),
+                name: "Shop".into(),
+                website: None,
+            },
+            Merchant {
+                id: "s-2".into(),
+                name: "Other".into(),
+                website: None,
+            },
+        ],
+    });
+    let open_token = client.create(&open, &user, None).unwrap();
+    let root = parse_token(&open_token).unwrap();
+    assert_eq!(root.disclosures.len(), 3); // two allowed payees + payload
+
+    // Keep only the first allowed payee disclosure (constraints[1].allowed[0]).
+    let claims = json!({"constraints": [false, {"allowed": [true, false]}]});
+    let chain = client
+        .present_with_options(
+            &agent,
+            &open_token,
+            &sample_closed_payment(1000),
+            &PresentOptions::new("merchant", "nonce-1").with_claims_to_disclose(Some(&claims)),
+        )
+        .unwrap();
+    let payloads = client
+        .verify_chain(&chain, &user.verifying_key(), &VerifyOptions::default())
+        .unwrap();
+    let allowed = payloads[0]["constraints"][1]["allowed"].as_array().unwrap();
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(allowed[0]["id"], "s-1");
+    let typed = PaymentMandateChain::parse(&payloads).unwrap();
+    assert!(
+        typed
+            .verify(None, None, Some(&MandateContext::default()))
+            .is_empty()
+    );
+
+    // Revealing no payees fails the constraint instead of failing to parse.
+    let empty_claims = json!({});
+    let chain = client
+        .present_with_options(
+            &agent,
+            &open_token,
+            &sample_closed_payment(1000),
+            &PresentOptions::new("merchant", "nonce-2")
+                .with_claims_to_disclose(Some(&empty_claims)),
+        )
+        .unwrap();
+    let payloads = client
+        .verify_chain(&chain, &user.verifying_key(), &VerifyOptions::default())
+        .unwrap();
+    let typed = PaymentMandateChain::parse(&payloads).unwrap();
+    let violations = typed.verify(None, None, Some(&MandateContext::default()));
+    assert!(violations.iter().any(|m| m.contains("not in allowed list")));
+}
+
+#[test]
+fn sd_metadata_applies_to_closed_mandates_and_custom_payloads() {
+    let user = key(1, "user-key-1");
+    let client = MandateClient::new();
+
+    let closed = sample_closed_payment(1000);
+    let token = client
+        .create(&closed, &user, Some(&SdMetadata::new(["payee"])))
+        .unwrap();
+    let parsed = parse_token(&token).unwrap();
+    assert_eq!(parsed.disclosures.len(), 2);
+    assert!(parsed.disclosures.iter().any(|disclosure| {
+        let bytes = a2a_ap2::b64url_decode(disclosure).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value
+            .as_array()
+            .is_some_and(|arr| arr.len() == 3 && arr[1] == "payee")
+    }));
+    let verified = client
+        .verify::<PaymentMandate>(&token, &user.verifying_key(), &VerifyOptions::default())
+        .unwrap();
+    assert_eq!(verified.mandate_payload, closed);
+
+    let custom = json!({"secret": "s", "public": "p"});
+    let token = client
+        .create(&custom, &user, Some(&SdMetadata::new(["secret"])))
+        .unwrap();
+    let parsed = parse_token(&token).unwrap();
+    assert_eq!(parsed.disclosures.len(), 2);
+    let payloads = client
+        .verify_chain(&token, &user.verifying_key(), &VerifyOptions::default())
+        .unwrap();
+    assert_eq!(payloads[0]["secret"], "s");
+    assert_eq!(payloads[0]["public"], "p");
+}
+
+#[test]
+fn wrong_vct_is_rejected_by_chain_parsing() {
+    let agent = key(2, "agent-key-1");
+    let open = sample_open_payment(&agent);
+    let mut closed = sample_closed_payment(1000);
+    closed.vct = "mandate.payment.2".into();
+    let payloads = [
+        serde_json::to_value(&open)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        serde_json::to_value(&closed)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+    ];
+    assert!(PaymentMandateChain::parse(&payloads).is_err());
 }

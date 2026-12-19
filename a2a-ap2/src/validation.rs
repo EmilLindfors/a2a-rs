@@ -1,7 +1,8 @@
 //! Validation for AP2 v0.2 types.
 //!
-//! [`Validate`] is the same trait the v0.1 types use, so callers can validate
-//! either generation through one import.
+//! [`Validate`] checks structure and schema constraints for the typed AP2
+//! models. Chain parsing and receipt verification call it automatically so
+//! that invalid payloads cannot pass as verified mandates or receipts.
 
 use crate::error::{Ap2Error, Result};
 

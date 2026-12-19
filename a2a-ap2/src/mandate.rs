@@ -13,6 +13,7 @@ use super::sdjwt::{
     TYP_ROOT, VerifyOptions, assemble_token, issue_sd_jwt, normalize_segment, parse_chain,
     parse_token, redact_segment, select_disclosures, verify_chain_with_options,
 };
+use super::validation::Validate;
 
 /// Options for appending one delegation hop with [`MandateClient::present`].
 #[derive(Debug, Clone)]
@@ -24,7 +25,12 @@ pub struct PresentOptions<'a> {
     /// How this hop binds to the preceding token.
     pub hash_mode: HashMode,
     /// Optional disclosure selection for the new payload and redaction filter
-    /// for the preceding token. `None` discloses everything.
+    /// for the preceding token. `None` discloses everything. The value mirrors
+    /// the payload JSON structure: `{"field": true}` selects an object-property
+    /// disclosure, and arrays select array-element disclosures by index (for
+    /// example `{"constraints": [false, {"allowed": [true, false]}]}` keeps
+    /// only the first allowed merchant of the second constraint). The mandate
+    /// payload envelope and any `cnf` property are always kept.
     pub claims_to_disclose: Option<&'a Value>,
     /// Optional custom selective-disclosure metadata for the new payload.
     pub sd: Option<&'a SdMetadata>,
@@ -192,8 +198,9 @@ impl MandateClient {
         Ok(format!("{previous_chain}~~{new_token}"))
     }
 
-    /// Verify a single mandate token and deserialize its payload as `T`.
-    pub fn verify<T: DeserializeOwned>(
+    /// Verify a single mandate token, validate it, and deserialize its payload
+    /// as `T`.
+    pub fn verify<T: DeserializeOwned + Validate>(
         &self,
         token: &str,
         issuer_key: &EcVerifyingKey,
@@ -211,6 +218,7 @@ impl MandateClient {
             .next()
             .ok_or_else(|| Ap2Error::TokenError("verified token produced no payload".into()))?;
         let mandate_payload: T = serde_json::from_value(Value::Object(first))?;
+        mandate_payload.validate()?;
         Ok(VerifiedMandate {
             serialized: parsed[0].canonical(),
             mandate_payload,

@@ -16,8 +16,8 @@ use serde_json::{Map, Value};
 use crate::error::{Ap2Error, Result};
 
 use super::crypto::{
-    EcSigningKey, EcVerifyingKey, b64url_decode, b64url_encode, compute_sha256_b64url,
-    decode_jwt_json_segment, hash_b64url, now_unix_seconds, sign_jwt, verify_jwt_decoded,
+    EcSigningKey, EcVerifyingKey, b64url_decode, b64url_encode, decode_jwt_json_segment,
+    hash_b64url, now_unix_seconds, sign_jwt, verify_jwt_decoded,
 };
 use super::types::{
     CHECKOUT_MANDATE_VCT, JsonWebKey, OPEN_CHECKOUT_MANDATE_VCT, OPEN_PAYMENT_MANDATE_VCT,
@@ -33,12 +33,12 @@ pub const TYP_KB_TERMINAL: &str = "kb+sd-jwt";
 const TYP_TERMINAL: [&str; 2] = ["kb+sd-jwt", "kb-sd-jwt"];
 const TYP_INTERMEDIATE: [&str; 2] = ["kb+sd-jwt+kb", "kb-sd-jwt+kb"];
 
-/// Custom selective-disclosure override for payload construction.
+/// Custom selective-disclosure metadata for payload construction.
 ///
 /// By default the selective-disclosure layout is derived from the payload's
 /// `vct` and AP2 schema annotations. `sd_keys` adds top-level payload fields
-/// that should become selectively disclosable object properties (mirroring
-/// the upstream `DisclosureMetadata(sd_keys=[...])` override).
+/// that should become selectively disclosable object properties on top of the
+/// schema-derived layout; it works for any JSON object payload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SdMetadata {
     /// Top-level payload claim names to mark selectively disclosable.
@@ -445,8 +445,7 @@ fn default_rule_for_value(value: &Value) -> Rule {
             };
             object_rule([("constraints".to_string(), array_rule(constraint_rules))])
         }
-        Some(_) => Rule::None,
-        None => Rule::None,
+        Some(_) | None => Rule::Object(HashMap::new()),
     }
 }
 
@@ -685,45 +684,186 @@ pub(crate) fn assemble_token(issuer_jwt: &str, disclosures: &[String]) -> String
 // Redaction of a preceding token's disclosures
 // ---------------------------------------------------------------------------
 
+fn collect_disclosure_paths(
+    value: &Value,
+    path: &[PathStep],
+    disclosures: &HashMap<String, Vec<Value>>,
+    decisions: &mut HashMap<String, Vec<PathStep>>,
+    always_keep: &mut HashSet<String>,
+) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Array(digests)) = map.get("_sd") {
+                for digest in digests {
+                    let Some(digest) = digest.as_str() else {
+                        continue;
+                    };
+                    let Some(arr) = disclosures.get(digest) else {
+                        continue;
+                    };
+                    if arr.len() != 3 {
+                        continue;
+                    }
+                    let Some(key) = arr[1].as_str() else {
+                        continue;
+                    };
+                    let mut child_path = path.to_vec();
+                    child_path.push(PathStep::Key(key.to_string()));
+                    decisions.insert(digest.to_string(), child_path.clone());
+                    collect_disclosure_paths(
+                        &arr[2],
+                        &child_path,
+                        disclosures,
+                        decisions,
+                        always_keep,
+                    );
+                }
+            }
+            for (key, val) in map {
+                if key == "_sd" {
+                    continue;
+                }
+                if key == "delegate_payload" {
+                    collect_delegate_payload_paths(val, disclosures, decisions, always_keep);
+                    continue;
+                }
+                let mut child_path = path.to_vec();
+                child_path.push(PathStep::Key(key.clone()));
+                collect_disclosure_paths(val, &child_path, disclosures, decisions, always_keep);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                if let Value::Object(map) = item
+                    && map.len() == 1
+                    && let Some(Value::String(digest)) = map.get("...")
+                {
+                    if let Some(arr) = disclosures.get(digest)
+                        && arr.len() == 2
+                    {
+                        let mut child_path = path.to_vec();
+                        child_path.push(PathStep::Index(index));
+                        decisions.insert(digest.clone(), child_path.clone());
+                        collect_disclosure_paths(
+                            &arr[1],
+                            &child_path,
+                            disclosures,
+                            decisions,
+                            always_keep,
+                        );
+                    }
+                    continue;
+                }
+                let mut child_path = path.to_vec();
+                child_path.push(PathStep::Index(index));
+                collect_disclosure_paths(item, &child_path, disclosures, decisions, always_keep);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_delegate_payload_paths(
+    value: &Value,
+    disclosures: &HashMap<String, Vec<Value>>,
+    decisions: &mut HashMap<String, Vec<PathStep>>,
+    always_keep: &mut HashSet<String>,
+) {
+    let items = match value {
+        Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    for item in items {
+        match item {
+            Value::Object(map)
+                if map.len() == 1 && matches!(map.get("..."), Some(Value::String(_))) =>
+            {
+                if let Some(Value::String(digest)) = map.get("...")
+                    && let Some(arr) = disclosures.get(digest)
+                    && arr.len() == 2
+                {
+                    always_keep.insert(digest.clone());
+                    collect_disclosure_paths(&arr[1], &[], disclosures, decisions, always_keep);
+                }
+            }
+            Value::String(digest) => {
+                if let Some(arr) = disclosures.get(digest) {
+                    always_keep.insert(digest.clone());
+                    if arr.len() == 2 {
+                        collect_disclosure_paths(&arr[1], &[], disclosures, decisions, always_keep);
+                    }
+                } else if let Ok(bytes) = b64url_decode(digest)
+                    && let Ok(decoded) = serde_json::from_slice::<Value>(&bytes)
+                    && let Some(arr) = decoded.as_array()
+                    && arr.len() == 2
+                {
+                    collect_disclosure_paths(&arr[1], &[], disclosures, decisions, always_keep);
+                }
+            }
+            other => {
+                collect_disclosure_paths(other, &[], disclosures, decisions, always_keep);
+            }
+        }
+    }
+}
+
 /// Redact a single token segment's disclosures according to a disclosure
-/// selection specification, mirroring the upstream holder behavior:
-/// - array-element mandate payload disclosures (objects with `vct`) stay;
-/// - object-property disclosures stay for `cnf` or keys named in `claims`;
-/// - all other disclosures are dropped.
+/// selection specification that mirrors the mandate payload structure.
+///
+/// The delegate payload envelope and any `cnf` property are always kept;
+/// every other disclosure is kept only when `claims` selects its path.
 pub(crate) fn redact_segment(segment: &str, claims: &Value) -> Result<String> {
     let parsed = parse_token(&normalize_segment(segment, false))?;
-    let keep_keys: HashSet<&str> = claims
-        .as_object()
-        .map(|map| map.keys().map(String::as_str).collect())
-        .unwrap_or_default();
-    let mut kept = Vec::new();
+    let sd_alg = parsed.sd_alg();
+
+    let mut disclosures: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut parsed_values: Vec<Option<(String, Vec<Value>)>> =
+        Vec::with_capacity(parsed.disclosures.len());
     for disclosure in &parsed.disclosures {
-        let Ok(bytes) = b64url_decode(disclosure) else {
+        let parsed_value = (|| -> Option<(String, Vec<Value>)> {
+            let bytes = b64url_decode(disclosure).ok()?;
+            let value = serde_json::from_slice::<Value>(&bytes).ok()?;
+            let arr = value.as_array()?.clone();
+            let digest = compute_disclosure_digest(disclosure, sd_alg).ok()?;
+            Some((digest, arr))
+        })();
+        if let Some((digest, arr)) = &parsed_value {
+            disclosures.insert(digest.clone(), arr.clone());
+        }
+        parsed_values.push(parsed_value);
+    }
+
+    let mut decisions: HashMap<String, Vec<PathStep>> = HashMap::new();
+    let mut always_keep: HashSet<String> = HashSet::new();
+    collect_disclosure_paths(
+        &Value::Object(parsed.payload.clone()),
+        &[],
+        &disclosures,
+        &mut decisions,
+        &mut always_keep,
+    );
+
+    let mut kept = Vec::new();
+    for (disclosure, parsed_value) in parsed.disclosures.iter().zip(parsed_values.iter()) {
+        let Some((digest, arr)) = parsed_value else {
             continue;
         };
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-            continue;
-        };
-        let Some(arr) = value.as_array() else {
-            continue;
-        };
-        match arr.as_slice() {
-            [_, second] => {
-                let is_payload = second
+        let keep = if always_keep.contains(digest) {
+            true
+        } else if let Some(path) = decisions.get(digest) {
+            matches!(path.as_slice(), [PathStep::Key(key)] if key == "cnf")
+                || selection_selects(claims, path)
+        } else {
+            match arr.as_slice() {
+                [_, second] => second
                     .as_object()
-                    .is_some_and(|obj| obj.contains_key("vct"));
-                if is_payload {
-                    kept.push(disclosure.clone());
-                }
+                    .is_some_and(|obj| obj.contains_key("vct")),
+                [_, key, _] => key.as_str() == Some("cnf"),
+                _ => false,
             }
-            [_, key, _] => {
-                if let Some(key) = key.as_str()
-                    && (key == "cnf" || keep_keys.contains(key))
-                {
-                    kept.push(disclosure.clone());
-                }
-            }
-            _ => {}
+        };
+        if keep {
+            kept.push(disclosure.clone());
         }
     }
     Ok(assemble_token(&parsed.issuer_jwt, &kept))
@@ -757,9 +897,9 @@ where
 /// Options controlling chain verification.
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyOptions<'a> {
-    /// Expected `aud` on the terminal hop, if any.
+    /// Expected `aud` on the terminal hop (or the single-token payload), if any.
     pub expected_aud: Option<&'a str>,
-    /// Expected `nonce` on the terminal hop, if any.
+    /// Expected `nonce` on the terminal hop (or the single-token payload), if any.
     pub expected_nonce: Option<&'a str>,
     /// Override the current time (Unix seconds) for deterministic tests.
     pub current_time: Option<i64>,
@@ -807,6 +947,13 @@ pub fn verify_chain_with_options(
     if parsed_tokens.is_empty() {
         return Err(Ap2Error::TokenError("Tokens list cannot be empty".into()));
     }
+    for (index, token) in parsed_tokens.iter().enumerate() {
+        if token.kb_jwt.is_some() {
+            return Err(Ap2Error::TokenError(format!(
+                "Token {index}: trailing KB-JWT is not supported; AP2 chains use separate KB-SD-JWT hops"
+            )));
+        }
+    }
     let now = options.current_time.unwrap_or_else(now_unix_seconds);
     let mut tokens = parsed_tokens;
     let mut payloads: Vec<Map<String, Value>> = Vec::new();
@@ -816,6 +963,7 @@ pub fn verify_chain_with_options(
     let root_key = public_key_provider.resolve(&root_token)?;
     let verified_root = verify_jwt_decoded(&root_token.issuer_jwt, &root_key)?;
     let disclosure_map = build_disclosure_map(&root_token)?;
+    reject_unresolved_delegate_payload(&verified_root.payload, &disclosure_map, 0)?;
     let root_payload = resolve_value(&Value::Object(verified_root.payload), &disclosure_map)?;
     let root_payload = match root_payload {
         Value::Object(map) => map,
@@ -831,6 +979,9 @@ pub fn verify_chain_with_options(
             "Token 0: delegate_payload has {} disclosed items, expected exactly 1",
             root_items.len()
         )));
+    }
+    if tokens.len() == 1 && (options.expected_aud.is_some() || options.expected_nonce.is_some()) {
+        verify_expected_claims(&root_payload, options)?;
     }
     tokens[0] = root_token.with_verified_payload(root_payload.clone(), root_items.clone());
     check_time_claims(
@@ -864,6 +1015,16 @@ pub fn verify_chain_with_options(
                 typ
             )));
         }
+        if is_last && !is_terminal {
+            return Err(Ap2Error::TokenError(format!(
+                "Token {index}: chain must end with a terminal KB-SD-JWT, got '{typ}'"
+            )));
+        }
+        if !is_last && !is_intermediate {
+            return Err(Ap2Error::TokenError(format!(
+                "Token {index}: only the terminal hop may use '{typ}'"
+            )));
+        }
 
         let prev_jwk = prev_token
             .cnf_jwk()?
@@ -872,6 +1033,7 @@ pub fn verify_chain_with_options(
 
         let verified = verify_jwt_decoded(&current_token.issuer_jwt, &prev_key)?;
         let disclosure_map = build_disclosure_map(&current_token)?;
+        reject_unresolved_delegate_payload(&verified.payload, &disclosure_map, index)?;
         let payload_value = resolve_value(&Value::Object(verified.payload), &disclosure_map)?;
         let payload_map = match payload_value {
             Value::Object(map) => map,
@@ -896,9 +1058,10 @@ pub fn verify_chain_with_options(
         }
 
         let delegate_items = extract_delegate_items(&payload_map, &disclosure_map)?;
-        let has_cnf = delegate_items
-            .iter()
-            .any(|item| item.get("cnf").is_some_and(Value::is_object));
+        let has_cnf = payload_map.get("cnf").is_some_and(Value::is_object)
+            || delegate_items
+                .iter()
+                .any(|item| item.get("cnf").is_some_and(Value::is_object));
         if is_terminal && has_cnf {
             return Err(Ap2Error::TokenError(
                 "Terminal KB-SD-JWT MUST NOT carry a 'cnf' claim".into(),
@@ -932,6 +1095,51 @@ pub fn verify_chain_with_options(
     }
 
     Ok(payloads)
+}
+
+fn reject_unresolved_delegate_payload(
+    raw_payload: &Map<String, Value>,
+    disclosures: &HashMap<String, Vec<Value>>,
+    token_index: usize,
+) -> Result<()> {
+    let Some(Value::Array(items)) = raw_payload.get("delegate_payload") else {
+        return Ok(());
+    };
+    for item in items {
+        match item {
+            Value::Object(map) if map.len() == 1 => {
+                if let Some(Value::String(digest)) = map.get("...")
+                    && !disclosures.contains_key(digest)
+                {
+                    return Err(Ap2Error::TokenError(format!(
+                        "Token {token_index}: delegate_payload contains an unresolved disclosure digest '{digest}'"
+                    )));
+                }
+            }
+            Value::String(s) => {
+                if disclosures.contains_key(s) {
+                    continue;
+                }
+                let raw_ok = b64url_decode(s).is_ok_and(|bytes| {
+                    serde_json::from_slice::<Value>(&bytes).is_ok_and(|value| {
+                        value.as_array().is_some_and(|arr| {
+                            matches!(
+                                arr.as_slice(),
+                                [_, Value::Object(_)] | [_, _, Value::Object(_)]
+                            )
+                        })
+                    })
+                });
+                if !raw_ok {
+                    return Err(Ap2Error::TokenError(format!(
+                        "Token {token_index}: delegate_payload contains an unresolved disclosure '{s}'"
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn verify_expected_claims(payload: &Map<String, Value>, options: &VerifyOptions<'_>) -> Result<()> {
@@ -1026,9 +1234,9 @@ fn resolve_value(value: &Value, disclosures: &HashMap<String, Vec<Value>>) -> Re
                             ));
                         }
                         out.push(resolve_value(&arr[1], disclosures)?);
-                    } else {
-                        out.push(item.clone());
                     }
+                    // Undisclosed array elements are omitted from the resolved
+                    // claim, like undisclosed object properties in `_sd`.
                     continue;
                 }
                 out.push(resolve_value(item, disclosures)?);
@@ -1095,7 +1303,16 @@ fn extract_delegate_items(
     let mut out = Vec::new();
     for item in items {
         match item {
-            Value::Object(map) => out.push(map.clone()),
+            Value::Object(map) => {
+                if map.len() == 1
+                    && let Some(Value::String(digest)) = map.get("...")
+                {
+                    return Err(Ap2Error::TokenError(format!(
+                        "delegate_payload contains an unresolved disclosure digest '{digest}'"
+                    )));
+                }
+                out.push(map.clone());
+            }
             Value::String(s) => {
                 // CMWallet-style raw disclosure or digest inside delegate_payload.
                 if let Some(arr) = disclosures.get(s) {
@@ -1139,7 +1356,7 @@ fn check_time_claims(
                     "Token {token_index} has invalid 'exp' claim type"
                 )));
             };
-            if now > exp_num + clock_skew {
+            if now > exp_num.saturating_add(clock_skew) {
                 return Err(Ap2Error::TokenError(format!(
                     "Token {token_index} expired at {exp_num}"
                 )));
@@ -1151,7 +1368,7 @@ fn check_time_claims(
                     "Token {token_index} has invalid 'iat' claim type"
                 )));
             };
-            if iat_num > now + clock_skew {
+            if iat_num > now.saturating_add(clock_skew) {
                 return Err(Ap2Error::TokenError(format!(
                     "Token {token_index} iat is in the future: {iat_num}"
                 )));
@@ -1161,10 +1378,7 @@ fn check_time_claims(
     Ok(())
 }
 
-/// Return the closed-mandate leaf JWT of a single token or chain.
-///
-/// The SHA-256 of this string (see [`closed_mandate_reference`]) is the stable
-/// receipt `reference`, independent of delegation depth and disclosures.
+/// Return the closed-mandate leaf issuer JWT of a single token or chain.
 pub fn get_closed_mandate_jwt(presentation_token: &str) -> &str {
     let last_segment = presentation_token
         .rsplit("~~")
@@ -1173,9 +1387,17 @@ pub fn get_closed_mandate_jwt(presentation_token: &str) -> &str {
     last_segment.split('~').next().unwrap_or(last_segment)
 }
 
-/// Compute the canonical receipt reference for a closed mandate chain.
-pub fn closed_mandate_reference(presentation_token: &str) -> String {
-    compute_sha256_b64url(get_closed_mandate_jwt(presentation_token))
+/// Compute the canonical receipt reference for a closed mandate or chain.
+///
+/// The reference is the base64url hash of the final SD-JWT in the chain,
+/// calculated in the same manner as `sd_hash` (issuer JWT, disclosures, and
+/// trailing `~`) using the token's `_sd_alg` (SHA-256 when absent).
+pub fn closed_mandate_reference(presentation_token: &str) -> Result<String> {
+    let parsed = parse_chain(presentation_token)?;
+    let last = parsed
+        .last()
+        .ok_or_else(|| Ap2Error::TokenError("empty mandate token".into()))?;
+    compute_sd_hash(last)
 }
 
 #[cfg(test)]
@@ -1261,5 +1483,18 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].sd_jwt(), fake);
         assert_eq!(parsed[1].sd_jwt(), fake);
+    }
+
+    #[test]
+    fn closed_mandate_reference_hashes_final_sd_jwt_with_sd_alg() {
+        let issuer_jwt = format!(
+            "{}.{}.fakesig",
+            b64url_encode(br#"{"alg":"ES256"}"#),
+            b64url_encode(br#"{"_sd_alg":"sha-512"}"#),
+        );
+        let token = format!("{issuer_jwt}~");
+        let expected = crate::crypto::hash_b64url(Some("sha-512"), &token).unwrap();
+        assert_eq!(closed_mandate_reference(&token).unwrap(), expected);
+        assert!(closed_mandate_reference("not-an-sd-jwt").is_err());
     }
 }

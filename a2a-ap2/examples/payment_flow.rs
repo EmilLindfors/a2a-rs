@@ -38,6 +38,11 @@ fn main() {
         .expect("valid test key");
     let agent_key = EcSigningKey::from_scalar_bytes(&[2u8; 32], Some("agent-key-1".into()))
         .expect("valid test key");
+    let processor_key = EcSigningKey::from_scalar_bytes(
+        &[3u8; 32],
+        Some("merchant-payment-processor-key-1".into()),
+    )
+    .expect("valid test key");
     let client = MandateClient::new();
 
     // -----------------------------------------------------------------------
@@ -145,16 +150,16 @@ fn main() {
     // -----------------------------------------------------------------------
     // Step 4: Payment receipt bound to the closed mandate reference
     // -----------------------------------------------------------------------
-    let reference = closed_mandate_reference(&chain);
+    let reference = closed_mandate_reference(&chain).expect("mandate reference");
     let receipt_client = ReceiptClient::new();
     let receipt = receipt_client.create_payment_receipt(&typed.closed_mandate, reference.clone());
     let receipt_jwt = receipt_client
-        .sign_receipt(&receipt, &agent_key)
+        .sign_receipt(&receipt, &processor_key)
         .expect("sign receipt");
     let verified = receipt_client
         .verify_payment_receipt(
             &receipt_jwt,
-            &agent_key.verifying_key(),
+            &processor_key.verifying_key(),
             Some(&|r| r == reference),
         )
         .expect("verify receipt");
