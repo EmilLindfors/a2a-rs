@@ -1,280 +1,395 @@
-//! AP2 mandate types: IntentMandate, CartMandate, and PaymentMandate.
+//! AP2 v0.2 mandate payloads and constraints.
+//!
+//! Closed mandates authorize one specific action; open mandates authorize a
+//! class of future actions constrained by a list of constraint objects.
+//! Mandates are carried as SD-JWT payloads (`delegate_payload` claim); these
+//! structs are the decoded JSON payloads.
 
 use serde::{Deserialize, Serialize};
 
-use super::payment_request::{PaymentItem, PaymentRequest, PaymentResponse};
+use super::common::{Amount, Confirmation, Merchant, PaymentInstrument, Pisp, RiskData};
 
-/// A user's purchase intent with constraints and requirements.
-///
-/// Created by a shopping agent based on user input and sent to a merchant
-/// agent via an A2A `Message` with data key
-/// [`INTENT_MANDATE_DATA_KEY`](super::roles::INTENT_MANDATE_DATA_KEY).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IntentMandate {
-    /// If `false`, the agent can make purchases without further user approval
-    /// once all purchase conditions are satisfied. Must be `true` if the
-    /// mandate is not signed by the user.
-    #[serde(default = "default_true")]
-    pub user_cart_confirmation_required: bool,
+/// `vct` claim of a closed Checkout Mandate.
+pub const CHECKOUT_MANDATE_VCT: &str = "mandate.checkout.1";
+/// `vct` claim of an open Checkout Mandate.
+pub const OPEN_CHECKOUT_MANDATE_VCT: &str = "mandate.checkout.open.1";
+/// `vct` claim of a closed Payment Mandate.
+pub const PAYMENT_MANDATE_VCT: &str = "mandate.payment.1";
+/// `vct` claim of an open Payment Mandate.
+pub const OPEN_PAYMENT_MANDATE_VCT: &str = "mandate.payment.open.1";
 
-    /// Natural-language description of the user's intent, confirmed by the
-    /// user. Required.
-    pub natural_language_description: String,
-
-    /// Merchants allowed to fulfill the intent. `None` means any merchant.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub merchants: Option<Vec<String>>,
-
-    /// Specific product SKUs. `None` means any SKU.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skus: Option<Vec<String>>,
-
-    /// If `true`, purchased items must be refundable.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requires_refundability: Option<bool>,
-
-    /// When this intent expires, in ISO 8601 format.
-    pub intent_expiry: String,
+fn default_checkout_vct() -> String {
+    CHECKOUT_MANDATE_VCT.to_string()
 }
 
-fn default_true() -> bool {
-    true
+fn default_open_checkout_vct() -> String {
+    OPEN_CHECKOUT_MANDATE_VCT.to_string()
 }
 
-/// The detailed contents of a cart, signed by the merchant.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CartContents {
-    /// Unique identifier for this cart.
+fn default_payment_vct() -> String {
+    PAYMENT_MANDATE_VCT.to_string()
+}
+
+fn default_open_payment_vct() -> String {
+    OPEN_PAYMENT_MANDATE_VCT.to_string()
+}
+
+/// An item that may satisfy a line-item requirement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptableItem {
+    /// Unique identifier for the item, often the SKU.
     pub id: String,
-
-    /// Whether the merchant requires user confirmation before purchase.
-    pub user_cart_confirmation_required: bool,
-
-    /// W3C `PaymentRequest` containing items, prices, and accepted methods.
-    pub payment_request: PaymentRequest,
-
-    /// When this cart expires, in ISO 8601 format.
-    pub cart_expiry: String,
-
-    /// Name of the merchant.
-    pub merchant_name: String,
+    /// Title of the item.
+    pub title: String,
 }
 
-/// A cart whose contents have been digitally signed by the merchant.
-///
-/// Returned by a merchant agent as an A2A `Artifact` with data key
-/// [`CART_MANDATE_DATA_KEY`](super::roles::CART_MANDATE_DATA_KEY).
+/// A line item that must be present in the checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineItemRequirement {
+    /// Identifier for the line-item requirement.
+    pub id: String,
+    /// Items acceptable for this requirement. An empty list acts as a
+    /// wildcard in the upstream evaluator.
+    pub acceptable_items: Vec<AcceptableItem>,
+    /// Required quantity of matching items (positive).
+    pub quantity: u32,
+}
+
+/// A constraint on a future checkout action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum CheckoutConstraint {
+    /// Constrains the set of merchants this mandate may be used with.
+    #[serde(rename = "checkout.allowed_merchants")]
+    AllowedMerchants {
+        /// Allowed merchants.
+        allowed: Vec<Merchant>,
+    },
+    /// Defines the sets of line items that must be present in the checkout.
+    #[serde(rename = "checkout.line_items")]
+    LineItems {
+        /// Line-item requirements.
+        items: Vec<LineItemRequirement>,
+    },
+}
+
+/// A closed Checkout Mandate authorizing one particular checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutMandate {
+    /// Verifiable Credential Type claim. Must be [`CHECKOUT_MANDATE_VCT`].
+    #[serde(default = "default_checkout_vct")]
+    pub vct: String,
+    /// Base64url-encoded merchant-signed JWT of the checkout payload.
+    pub checkout_jwt: String,
+    /// Base64url-encoded hash of `checkout_jwt`.
+    pub checkout_hash: String,
+    /// Creation timestamp as Unix epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iat: Option<i64>,
+    /// Expiration timestamp as Unix epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
+}
+
+/// An open Checkout Mandate authorizing future checkout actions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CartMandate {
-    /// Cart details and payment information.
-    pub contents: CartContents,
-
-    /// Base64url-encoded JWT digitally signing the cart contents with the
-    /// merchant's private key.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub merchant_authorization: Option<String>,
+pub struct OpenCheckoutMandate {
+    /// Verifiable Credential Type claim. Must be
+    /// [`OPEN_CHECKOUT_MANDATE_VCT`].
+    #[serde(default = "default_open_checkout_vct")]
+    pub vct: String,
+    /// Constraints the future checkout must satisfy.
+    pub constraints: Vec<CheckoutConstraint>,
+    /// Key-binding confirmation claim for the agent that may present the
+    /// closed mandate.
+    pub cnf: Confirmation,
+    /// Creation timestamp as Unix epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iat: Option<i64>,
+    /// Expiration timestamp as Unix epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
 }
 
-/// Core payment authorization data inside a [`PaymentMandate`].
+/// Frequency of allowed recurrences for an agent-recurrence constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RecurrenceFrequency {
+    /// On demand.
+    OnDemand,
+    /// Daily.
+    Daily,
+    /// Weekly.
+    Weekly,
+    /// Every two weeks.
+    Biweekly,
+    /// Monthly.
+    Monthly,
+    /// Quarterly.
+    Quarterly,
+    /// Annually.
+    Annually,
+}
+
+/// A constraint on a future payment action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PaymentMandateContents {
-    /// Unique identifier for this payment mandate.
-    pub payment_mandate_id: String,
-
-    /// Reference to the payment request identifier.
-    pub payment_details_id: String,
-
-    /// Total amount being authorized.
-    pub payment_details_total: PaymentItem,
-
-    /// The user's chosen payment method and details.
-    pub payment_response: PaymentResponse,
-
-    /// Identifier of the merchant agent.
-    pub merchant_agent: String,
-
-    /// Creation timestamp in ISO 8601 format.
-    pub timestamp: String,
+#[serde(tag = "type")]
+pub enum PaymentConstraint {
+    /// Conditions for reusing this mandate multiple times.
+    #[serde(rename = "payment.agent_recurrence")]
+    AgentRecurrence {
+        /// Frequency of allowed recurrences.
+        frequency: RecurrenceFrequency,
+        /// Optional maximum number of occurrences.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_occurrences: Option<u32>,
+    },
+    /// Constrains the payee to one of a set of merchants.
+    #[serde(rename = "payment.allowed_payees")]
+    AllowedPayees {
+        /// Allowed payees.
+        allowed: Vec<Merchant>,
+    },
+    /// Constrains the payment instrument to one of a set of instruments.
+    #[serde(rename = "payment.allowed_payment_instruments")]
+    AllowedPaymentInstruments {
+        /// Allowed payment instruments.
+        allowed: Vec<PaymentInstrument>,
+    },
+    /// Constrains the PISP to one of a set of providers.
+    #[serde(rename = "payment.allowed_pisps")]
+    AllowedPisps {
+        /// Allowed PISPs.
+        allowed: Vec<Pisp>,
+    },
+    /// Constrains the amount to be within a range, in minor units.
+    #[serde(rename = "payment.amount_range")]
+    AmountRange {
+        /// ISO 4217 three-letter currency code.
+        currency: String,
+        /// Maximum allowed amount in minor units.
+        max: i64,
+        /// Minimal allowed amount in minor units. If absent, there is no
+        /// minimum.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<i64>,
+    },
+    /// Maximum total amount that may be spent, used with recurrence.
+    #[serde(rename = "payment.budget")]
+    Budget {
+        /// Maximum budget in major currency units (matching upstream schema).
+        max: f64,
+        /// ISO 4217 three-letter currency code.
+        currency: String,
+    },
+    /// Constrains the valid time window for payment execution.
+    #[serde(rename = "payment.execution_date")]
+    ExecutionDate {
+        /// Earliest valid execution date.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_before: Option<String>,
+        /// Latest valid execution date.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_after: Option<String>,
+    },
+    /// Constrains the payment to a specific checkout reference.
+    #[serde(rename = "payment.reference")]
+    PaymentReference {
+        /// Digest of the associated open Checkout Mandate.
+        conditional_transaction_id: String,
+    },
 }
 
-/// User's instructions and authorization for payment.
-///
-/// Sent via an A2A `Message` with data key
-/// [`PAYMENT_MANDATE_DATA_KEY`](super::roles::PAYMENT_MANDATE_DATA_KEY).
+/// A closed Payment Mandate authorizing payment for one particular checkout.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaymentMandate {
-    /// Core payment authorization data.
-    pub payment_mandate_contents: PaymentMandateContents,
+    /// Verifiable Credential Type claim. Must be [`PAYMENT_MANDATE_VCT`].
+    #[serde(default = "default_payment_vct")]
+    pub vct: String,
+    /// Base64url-encoded hash of the checkout JWT, identifying the checkout
+    /// associated with this payment.
+    pub transaction_id: String,
+    /// The merchant receiving the payment.
+    pub payee: Merchant,
+    /// The Payment Initiation Service Provider, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pisp: Option<Pisp>,
+    /// Final amount confirmed by the user, in minor units.
+    pub payment_amount: Amount,
+    /// The payment instrument used.
+    pub payment_instrument: PaymentInstrument,
+    /// ISO 8601 date of execution; absent means immediate execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_date: Option<String>,
+    /// Risk signals collected by the trusted surface at creation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_data: Option<RiskData>,
+    /// Creation timestamp as Unix epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iat: Option<i64>,
+    /// Expiration timestamp as Unix epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
+}
 
-    /// Base64url-encoded verifiable credential presentation binding the user
-    /// to the cart and payment mandate hashes.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_authorization: Option<String>,
+/// An open Payment Mandate authorizing future payment actions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenPaymentMandate {
+    /// Verifiable Credential Type claim. Must be
+    /// [`OPEN_PAYMENT_MANDATE_VCT`].
+    #[serde(default = "default_open_payment_vct")]
+    pub vct: String,
+    /// Constraints the future payment must satisfy.
+    pub constraints: Vec<PaymentConstraint>,
+    /// Key-binding confirmation claim for the agent that may present the
+    /// closed mandate.
+    pub cnf: Confirmation,
+    /// Optional pre-set payee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payee: Option<Merchant>,
+    /// Optional pre-set payment amount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_amount: Option<Amount>,
+    /// Optional pre-set payment instrument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_instrument: Option<PaymentInstrument>,
+    /// Optional pre-set PISP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pisp: Option<Pisp>,
+    /// Optional pre-set execution date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_date: Option<String>,
+    /// Risk signals collected by the trusted surface at creation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_data: Option<RiskData>,
+    /// Creation timestamp as Unix epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iat: Option<i64>,
+    /// Expiration timestamp as Unix epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::payment_request::{
-        PaymentCurrencyAmount, PaymentDetailsInit, PaymentMethodData,
-    };
 
-    fn sample_payment_request() -> PaymentRequest {
-        PaymentRequest {
-            method_data: vec![PaymentMethodData {
-                supported_methods: "CARD".into(),
-                data: None,
-            }],
-            details: PaymentDetailsInit {
-                id: "order_123".into(),
-                display_items: vec![PaymentItem {
-                    label: "Shoes".into(),
-                    amount: PaymentCurrencyAmount {
-                        currency: "USD".into(),
-                        value: 120.0,
-                    },
-                    pending: None,
-                    refund_period: 30,
-                }],
-                shipping_options: None,
-                modifiers: None,
-                total: PaymentItem {
-                    label: "Total".into(),
-                    amount: PaymentCurrencyAmount {
-                        currency: "USD".into(),
-                        value: 120.0,
-                    },
-                    pending: None,
-                    refund_period: 30,
+    #[test]
+    fn checkout_mandate_defaults_vct_and_roundtrips() {
+        let json = serde_json::json!({
+            "checkout_jwt": "a.b.c",
+            "checkout_hash": "hash",
+            "iat": 1_777_342_376
+        });
+        let mandate: CheckoutMandate = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(mandate.vct, CHECKOUT_MANDATE_VCT);
+        let back = serde_json::to_value(&mandate).unwrap();
+        assert_eq!(back["vct"], CHECKOUT_MANDATE_VCT);
+        assert_eq!(back["checkout_jwt"], "a.b.c");
+        assert!(back.get("exp").is_none());
+    }
+
+    #[test]
+    fn open_checkout_constraints_tagged_serde() {
+        let json = serde_json::json!({
+            "constraints": [
+                {
+                    "type": "checkout.allowed_merchants",
+                    "allowed": [{"id": "m-1", "name": "Shop", "website": "https://shop.example"}]
                 },
+                {
+                    "type": "checkout.line_items",
+                    "items": [{
+                        "id": "line_1",
+                        "acceptable_items": [{"id": "SKU-1", "title": "Widget"}],
+                        "quantity": 2
+                    }]
+                }
+            ],
+            "cnf": {"jwk": {"kty": "EC", "crv": "P-256"}},
+            "iat": 100,
+            "exp": 200
+        });
+        let mandate: OpenCheckoutMandate = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(mandate.vct, OPEN_CHECKOUT_MANDATE_VCT);
+        assert_eq!(mandate.constraints.len(), 2);
+        assert!(matches!(
+            mandate.constraints[0],
+            CheckoutConstraint::AllowedMerchants { .. }
+        ));
+        let back = serde_json::to_value(&mandate).unwrap();
+        assert_eq!(back["constraints"], json["constraints"]);
+    }
+
+    #[test]
+    fn open_payment_all_constraint_variants_serde() {
+        let constraints = serde_json::json!([
+            {"type": "payment.agent_recurrence", "frequency": "MONTHLY", "max_occurrences": 12},
+            {"type": "payment.allowed_payees", "allowed": [{"id": "m-1", "name": "Shop"}]},
+            {
+                "type": "payment.allowed_payment_instruments",
+                "allowed": [{"id": "pi-1", "type": "card", "description": "Card ••••4242"}]
             },
-            options: None,
-            shipping_address: None,
-        }
-    }
-
-    #[test]
-    fn intent_mandate_default_confirmation() {
-        let json = r#"{
-            "natural_language_description": "Buy red shoes",
-            "intent_expiry": "2026-12-31T23:59:59Z"
-        }"#;
-        let im: IntentMandate = serde_json::from_str(json).unwrap();
-        assert!(im.user_cart_confirmation_required);
-    }
-
-    #[test]
-    fn intent_mandate_roundtrip() {
-        let im = IntentMandate {
-            user_cart_confirmation_required: false,
-            natural_language_description: "Cool red shoes".into(),
-            merchants: Some(vec!["nike".into()]),
-            skus: None,
-            requires_refundability: Some(true),
-            intent_expiry: "2026-09-16T15:00:00Z".into(),
-        };
-        let json = serde_json::to_string(&im).unwrap();
-        let back: IntentMandate = serde_json::from_str(&json).unwrap();
-        assert_eq!(im, back);
-    }
-
-    #[test]
-    fn cart_mandate_roundtrip() {
-        let cm = CartMandate {
-            contents: CartContents {
-                id: "cart_123".into(),
-                user_cart_confirmation_required: false,
-                payment_request: sample_payment_request(),
-                cart_expiry: "2026-12-31T23:59:59Z".into(),
-                merchant_name: "Cool Shoe Store".into(),
+            {
+                "type": "payment.allowed_pisps",
+                "allowed": [{
+                    "legal_name": "Example Pay Ltd.",
+                    "brand_name": "ExamplePay",
+                    "domain_name": "examplepay.com"
+                }]
             },
-            merchant_authorization: Some("eyJhbGci...".into()),
-        };
-        let json = serde_json::to_string(&cm).unwrap();
-        let back: CartMandate = serde_json::from_str(&json).unwrap();
-        assert_eq!(cm, back);
+            {"type": "payment.amount_range", "currency": "USD", "max": 5000, "min": 0},
+            {"type": "payment.budget", "max": 1000.0, "currency": "USD"},
+            {"type": "payment.execution_date", "not_before": "2025-01-01", "not_after": "2025-12-31"},
+            {"type": "payment.reference", "conditional_transaction_id": "digest"}
+        ]);
+        let mandate: OpenPaymentMandate = serde_json::from_value(serde_json::json!({
+            "constraints": constraints,
+            "cnf": {"jwk": {"kty": "EC", "crv": "P-256"}}
+        }))
+        .unwrap();
+        assert_eq!(mandate.constraints.len(), 8);
+        assert_eq!(mandate.vct, OPEN_PAYMENT_MANDATE_VCT);
+        let back = serde_json::to_value(&mandate).unwrap();
+        assert_eq!(back["constraints"], constraints);
     }
 
     #[test]
     fn payment_mandate_roundtrip() {
-        let pm = PaymentMandate {
-            payment_mandate_contents: PaymentMandateContents {
-                payment_mandate_id: "pm_123".into(),
-                payment_details_id: "order_123".into(),
-                payment_details_total: PaymentItem {
-                    label: "Total".into(),
-                    amount: PaymentCurrencyAmount {
-                        currency: "USD".into(),
-                        value: 120.0,
-                    },
-                    pending: None,
-                    refund_period: 30,
-                },
-                payment_response: crate::types::payment_request::PaymentResponse {
-                    request_id: "order_123".into(),
-                    method_name: "CARD".into(),
-                    details: None,
-                    shipping_address: None,
-                    shipping_option: None,
-                    payer_name: None,
-                    payer_email: None,
-                    payer_phone: None,
-                },
-                merchant_agent: "MerchantAgent".into(),
-                timestamp: "2025-08-26T19:36:36Z".into(),
-            },
-            user_authorization: Some("eyJhbGci...".into()),
-        };
-        let json = serde_json::to_string(&pm).unwrap();
-        let back: PaymentMandate = serde_json::from_str(&json).unwrap();
-        assert_eq!(pm, back);
+        let json = serde_json::json!({
+            "vct": "mandate.payment.1",
+            "transaction_id": "tx_1",
+            "payee": {"id": "m-1", "name": "Shop"},
+            "payment_amount": {"amount": 19900, "currency": "USD"},
+            "payment_instrument": {"id": "stub", "type": "card", "description": "Card ••••4242"},
+            "execution_date": "2025-06-01",
+            "risk_data": {"score": 95},
+            "iat": 100,
+            "exp": 200
+        });
+        let mandate: PaymentMandate = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(mandate.payment_amount.amount, 19900);
+        assert_eq!(mandate.payment_instrument.r#type, "card");
+        let back = serde_json::to_value(&mandate).unwrap();
+        assert_eq!(back, json);
     }
 
     #[test]
-    fn compat_with_python_sdk_intent_message() {
-        // JSON matching the official A2A extension doc example
-        let json = r#"{
-            "user_cart_confirmation_required": false,
-            "natural_language_description": "I'd like some cool red shoes in my size",
-            "merchants": null,
-            "skus": null,
-            "required_refundability": true,
-            "intent_expiry": "2025-09-16T15:00:00Z"
-        }"#;
-        // Note: the Python SDK uses `requires_refundability` but the A2A
-        // extension doc example uses `required_refundability`. We accept
-        // our canonical field name `requires_refundability`; the extra field
-        // is silently ignored by serde.
-        let _im: IntentMandate = serde_json::from_str(json).unwrap();
-    }
-
-    #[test]
-    fn compat_with_python_sdk_cart_artifact() {
-        let json = r#"{
-            "contents": {
-                "id": "cart_shoes_123",
-                "user_cart_confirmation_required": false,
-                "user_signature_required": false,
-                "payment_request": {
-                    "method_data": [{"supported_methods": "CARD", "data": {"payment_processor_url": "http://example.com/pay"}}],
-                    "details": {
-                        "id": "order_shoes_123",
-                        "display_items": [{"label": "Cool Shoes Max", "amount": {"currency": "USD", "value": 120.0}}],
-                        "total": {"label": "Total", "amount": {"currency": "USD", "value": 120.0}}
-                    },
-                    "options": {
-                        "request_payer_name": false,
-                        "request_payer_email": false,
-                        "request_payer_phone": false,
-                        "request_shipping": true
-                    }
-                },
-                "cart_expiry": "2026-12-31T23:59:59Z",
-                "merchant_name": "Cool Shoe Store"
-            },
-            "merchant_authorization": "sig_merchant_shoes_abc1"
-        }"#;
-        let cm: CartMandate = serde_json::from_str(json).unwrap();
-        assert_eq!(cm.contents.id, "cart_shoes_123");
+    fn open_mandate_cnf_keeps_unknown_members() {
+        let json = serde_json::json!({
+            "constraints": [],
+            "cnf": {
+                "jwk": {"kty": "EC", "crv": "P-256", "x": "a", "y": "b"},
+                "kid": "key-1"
+            }
+        });
+        let mandate: OpenPaymentMandate = serde_json::from_value(json.clone()).unwrap();
+        assert!(mandate.cnf.jwk.is_some());
+        assert!(mandate.cnf.additional.contains_key("kid"));
+        let back = serde_json::to_value(&mandate).unwrap();
+        assert_eq!(back["cnf"]["kid"], json["cnf"]["kid"]);
+        assert_eq!(back["cnf"]["jwk"]["x"], "a");
+        assert_eq!(back["cnf"]["jwk"]["y"], "b");
+        assert_eq!(back["cnf"]["jwk"]["alg"], "ES256");
     }
 }
