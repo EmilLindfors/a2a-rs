@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/EmilLindfors/a2a-rs/compare/a2a-rs-v0.12.0...a2a-rs-v0.12.1) - 2026-12-19
+
+### Added
+
+- *(a2a-rs)* Accept an iroh:// push notification URL
+- *(a2a-rs)* Let callers serve the router and supply a ConnectRPC transport
+
 ## [0.12.0](https://github.com/EmilLindfors/a2a-rs/compare/a2a-rs-v0.11.0...a2a-rs-v0.12.0) - 2026-12-19
 
 ### Added
