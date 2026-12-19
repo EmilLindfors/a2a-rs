@@ -124,7 +124,7 @@ impl ReceiptClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v0_2::types::{Amount, Merchant, PaymentInstrument, Pisp};
+    use crate::types::{Amount, Merchant, PaymentInstrument, Pisp};
 
     fn key() -> EcSigningKey {
         EcSigningKey::from_scalar_bytes(&[7u8; 32], Some("issuer-1".into())).unwrap()
@@ -132,7 +132,7 @@ mod tests {
 
     fn mandate(pisp: Option<Pisp>) -> PaymentMandate {
         PaymentMandate {
-            vct: crate::v0_2::types::PAYMENT_MANDATE_VCT.into(),
+            vct: crate::types::PAYMENT_MANDATE_VCT.into(),
             transaction_id: "tx_receipt".into(),
             payee: Merchant {
                 id: "m-1".into(),
@@ -169,10 +169,7 @@ mod tests {
         );
         assert_eq!(with_pisp.iss(), "example.com");
         assert_eq!(with_pisp.reference(), "ref_1");
-        assert_eq!(
-            with_pisp.status(),
-            crate::v0_2::types::ReceiptStatus::Success
-        );
+        assert_eq!(with_pisp.status(), crate::types::ReceiptStatus::Success);
 
         let no_pisp = client.create_payment_receipt(&mandate(None), "ref_2");
         assert_eq!(no_pisp.iss(), "");

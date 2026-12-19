@@ -141,8 +141,8 @@ impl CheckoutMandateChain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v0_2::constraints::MandateContext;
-    use crate::v0_2::types::{
+    use crate::constraints::MandateContext;
+    use crate::types::{
         AcceptableItem, Amount, CheckoutConstraint, CheckoutStatus, Confirmation, JsonWebKey,
         LineItem, LineItemRequirement, Link, Merchant, OpenCheckoutMandate, PaymentConstraint,
         PaymentInstrument, ProductItem, Total,
@@ -157,7 +157,7 @@ mod tests {
     }
 
     fn fake_checkout_jwt(checkout: &Value) -> String {
-        let body = crate::v0_2::crypto::b64url_encode(&serde_json::to_vec(checkout).unwrap());
+        let body = crate::crypto::b64url_encode(&serde_json::to_vec(checkout).unwrap());
         format!("hdr.{body}.sig")
     }
 
@@ -184,7 +184,7 @@ mod tests {
 
     fn open_checkout(constraints: Vec<CheckoutConstraint>) -> OpenCheckoutMandate {
         OpenCheckoutMandate {
-            vct: crate::v0_2::types::OPEN_CHECKOUT_MANDATE_VCT.into(),
+            vct: crate::types::OPEN_CHECKOUT_MANDATE_VCT.into(),
             constraints,
             cnf: cnf(),
             iat: None,
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn payment_chain_verify_constraints_and_transaction_id() {
         let open = OpenPaymentMandate {
-            vct: crate::v0_2::types::OPEN_PAYMENT_MANDATE_VCT.into(),
+            vct: crate::types::OPEN_PAYMENT_MANDATE_VCT.into(),
             constraints: vec![PaymentConstraint::AmountRange {
                 currency: "USD".into(),
                 max: 5000,
@@ -218,7 +218,7 @@ mod tests {
             exp: None,
         };
         let closed = PaymentMandate {
-            vct: crate::v0_2::types::PAYMENT_MANDATE_VCT.into(),
+            vct: crate::types::PAYMENT_MANDATE_VCT.into(),
             transaction_id: "tx_actual".into(),
             payee: Merchant {
                 id: "s-1".into(),
@@ -286,7 +286,7 @@ mod tests {
             },
         ]);
         let closed = CheckoutMandate {
-            vct: crate::v0_2::types::CHECKOUT_MANDATE_VCT.into(),
+            vct: crate::types::CHECKOUT_MANDATE_VCT.into(),
             checkout_jwt: checkout_jwt.clone(),
             checkout_hash: "actual_hash".into(),
             iat: None,

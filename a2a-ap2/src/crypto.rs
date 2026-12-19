@@ -348,7 +348,7 @@ pub(crate) fn btree_to_map(extra: BTreeMap<String, Value>) -> Map<String, Value>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v0_2::validation::Validate;
+    use crate::validation::Validate;
 
     fn key_a() -> EcSigningKey {
         EcSigningKey::from_scalar_bytes(&[1u8; 32], Some("key-a".into())).unwrap()

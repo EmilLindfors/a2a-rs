@@ -410,7 +410,7 @@ impl Validate for Checkout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v0_2::types::{Confirmation, JsonWebKey, PaymentInstrument};
+    use crate::types::{Confirmation, JsonWebKey, PaymentInstrument};
 
     fn valid_jwk() -> JsonWebKey {
         JsonWebKey {

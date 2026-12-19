@@ -76,113 +76,50 @@
 //! assert_eq!(payloads.len(), 2);
 //! ```
 
+pub mod chains;
+pub mod constraints;
+pub mod crypto;
 pub mod error;
-pub mod v0_2;
+pub mod extension;
+pub mod helpers;
+pub mod mandate;
+pub mod receipts;
+pub mod sdjwt;
+pub mod types;
+pub mod validation;
 
 // AP2 v0.2 is the crate's only supported protocol generation, exposed at the
-// crate root as well as under [`v0_2`].
-pub use error::{Ap2Error, Result};
-pub use v0_2::{
-    // Extension / A2A helpers
-    AP2_EXTENSION_URI,
-    // Types & constants
-    AcceptableItem,
-    Amount,
-    Ap2Role,
-    CHECKOUT_MANDATE_SD_JWT_DATA_KEY,
-    CHECKOUT_MANDATE_VCT,
-    Checkout,
-    CheckoutConstraint,
-    CheckoutMandate,
-    // Typed chains and clients
-    CheckoutMandateChain,
-    CheckoutReceipt,
-    CheckoutStatus,
-    Confirmation,
-    EXTENSION_URI,
-    EcPrivateJwk,
-    // Crypto / SD-JWT
-    EcSigningKey,
-    EcVerifyingKey,
-    HashMode,
-    JsonWebKey,
-    KeyOperation,
-    KeyUse,
-    LineItem,
-    LineItemRequirement,
-    Link,
-    MandateClient,
-    // Constraints
-    MandateContext,
-    Merchant,
-    OPEN_CHECKOUT_MANDATE_VCT,
-    OPEN_PAYMENT_MANDATE_VCT,
-    OpenCheckoutMandate,
-    OpenPaymentMandate,
-    PAYMENT_MANDATE_SD_JWT_DATA_KEY,
-    PAYMENT_MANDATE_VCT,
-    PAYMENT_RECEIPT_DATA_KEY,
-    ParsedToken,
-    PaymentConstraint,
-    PaymentInstrument,
-    PaymentMandate,
-    PaymentMandateChain,
-    PaymentReceipt,
-    Pisp,
-    PresentOptions,
-    ProductItem,
-    PublicKeyProvider,
-    ReceiptClient,
-    ReceiptStatus,
-    RecurrenceFrequency,
-    RiskData,
-    SdMetadata,
-    TYP_KB_INTERMEDIATE,
-    TYP_KB_TERMINAL,
-    TYP_ROOT,
-    Total,
-    Validate,
-    VerifiedMandate,
-    VerifyOptions,
-    ap2_extension,
-    b64url_decode,
-    b64url_encode,
-    check_checkout_constraints,
-    check_payment_constraints,
-    check_preset_payment_claims,
-    checkout_mandate_sd_jwt_artifact,
-    checkout_mandate_sd_jwt_to_part,
-    closed_mandate_reference,
-    compute_binding,
-    compute_disclosure_digest,
-    compute_issuer_jwt_hash,
-    compute_sd_hash,
-    compute_sha256_b64url,
-    decode_jwt,
-    evaluate_line_items_max_flow,
-    extract_checkout_mandate_sd_jwt,
-    extract_payment_mandate_sd_jwt,
-    extract_payment_receipt,
-    find_checkout_mandate_sd_jwt,
-    find_checkout_mandate_sd_jwt_in_parts,
-    find_payment_mandate_sd_jwt,
-    find_payment_mandate_sd_jwt_in_parts,
-    find_payment_receipt_in_parts,
-    get_ap2_roles,
-    get_closed_mandate_jwt,
-    has_ap2_role,
-    hash_b64url,
-    merchant_matches,
-    now_unix_seconds,
-    parse_chain,
-    parse_token,
-    payment_mandate_sd_jwt_message,
-    payment_mandate_sd_jwt_to_part,
-    payment_receipt_to_part,
-    sign_jwt,
-    supports_ap2,
-    verify_chain,
-    verify_chain_with_options,
-    verify_jwt,
-    with_ap2,
+// crate root.
+pub use chains::{CheckoutMandateChain, PaymentMandateChain};
+pub use constraints::{
+    MandateContext, check_checkout_constraints, check_payment_constraints,
+    check_preset_payment_claims, evaluate_line_items_max_flow, merchant_matches,
 };
+pub use crypto::{
+    EcSigningKey, EcVerifyingKey, b64url_decode, b64url_encode, compute_sha256_b64url, decode_jwt,
+    hash_b64url, now_unix_seconds, sign_jwt, verify_jwt,
+};
+pub use error::{Ap2Error, Result};
+pub use extension::{
+    AP2_EXTENSION_URI, Ap2Role, EXTENSION_URI, ap2_extension, get_ap2_roles, has_ap2_role,
+    supports_ap2, with_ap2,
+};
+pub use helpers::{
+    CHECKOUT_MANDATE_SD_JWT_DATA_KEY, PAYMENT_MANDATE_SD_JWT_DATA_KEY, PAYMENT_RECEIPT_DATA_KEY,
+    checkout_mandate_sd_jwt_artifact, checkout_mandate_sd_jwt_to_part,
+    extract_checkout_mandate_sd_jwt, extract_payment_mandate_sd_jwt, extract_payment_receipt,
+    find_checkout_mandate_sd_jwt, find_checkout_mandate_sd_jwt_in_parts,
+    find_payment_mandate_sd_jwt, find_payment_mandate_sd_jwt_in_parts,
+    find_payment_receipt_in_parts, payment_mandate_sd_jwt_message, payment_mandate_sd_jwt_to_part,
+    payment_receipt_to_part,
+};
+pub use mandate::{MandateClient, PresentOptions, VerifiedMandate};
+pub use receipts::ReceiptClient;
+pub use sdjwt::{
+    HashMode, ParsedToken, PublicKeyProvider, SdMetadata, TYP_KB_INTERMEDIATE, TYP_KB_TERMINAL,
+    TYP_ROOT, VerifyOptions, closed_mandate_reference, compute_binding, compute_disclosure_digest,
+    compute_issuer_jwt_hash, compute_sd_hash, get_closed_mandate_jwt, parse_chain, parse_token,
+    verify_chain, verify_chain_with_options,
+};
+pub use types::*;
+pub use validation::Validate;

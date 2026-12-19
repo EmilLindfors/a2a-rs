@@ -558,7 +558,7 @@ fn dinic_dfs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v0_2::types::{
+    use crate::types::{
         AcceptableItem, Amount, CheckoutStatus, Confirmation, JsonWebKey, LineItem, Link,
         OpenPaymentMandate, PaymentInstrument, Pisp, ProductItem, RecurrenceFrequency, Total,
     };
@@ -573,7 +573,7 @@ mod tests {
 
     fn open_payment(constraints: Vec<PaymentConstraint>) -> OpenPaymentMandate {
         OpenPaymentMandate {
-            vct: crate::v0_2::types::OPEN_PAYMENT_MANDATE_VCT.into(),
+            vct: crate::types::OPEN_PAYMENT_MANDATE_VCT.into(),
             constraints,
             cnf: jwk(),
             payee: None,
@@ -589,7 +589,7 @@ mod tests {
 
     fn open_checkout(constraints: Vec<CheckoutConstraint>) -> OpenCheckoutMandate {
         OpenCheckoutMandate {
-            vct: crate::v0_2::types::OPEN_CHECKOUT_MANDATE_VCT.into(),
+            vct: crate::types::OPEN_CHECKOUT_MANDATE_VCT.into(),
             constraints,
             cnf: jwk(),
             iat: None,
@@ -599,7 +599,7 @@ mod tests {
 
     fn closed_payment() -> PaymentMandate {
         PaymentMandate {
-            vct: crate::v0_2::types::PAYMENT_MANDATE_VCT.into(),
+            vct: crate::types::PAYMENT_MANDATE_VCT.into(),
             transaction_id: "tx_1".into(),
             payee: Merchant {
                 id: "s-1".into(),
