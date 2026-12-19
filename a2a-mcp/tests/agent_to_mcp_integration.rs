@@ -2322,6 +2322,15 @@ impl a2a_mcp::bridge::agent_to_mcp::BridgeBackend for KeptBackend {
     async fn get_task(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
         Ok(self.tasks.lock().unwrap().get(task_id).cloned())
     }
+
+    async fn cancel_task(&self, task_id: &str) -> Result<Task, A2AError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = tasks
+            .get_mut(task_id)
+            .ok_or_else(|| A2AError::TaskNotFound(task_id.to_string()))?;
+        task.status = buffa::MessageField::some(TaskStatus::new(TaskState::Canceled, None));
+        Ok(task.clone())
+    }
 }
 
 /// A client that declared the tasks extension, over `bridge`.
@@ -2482,4 +2491,177 @@ async fn a_question_asked_before_a_restart_is_answered_after_it() {
             "{id}: {refused}"
         );
     }
+}
+
+/// `tasks/get` shows a task in `AuthRequired` as waiting for input, so a
+/// bridge that did not start it takes it up too.
+#[tokio::test]
+async fn a_task_waiting_for_auth_is_taken_up_after_a_restart() {
+    let kept = KeptBackend::default();
+    let bridge =
+        || AgentToMcpBridge::from_backend(Arc::new(kept.clone()), desk_card(), "desk".to_string());
+    let before = tasks_client(bridge()).await;
+    before
+        .peer()
+        .call_tool_once(desk_call(
+            "desk_refund",
+            serde_json::json!({ "order": 7, "task_id": "auth-restart-1" }),
+        ))
+        .await
+        .unwrap();
+    drop(before);
+    kept.tasks
+        .lock()
+        .unwrap()
+        .get_mut("auth-restart-1")
+        .unwrap()
+        .status = buffa::MessageField::some(TaskStatus::new(TaskState::AuthRequired, None));
+
+    let after = tasks_client(bridge()).await;
+    let shown = after
+        .peer()
+        .get_task(GetTaskParams::new("auth-restart-1"))
+        .await
+        .unwrap();
+    assert_eq!(shown.task.status(), rmcp::model::TaskStatus::InputRequired);
+    after
+        .peer()
+        .update_task(UpdateTaskParams::new("auth-restart-1", an_answer()))
+        .await
+        .expect("a task waiting for auth is answered like one waiting for input");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while kept.tasks.lock().unwrap()["auth-restart-1"].status.state != TaskState::Completed {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the answer finishes the task");
+}
+
+/// A backend that cannot be reached is a server failure, not a task in the
+/// wrong state.
+#[derive(Clone)]
+struct ReadFailingBackend;
+
+#[async_trait]
+impl a2a_mcp::bridge::agent_to_mcp::BridgeBackend for ReadFailingBackend {
+    async fn invoke(
+        &self,
+        _task_id: &str,
+        _message: &Message,
+        _context_id: Option<&str>,
+    ) -> Result<Task, A2AError> {
+        Err(A2AError::Internal("not used".to_string()))
+    }
+
+    async fn get_task(&self, _task_id: &str) -> Result<Option<Task>, A2AError> {
+        Err(A2AError::Internal("connection refused".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn a_backend_read_failure_is_not_reported_as_not_waiting() {
+    let bridge = AgentToMcpBridge::from_backend(
+        Arc::new(ReadFailingBackend),
+        desk_card(),
+        "desk".to_string(),
+    );
+    let client = tasks_client(bridge).await;
+    let refused = client
+        .peer()
+        .update_task(UpdateTaskParams::new("some-task", an_answer()))
+        .await
+        .expect_err("the backend cannot be read");
+    let reason = refused.to_string();
+    assert!(
+        !reason.contains("is not waiting for input"),
+        "a failed read must not read as the task's state: {reason}"
+    );
+    assert!(reason.contains("connection refused"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_whitespace_task_id_names_no_task() {
+    let kept = KeptBackend::default();
+    let made = Arc::new(AtomicUsize::new(0));
+    let bridge =
+        AgentToMcpBridge::from_backend(Arc::new(kept.clone()), desk_card(), "desk".to_string())
+            .with_task_ids(move |skill| format!("{skill}-{}", made.fetch_add(1, Ordering::SeqCst)));
+    let client = tasks_client(bridge).await;
+    let response = client
+        .peer()
+        .call_tool_once(desk_call(
+            "desk_cancel",
+            serde_json::json!({ "message": "order 7", "task_id": "   " }),
+        ))
+        .await
+        .unwrap();
+    let CallToolResponse::Task(task) = response else {
+        panic!("a call that stopped to ask is a task: {response:?}");
+    };
+    assert_eq!(task.task.task_id, "cancel-0");
+    assert!(kept.tasks.lock().unwrap().contains_key("cancel-0"));
+}
+
+#[tokio::test]
+async fn a_blank_id_from_the_hook_is_replaced() {
+    let kept = KeptBackend::default();
+    let bridge =
+        AgentToMcpBridge::from_backend(Arc::new(kept.clone()), desk_card(), "desk".to_string())
+            .with_task_ids(|_| "   ".to_string());
+    let client = tasks_client(bridge).await;
+    let response = client
+        .peer()
+        .call_tool_once(desk_call(
+            "desk_cancel",
+            serde_json::json!({ "message": "order 7" }),
+        ))
+        .await
+        .unwrap();
+    let CallToolResponse::Task(task) = response else {
+        panic!("a call that stopped to ask is a task: {response:?}");
+    };
+    assert!(
+        !task.task.task_id.trim().is_empty(),
+        "the hook's blank id was used: {:?}",
+        task.task.task_id
+    );
+}
+
+#[tokio::test]
+async fn a_canceled_task_is_not_answered_on_the_same_bridge() {
+    let kept = KeptBackend::default();
+    let bridge =
+        AgentToMcpBridge::from_backend(Arc::new(kept.clone()), desk_card(), "desk".to_string());
+    let client = tasks_client(bridge).await;
+    let response = client
+        .peer()
+        .call_tool_once(desk_call(
+            "desk_cancel",
+            serde_json::json!({ "message": "order 7", "task_id": "cancel-me" }),
+        ))
+        .await
+        .unwrap();
+    let CallToolResponse::Task(_) = response else {
+        panic!("a call that stopped to ask is a task: {response:?}");
+    };
+    client
+        .peer()
+        .cancel_task(CancelTaskParams::new("cancel-me"))
+        .await
+        .expect("cancel is acknowledged");
+    let refused = client
+        .peer()
+        .update_task(UpdateTaskParams::new("cancel-me", an_answer()))
+        .await
+        .expect_err("a canceled task cannot be answered");
+    assert!(
+        refused.to_string().contains("is not waiting for input"),
+        "{refused}"
+    );
+    assert_eq!(
+        kept.tasks.lock().unwrap()["cancel-me"].status.state,
+        TaskState::Canceled,
+        "the answer did not resume the task"
+    );
 }

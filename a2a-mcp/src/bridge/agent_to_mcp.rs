@@ -9,7 +9,7 @@ use crate::{
 };
 use a2a_rs::{
     adapter::transport::http::HttpClient,
-    domain::{AgentCard, Message, Part, Role, SendCompletion, Task, error::A2AError},
+    domain::{AgentCard, Message, Part, Role, SendCompletion, Task, TaskStateExt, error::A2AError},
     port::AsyncMessageHandler,
     port::client::Transport,
 };
@@ -82,6 +82,12 @@ pub trait BridgeBackend: Send + Sync {
     /// Fetch the current state of a task by ID.
     ///
     /// Returns `Ok(Some(task))` if task retrieval is supported, or `Ok(None)` otherwise.
+    ///
+    /// `tasks/update` uses this to take up a task the bridge did not start,
+    /// such as one after a restart: it needs the task's state and its history
+    /// to find the skill that asked. A backend that cannot read tasks returns
+    /// `Ok(None)`, and the bridge then refuses the update. The in-process
+    /// [`HandlerBackend`] does not implement this method.
     async fn get_task(&self, _task_id: &str) -> std::result::Result<Option<Task>, A2AError> {
         Ok(None)
     }
@@ -315,6 +321,11 @@ impl AgentToMcpBridge {
     /// through [`AsyncMessageHandler::process_message`]. The namespace defaults
     /// to [`AgentCard::name`]; override with [`Self::with_handler_and_namespace`].
     ///
+    /// The handler backend cannot read tasks, so a bridge built this way cannot
+    /// take up a task it did not start, such as one after a restart; use
+    /// [`Self::from_backend`] with a backend whose
+    /// [`BridgeBackend::get_task`] returns the task for that.
+    ///
     /// # Arguments
     ///
     /// * `handler` - The A2A message handler to dispatch tool calls to
@@ -348,6 +359,11 @@ impl AgentToMcpBridge {
     }
 
     /// Create a new in-process bridge that supports streaming updates.
+    ///
+    /// Like [`Self::with_handler`], the handler backend cannot read tasks, so
+    /// a task it did not start cannot be taken up after a restart; use
+    /// [`Self::from_backend`] with a backend whose
+    /// [`BridgeBackend::get_task`] returns the task for that.
     pub fn with_handler_and_streaming<H, S>(
         handler: H,
         streaming_handler: S,
@@ -441,9 +457,11 @@ impl AgentToMcpBridge {
     /// in front of several agents can put in the id which of them has the
     /// task.
     ///
-    /// Each id must be new, and hard to guess where the id alone lets a caller
-    /// read the task. A client can still name an id of its own in `task_id`,
-    /// which `make` does not see: the backend decides whether to take it.
+    /// Each id must be new and non-empty, and hard to guess where the id
+    /// alone lets a caller read or answer the task. A blank id from `make`
+    /// is replaced by a random UUID. A client can still name an id of its own
+    /// in `task_id`, which `make` does not see: the backend decides whether
+    /// to take it.
     pub fn with_task_ids(mut self, make: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
         self.task_ids = Some(Arc::new(make));
         self
@@ -452,10 +470,19 @@ impl AgentToMcpBridge {
     /// The id of the task a call to `skill_id` is for: the one the client
     /// names, or a new one.
     fn task_id_for(&self, skill_id: &str, named: Option<&serde_json::Value>) -> String {
-        Self::named(named).unwrap_or_else(|| match &self.task_ids {
-            Some(make) => make(skill_id),
-            None => uuid::Uuid::new_v4().to_string(),
-        })
+        if let Some(id) = Self::named(named) {
+            return id;
+        }
+        if let Some(make) = &self.task_ids {
+            let id = make(skill_id);
+            if !id.trim().is_empty() {
+                return id;
+            }
+            debug!(
+                "The task-id hook returned an empty id for skill '{skill_id}'; using a random UUID"
+            );
+        }
+        uuid::Uuid::new_v4().to_string()
     }
 
     /// How long a `tools/call` waits before answering with a task id instead
@@ -690,8 +717,13 @@ impl AgentToMcpBridge {
     fn named(value: Option<&serde_json::Value>) -> Option<String> {
         value
             .and_then(|v| v.as_str())
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.trim().is_empty())
             .map(str::to_string)
+    }
+
+    /// The refusal for a task that is not waiting for the caller's answer.
+    fn task_not_waiting(task_id: &str) -> McpError {
+        McpError::invalid_params(format!("Task {task_id} is not waiting for input"), None)
     }
 
     /// The refusal for a call that names a task id held for another skill.
@@ -710,17 +742,22 @@ impl AgentToMcpBridge {
     /// Whether the caller may answer the task is the backend's to say, by not
     /// returning it.
     async fn take_up(&self, task_id: &str) -> std::result::Result<String, McpError> {
-        let not_waiting =
-            || McpError::invalid_params(format!("Task {task_id} is not waiting for input"), None);
+        let not_waiting = || Self::task_not_waiting(task_id);
         let task = match self.backend.get_task(task_id).await {
             Ok(Some(task)) => task,
             Ok(None) => return Err(not_waiting()),
-            Err(e) => {
-                debug!("Task {task_id} could not be read to answer it: {e}");
+            Err(A2AError::TaskNotFound(_) | A2AError::ContextAccessDenied { .. }) => {
                 return Err(not_waiting());
             }
+            Err(e) => {
+                debug!("Task {task_id} could not be read to answer it: {e}");
+                return Err(McpError::internal_error(
+                    format!("Failed to read task {task_id}: {e}"),
+                    None,
+                ));
+            }
         };
-        if task.status.state != a2a_rs::domain::TaskState::InputRequired {
+        if !task.status.state.is_interrupted() {
             return Err(not_waiting());
         }
         let skill_id = task
@@ -1901,7 +1938,18 @@ impl ServerHandler for AgentToMcpBridge {
 
             let held = self.task_skills.lock().await.get(&request.task_id).cloned();
             let skill_id = match held {
-                Some(skill_id) => skill_id,
+                Some(skill_id) => {
+                    let waiting = self
+                        .tasks_cache
+                        .lock()
+                        .await
+                        .get(&request.task_id)
+                        .is_some_and(|task| task.status.state.is_interrupted());
+                    if !waiting {
+                        return Err(Self::task_not_waiting(&request.task_id));
+                    }
+                    skill_id
+                }
                 None => self.take_up(&request.task_id).await?,
             };
 
@@ -1977,6 +2025,7 @@ impl ServerHandler for AgentToMcpBridge {
                 .lock()
                 .await
                 .insert(a2a_task.id.clone(), a2a_task);
+            self.task_skills.lock().await.remove(&request.task_id);
             Ok(())
         }
     }
