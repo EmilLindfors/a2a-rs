@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>News — a2a-rs</title>
+<meta name="description" content="Release announcements and notes from the a2a-rs workspace: A2A protocol, AP2 payments, MCP bridges and Rust agent tooling.">
+<meta property="og:title" content="News — a2a-rs">
+<meta property="og:description" content="Release announcements from the a2a-rs workspace.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://emillindfors.github.io/a2a-rs/news/">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="application/atom+xml" title="a2a-rs news" href="feed.xml">
+<link rel="stylesheet" href="news.css">
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="../" aria-label="a2a-rs home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#c4471c"/><circle cx="10" cy="16" r="4.5" fill="#fff"/><circle cx="22" cy="16" r="4.5" fill="none" stroke="#fff" stroke-width="2.5"/><path d="M14.5 16h3" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/></svg>
+      a2a-rs
+    </a>
+    <ul>
+      <li class="opt"><a href="../#features">Features</a></li>
+      <li class="opt"><a href="../#start">Quick start</a></li>
+      <li class="opt"><a href="../#crates">Crates</a></li>
+      <li><a href="./" aria-current="page">News</a></li>
+      <li><a href="https://docs.rs/a2a-rs">Docs</a></li>
+      <li><a href="https://github.com/EmilLindfors/a2a-rs">GitHub</a></li>
+    </ul>
+  </div>
+</nav>
+
+<main class="wrap">
+  <header class="page-head">
+    <span class="eyebrow">News &amp; releases</span>
+    <h1>What's new in a2a-rs</h1>
+    <p class="lede">
+      Release announcements and notes from the workspace: the A2A protocol
+      crates, AP2 payments, MCP bridges and the Rust agent tooling around them.
+      Subscribe with the <a href="feed.xml">Atom feed</a>.
+    </p>
+  </header>
+
+  <section class="post-list" aria-label="Posts">
+    <article class="post-card">
+      <div class="post-meta">
+        <time datetime="2026-12-19">19 December 2026</time>
+        <span class="tag">a2a-ap2 v0.6.0</span>
+        <span class="tag soft">AP2 v0.2</span>
+      </div>
+      <h2><a href="ap2-v0-2/">AP2 v0.2 support in a2a-ap2 0.6.0</a></h2>
+      <p>
+        A walkthrough of the AP2 v0.2 flow in Rust: how a user gives an agent
+        a spending limit, how the agent presents a payment for a specific
+        purchase, how a merchant verifies it against the limit, and how
+        receipts close the loop in A2A messages and agent cards.
+      </p>
+      <div class="post-links">
+        <a class="read-more" href="ap2-v0-2/">Read the announcement &rarr;</a>
+        <a href="https://crates.io/crates/a2a-ap2">crates.io</a>
+        <a href="https://docs.rs/a2a-ap2">docs.rs</a>
+        <a href="https://github.com/EmilLindfors/a2a-rs/releases/tag/a2a-ap2-v0.6.0">GitHub release</a>
+      </div>
+    </article>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>a2a-rs · MIT licensed · an implementation of the <a href="https://a2a-protocol.org/">A2A protocol</a></span>
+    <ul>
+      <li><a href="../">Home</a></li>
+      <li><a href="feed.xml">Atom feed</a></li>
+      <li><a href="https://github.com/EmilLindfors/a2a-rs">GitHub</a></li>
+      <li><a href="https://crates.io/crates/a2a-rs">crates.io</a></li>
+    </ul>
+  </div>
+</footer>
+
+</body>
+</html>

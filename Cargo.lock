@@ -4,14 +4,20 @@ version = 4
 
 [[package]]
 name = "a2a-ap2"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "a2a-rs",
+ "base64 0.23.1",
  "buffa",
  "buffa-types",
+ "chrono",
+ "getrandom 0.4.3",
+ "p256",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
