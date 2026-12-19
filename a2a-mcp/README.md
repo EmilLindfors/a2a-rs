@@ -139,6 +139,11 @@ task stopped on — from an elicitation and from `tasks/update` — so the answe
 carries the id of the call that asked it. Because it rides in `Message`
 metadata it reaches an agent over HTTP as well as in-process.
 
+`Message.metadata` is set by the sender and is not authenticated: an agent
+reachable directly over A2A can be sent any value under this key. Treat the
+id as advisory — which tool the bridge handled the call for — not as an
+authorization check.
+
 The key is its own, not `MCP_TOOL_CALL_METADATA_KEY`: a message carrying that
 key is an MCP tool call to `McpToA2ABridge`, which would run it instead of
 handing it to the agent inside. An agent handler reads the id from the
@@ -189,6 +194,9 @@ all name the same task on both sides.
 - A task that stops to ask something stays `InputRequired`; the bridge does
   not raise an elicitation of its own. `tasks/update` carries the answer,
   which becomes the next A2A message on that task, and driving resumes.
+- A task id in flight belongs to the skill that started it. A `tools/call`
+  naming it for another skill is refused rather than moving the task, so an
+  answer through `tasks/update` carries the asking call's skill id.
 - A client that did not declare the extension blocks to the end as before,
   elicitation and cancel-on-disconnect included.
 

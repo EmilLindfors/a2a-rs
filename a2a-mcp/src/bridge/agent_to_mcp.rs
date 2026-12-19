@@ -40,6 +40,11 @@ use tracing::{debug, error, info};
 ///
 /// The key rides in [`Message::metadata`], so it reaches the agent through
 /// every [`BridgeBackend`], the HTTP one included.
+///
+/// Message metadata is set by the sender and is not authenticated: an agent
+/// reachable directly over A2A can be sent any value under this key. Treat
+/// the id as advisory — which tool the bridge handled the call for — not as
+/// an authorization check.
 pub const SKILL_ID_METADATA_KEY: &str = "a2a_rs_skill_id";
 
 /// Backend abstraction the bridge uses to reach the wrapped A2A agent.
