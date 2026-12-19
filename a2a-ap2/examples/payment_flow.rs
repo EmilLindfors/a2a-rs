@@ -1,52 +1,32 @@
-//! Demonstrates the complete AP2 payment flow using A2A protocol messages.
+//! Demonstrates an AP2 v0.2 payment flow over A2A messages and artifacts.
 //!
 //! Steps:
-//! 1. Shopper agent creates an IntentMandate → A2A Message
-//! 2. Merchant agent responds with a CartMandate → A2A Artifact
-//! 3. Shopper creates a PaymentMandate → A2A Message
-//! 4. Payment processor returns a PaymentReceipt
+//! 1. A user/trusted surface issues an open Payment Mandate bound to the
+//!    shopping agent's key.
+//! 2. The shopping agent presents a closed Payment Mandate as a delegation hop.
+//! 3. The verifier checks the chain and evaluates the open mandate's
+//!    constraints against the closed mandate.
+//! 4. A payment processor creates and signs a Payment Receipt bound to the
+//!    closed mandate's reference.
 
 use a2a_ap2::{
-    // Types
-    Ap2Role,
-    CartContents,
-    CartMandate,
-    IntentMandate,
-    PaymentCurrencyAmount,
-    PaymentDetailsInit,
-    PaymentItem,
-    PaymentMandate,
-    PaymentMandateContents,
-    PaymentMethodData,
-    PaymentOptions,
-    PaymentReceipt,
-    PaymentRequest,
-    PaymentResponse,
-    PaymentStatus,
-    Success,
-    // Validation
-    Validate,
-    // Helpers
-    ap2_extension,
-    cart_mandate_artifact,
-    find_cart_mandate,
-    find_intent_mandate,
-    find_payment_mandate,
-    intent_mandate_message,
-    payment_mandate_message,
-    payment_receipt_to_part,
+    AcceptableItem, Amount, Ap2Role, CheckoutConstraint, EcSigningKey, LineItemRequirement,
+    MandateClient, MandateContext, Merchant, OpenCheckoutMandate, OpenPaymentMandate,
+    PaymentConstraint, PaymentInstrument, PaymentMandate, PaymentMandateChain, ReceiptClient,
+    VerifyOptions, ap2_extension, closed_mandate_reference, find_payment_mandate_sd_jwt,
+    payment_mandate_sd_jwt_message, payment_receipt_to_part,
 };
 
 fn main() {
-    println!("=== AP2 Payment Flow Demo ===\n");
+    println!("=== AP2 v0.2 Payment Flow Demo ===\n");
 
     // -----------------------------------------------------------------------
-    // Step 0: Agent cards declare AP2 support
+    // Step 0: Agent card declares AP2 v0.2 support
     // -----------------------------------------------------------------------
-    let shopper_ext = ap2_extension(vec![Ap2Role::Shopper], false);
+    let shopper_ext = ap2_extension(vec![Ap2Role::ShoppingAgent], false);
     let merchant_ext = ap2_extension(vec![Ap2Role::Merchant], true);
     println!(
-        "Shopper extension:\n{}\n",
+        "Shopping agent extension:\n{}\n",
         serde_json::to_string_pretty(&shopper_ext).unwrap()
     );
     println!(
@@ -54,182 +34,154 @@ fn main() {
         serde_json::to_string_pretty(&merchant_ext).unwrap()
     );
 
-    // -----------------------------------------------------------------------
-    // Step 1: Shopper creates an IntentMandate
-    // -----------------------------------------------------------------------
-    let intent = IntentMandate {
-        user_cart_confirmation_required: true,
-        natural_language_description: "Cool red basketball shoes, size 10, under $150".into(),
-        merchants: Some(vec!["nike-store".into(), "adidas-store".into()]),
-        skus: None,
-        requires_refundability: Some(true),
-        intent_expiry: "2026-12-31T23:59:59Z".into(),
-    };
-    intent.validate().expect("intent should be valid");
-
-    let intent_msg = intent_mandate_message(&intent, "msg-intent-001".into())
-        .expect("should create intent message");
-    println!(
-        "1. IntentMandate Message:\n{}\n",
-        serde_json::to_string_pretty(&intent_msg).unwrap()
-    );
-
-    // Verify round-trip
-    let extracted_intent = find_intent_mandate(&intent_msg)
-        .expect("extraction should succeed")
-        .expect("should find intent");
-    assert_eq!(intent, extracted_intent);
+    let user_key = EcSigningKey::from_scalar_bytes(&[1u8; 32], Some("user-key-1".into()))
+        .expect("valid test key");
+    let agent_key = EcSigningKey::from_scalar_bytes(&[2u8; 32], Some("agent-key-1".into()))
+        .expect("valid test key");
+    let client = MandateClient::new();
 
     // -----------------------------------------------------------------------
-    // Step 2: Merchant responds with a CartMandate
+    // Step 1: Open Payment Mandate bound to the shopping agent's key
     // -----------------------------------------------------------------------
-    let cart = CartMandate {
-        contents: CartContents {
-            id: "cart_shoes_456".into(),
-            user_cart_confirmation_required: true,
-            payment_request: PaymentRequest {
-                method_data: vec![PaymentMethodData {
-                    supported_methods: "CARD".into(),
-                    data: Some(
-                        [(
-                            "payment_processor_url".to_string(),
-                            serde_json::json!("https://pay.example.com"),
-                        )]
-                        .into_iter()
-                        .collect(),
-                    ),
+    let open_payment = OpenPaymentMandate {
+        vct: a2a_ap2::OPEN_PAYMENT_MANDATE_VCT.into(),
+        constraints: vec![
+            PaymentConstraint::AmountRange {
+                currency: "USD".into(),
+                max: 15000,
+                min: Some(1000),
+            },
+            PaymentConstraint::AllowedPayees {
+                allowed: vec![Merchant {
+                    id: "nike-store".into(),
+                    name: "Nike Store".into(),
+                    website: Some("https://nike.example".into()),
                 }],
-                details: PaymentDetailsInit {
-                    id: "order_shoes_456".into(),
-                    display_items: vec![PaymentItem {
-                        label: "Nike Air Max Red - Size 10".into(),
-                        amount: PaymentCurrencyAmount {
-                            currency: "USD".into(),
-                            value: 129.99,
-                        },
-                        pending: None,
-                        refund_period: 30,
-                    }],
-                    shipping_options: None,
-                    modifiers: None,
-                    total: PaymentItem {
-                        label: "Total".into(),
-                        amount: PaymentCurrencyAmount {
-                            currency: "USD".into(),
-                            value: 129.99,
-                        },
-                        pending: None,
-                        refund_period: 30,
-                    },
-                },
-                options: Some(PaymentOptions {
-                    request_payer_name: Some(true),
-                    request_payer_email: Some(true),
-                    request_payer_phone: Some(false),
-                    request_shipping: Some(true),
-                    shipping_type: Some("shipping".into()),
-                }),
-                shipping_address: None,
             },
-            cart_expiry: "2026-01-15T12:00:00Z".into(),
-            merchant_name: "Nike Store".into(),
-        },
-        merchant_authorization: Some(
-            "eyJhbGciOiJSUzI1NiJ9.eyJjYXJ0X2hhc2giOiIuLi4ifQ.signature".into(),
-        ),
+        ],
+        cnf: agent_key.verifying_key().to_confirmation(),
+        payee: None,
+        payment_amount: None,
+        payment_instrument: None,
+        pisp: None,
+        execution_date: None,
+        risk_data: None,
+        iat: None,
+        exp: None,
     };
-    cart.validate().expect("cart should be valid");
-
-    let cart_artifact = cart_mandate_artifact(
-        &cart,
-        "artifact-cart-001".into(),
-        Some("Shopping Cart".into()),
-    )
-    .expect("should create cart artifact");
-    println!(
-        "2. CartMandate Artifact:\n{}\n",
-        serde_json::to_string_pretty(&cart_artifact).unwrap()
-    );
-
-    let extracted_cart = find_cart_mandate(&cart_artifact)
-        .expect("extraction should succeed")
-        .expect("should find cart");
-    assert_eq!(cart, extracted_cart);
+    let open_token = client
+        .create(&open_payment, &user_key, None)
+        .expect("open mandate creation");
 
     // -----------------------------------------------------------------------
-    // Step 3: Shopper creates a PaymentMandate
+    // Step 2: Shopping agent presents a closed Payment Mandate
     // -----------------------------------------------------------------------
-    let payment = PaymentMandate {
-        payment_mandate_contents: PaymentMandateContents {
-            payment_mandate_id: "pm_789".into(),
-            payment_details_id: "order_shoes_456".into(),
-            payment_details_total: PaymentItem {
-                label: "Total".into(),
-                amount: PaymentCurrencyAmount {
-                    currency: "USD".into(),
-                    value: 129.99,
-                },
-                pending: None,
-                refund_period: 30,
-            },
-            payment_response: PaymentResponse {
-                request_id: "order_shoes_456".into(),
-                method_name: "CARD".into(),
-                details: Some(
-                    [("token".to_string(), serde_json::json!("tok_visa_4242"))]
-                        .into_iter()
-                        .collect(),
-                ),
-                shipping_address: None,
-                shipping_option: None,
-                payer_name: Some("Alice Smith".into()),
-                payer_email: Some("alice@example.com".into()),
-                payer_phone: None,
-            },
-            merchant_agent: "nike-store-agent".into(),
-            timestamp: "2026-01-10T14:30:00Z".into(),
+    let closed_payment = PaymentMandate {
+        vct: a2a_ap2::PAYMENT_MANDATE_VCT.into(),
+        transaction_id: "checkout-jwt-hash".into(),
+        payee: Merchant {
+            id: "nike-store".into(),
+            name: "Nike Store".into(),
+            website: Some("https://nike.example".into()),
         },
-        user_authorization: Some("eyJhbGciOiJFUzI1NiJ9...vdc_presentation".into()),
-    };
-    payment.validate().expect("payment should be valid");
-
-    let payment_msg = payment_mandate_message(&payment, "msg-payment-001".into())
-        .expect("should create payment message");
-    println!(
-        "3. PaymentMandate Message:\n{}\n",
-        serde_json::to_string_pretty(&payment_msg).unwrap()
-    );
-
-    let extracted_payment = find_payment_mandate(&payment_msg)
-        .expect("extraction should succeed")
-        .expect("should find payment");
-    assert_eq!(payment, extracted_payment);
-
-    // -----------------------------------------------------------------------
-    // Step 4: Payment processor returns a PaymentReceipt
-    // -----------------------------------------------------------------------
-    let receipt = PaymentReceipt {
-        payment_mandate_id: "pm_789".into(),
-        timestamp: "2026-01-10T14:30:05Z".into(),
-        payment_id: "pay_confirmed_001".into(),
-        amount: PaymentCurrencyAmount {
+        pisp: None,
+        payment_amount: Amount {
+            amount: 12999,
             currency: "USD".into(),
-            value: 129.99,
         },
-        payment_status: PaymentStatus::Success(Success {
-            merchant_confirmation_id: "mc_nike_001".into(),
-            psp_confirmation_id: Some("psp_stripe_001".into()),
-            network_confirmation_id: Some("visa_auth_001".into()),
-        }),
-        payment_method_details: None,
+        payment_instrument: PaymentInstrument {
+            id: "card-1".into(),
+            r#type: "card".into(),
+            description: Some("Visa •••• 4242".into()),
+        },
+        execution_date: None,
+        risk_data: None,
+        iat: None,
+        exp: None,
     };
-    receipt.validate().expect("receipt should be valid");
+    let chain = client
+        .present(
+            &agent_key,
+            &open_token,
+            &closed_payment,
+            "merchant-payment-processor",
+            "nonce-123",
+        )
+        .expect("delegation hop");
 
-    let receipt_part = payment_receipt_to_part(&receipt).expect("should create receipt part");
+    let message = payment_mandate_sd_jwt_message(&chain, "msg-payment-001".into())
+        .expect("carry mandate in A2A message");
+    let received = find_payment_mandate_sd_jwt(&message)
+        .expect("extract mandate from message")
+        .expect("mandate present");
+    assert_eq!(received, chain);
+    println!(
+        "1. PaymentMandate Message:\n{}\n",
+        serde_json::to_string_pretty(&message).unwrap()
+    );
+
+    // -----------------------------------------------------------------------
+    // Step 3: Verify the delegation chain and evaluate constraints
+    // -----------------------------------------------------------------------
+    let payloads = client
+        .verify_chain(
+            &received,
+            &user_key.verifying_key(),
+            &VerifyOptions {
+                expected_aud: Some("merchant-payment-processor"),
+                expected_nonce: Some("nonce-123"),
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("chain verification");
+    let typed = PaymentMandateChain::parse(&payloads).expect("typed payment chain");
+    let violations = typed.verify(None, None, Some(&MandateContext::default()));
+    assert!(
+        violations.is_empty(),
+        "constraint violations: {violations:?}"
+    );
+    println!("2. Chain verified; constraints satisfied.\n");
+
+    // -----------------------------------------------------------------------
+    // Step 4: Payment receipt bound to the closed mandate reference
+    // -----------------------------------------------------------------------
+    let reference = closed_mandate_reference(&chain);
+    let receipt_client = ReceiptClient::new();
+    let receipt = receipt_client.create_payment_receipt(&typed.closed_mandate, reference.clone());
+    let receipt_jwt = receipt_client
+        .sign_receipt(&receipt, &agent_key)
+        .expect("sign receipt");
+    let verified = receipt_client
+        .verify_payment_receipt(
+            &receipt_jwt,
+            &agent_key.verifying_key(),
+            Some(&|r| r == reference),
+        )
+        .expect("verify receipt");
+    println!("3. Payment receipt verified for reference {reference}: {verified:?}");
+    let receipt_part = payment_receipt_to_part(&verified).expect("receipt part");
     println!(
         "4. PaymentReceipt Part:\n{}\n",
         serde_json::to_string_pretty(&receipt_part).unwrap()
     );
+
+    // Also show a checkout-mandate constraint example compiles/round-trips.
+    let _checkout_example = OpenCheckoutMandate {
+        vct: a2a_ap2::OPEN_CHECKOUT_MANDATE_VCT.into(),
+        constraints: vec![CheckoutConstraint::LineItems {
+            items: vec![LineItemRequirement {
+                id: "line_1".into(),
+                acceptable_items: vec![AcceptableItem {
+                    id: "SKU-1".into(),
+                    title: "Widget".into(),
+                }],
+                quantity: 1,
+            }],
+        }],
+        cnf: agent_key.verifying_key().to_confirmation(),
+        iat: None,
+        exp: None,
+    };
 
     println!("=== Payment flow completed successfully! ===");
 }

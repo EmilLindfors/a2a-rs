@@ -4,7 +4,7 @@ version = "0.5.2"
 edition = "2024"
 rust-version.workspace = true
 authors = ["Emil Lindfors <emil@lindfors.no>"]
-description = "AP2 (Agent Payments Protocol) extension for the A2A Protocol"
+description = "AP2 v0.2 (Agent Payments Protocol) extension for the A2A Protocol"
 license = "MIT"
 repository = "https://github.com/emillindfors/a2a-rs"
 keywords = ["a2a", "ap2", "payments", "agent", "commerce"]
@@ -17,6 +17,14 @@ thiserror = { workspace = true }
 a2a-rs = { path = "../a2a-rs", version = "0.12" }
 buffa = { version = "0.9.2", features = ["json"] }
 buffa-types = { version = "0.9.2", features = ["json"] }
+base64 = "0.23"
+sha2 = "0.11"
+getrandom = "0.4"
+uuid = { workspace = true }
+# AP2 v0.2 mandates are SD-JWTs signed with ES256 (P-256). `p256` is already
+# in the workspace lockfile via a2a-rs's auth feature; pinning the same
+# version keeps one copy of the curve implementation in the tree.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 
 [package.metadata.docs.rs]
 all-features = true
