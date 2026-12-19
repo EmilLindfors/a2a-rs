@@ -5,7 +5,7 @@
   <link href="https://emillindfors.github.io/a2a-rs/news/feed.xml" rel="self" type="application/atom+xml"/>
   <link href="https://emillindfors.github.io/a2a-rs/news/" rel="alternate" type="text/html"/>
   <id>https://emillindfors.github.io/a2a-rs/news/</id>
-  <updated>2026-12-19T14:17:06Z</updated>
+  <updated>2026-12-19T14:38:20Z</updated>
   <author>
     <name>Emil Lindfors</name>
   </author>
@@ -14,7 +14,7 @@
     <link href="https://emillindfors.github.io/a2a-rs/news/ap2-v0-2/" rel="alternate" type="text/html"/>
     <id>https://emillindfors.github.io/a2a-rs/news/ap2-v0-2/</id>
     <published>2026-12-19T14:17:06Z</published>
-    <updated>2026-12-19T14:17:06Z</updated>
-    <summary>a2a-ap2 0.6.0 implements the Agent Payments Protocol v0.2 in Rust: typed mandates, SD-JWT delegation chains, constraint evaluation and signed receipts, integrated with A2A messages and agent cards.</summary>
+    <updated>2026-12-19T14:38:20Z</updated>
+    <summary>Give a Rust agent a spending limit, let it pay at a checkout, and let the merchant verify the payment against that limit. A developer walkthrough of AP2 v0.2 in a2a-ap2 0.6.0: open and closed mandates, SD-JWT delegation chains, constraint checks and signed receipts over A2A.</summary>
   </entry>
 </feed>
