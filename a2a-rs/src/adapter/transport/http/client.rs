@@ -36,20 +36,26 @@ fn map_connect_err(err: connectrpc::ConnectError) -> A2AError {
 }
 
 /// HTTP client for interacting with the A2A protocol via ConnectRPC
-pub struct HttpClient {
+///
+/// Generic over the ConnectRPC transport so a caller that reaches the agent
+/// over something other than a socket — an iroh QUIC stream, say — can supply
+/// its own transport while keeping the request mapping and streaming resume
+/// conventions here. `HttpClient` without a parameter is the ordinary
+/// TCP/HTTP client built from a URL.
+pub struct HttpClient<T = connectrpc::client::HttpClient> {
     /// Base URL of the A2A API
     base_url: String,
     /// reqwest Client for standard GET operations like agent card
     client: Client,
     /// ConnectRPC Client
-    connect_client: A2aServiceClient<connectrpc::client::HttpClient>,
+    connect_client: A2aServiceClient<T>,
     /// Authorization token, if any
     auth_token: Option<String>,
     /// Timeout in seconds
     timeout: u64,
 }
 
-impl HttpClient {
+impl HttpClient<connectrpc::client::HttpClient> {
     /// Create a new HTTP client with the given base URL.
     ///
     /// # Panics
@@ -136,6 +142,37 @@ impl HttpClient {
         let config = connectrpc::client::ClientConfig::new(uri)
             .with_default_timeout(Duration::from_secs(30));
         Ok((transport, config))
+    }
+}
+
+impl<T> HttpClient<T>
+where
+    T: connectrpc::client::ClientTransport,
+    T::ResponseBody: Unpin,
+    <T::ResponseBody as connectrpc::http_body::Body>::Error: std::fmt::Display,
+{
+    /// Build a client whose ConnectRPC calls go over a transport the caller
+    /// supplies, for an endpoint reached by something other than HTTP over
+    /// TCP. `base_uri` supplies the authority and path prefix the RPCs are
+    /// addressed from; the transport decides where the bytes go.
+    pub fn with_connect_transport(
+        transport: T,
+        base_uri: http::Uri,
+        auth_token: Option<String>,
+    ) -> Result<Self, A2AError> {
+        let base_url = base_uri.to_string();
+        let mut config = connectrpc::client::ClientConfig::new(base_uri)
+            .with_default_timeout(Duration::from_secs(30));
+        if let Some(token) = &auth_token {
+            config = config.with_default_header("authorization", format!("Bearer {token}"));
+        }
+        Ok(Self {
+            base_url,
+            client: crate::adapter::error::http_client()?,
+            connect_client: A2aServiceClient::new(transport, config),
+            auth_token,
+            timeout: 30,
+        })
     }
 
     /// Set the timeout for requests
@@ -242,7 +279,12 @@ impl HttpClient {
 }
 
 #[async_trait]
-impl Transport for HttpClient {
+impl<T> Transport for HttpClient<T>
+where
+    T: connectrpc::client::ClientTransport,
+    T::ResponseBody: Unpin,
+    <T::ResponseBody as connectrpc::http_body::Body>::Error: std::fmt::Display,
+{
     fn protocol(&self) -> &str {
         "CONNECTRPC"
     }
