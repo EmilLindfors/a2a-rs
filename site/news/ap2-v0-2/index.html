@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AP2 v0.2 support in a2a-ap2 0.6.0 — a2a-rs News</title>
+<meta name="description" content="a2a-ap2 0.6.0 implements the Agent Payments Protocol v0.2 in Rust: typed payment and checkout mandates, SD-JWT delegation chains with selective disclosure, constraint evaluation, and signed receipts carried in A2A messages and agent cards.">
+<meta property="og:title" content="AP2 v0.2 support in a2a-ap2 0.6.0">
+<meta property="og:description" content="Typed payment and checkout mandates, SD-JWT delegation chains, constraint evaluation and signed receipts for A2A agents, in Rust.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://emillindfors.github.io/a2a-rs/news/ap2-v0-2/">
+<meta property="article:published_time" content="2026-12-19T14:17:06Z">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://emillindfors.github.io/a2a-rs/news/ap2-v0-2/">
+<link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="application/atom+xml" title="a2a-rs news" href="../feed.xml">
+<link rel="stylesheet" href="../news.css">
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="../../" aria-label="a2a-rs home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#c4471c"/><circle cx="10" cy="16" r="4.5" fill="#fff"/><circle cx="22" cy="16" r="4.5" fill="none" stroke="#fff" stroke-width="2.5"/><path d="M14.5 16h3" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/></svg>
+      a2a-rs
+    </a>
+    <ul>
+      <li class="opt"><a href="../../#features">Features</a></li>
+      <li class="opt"><a href="../../#start">Quick start</a></li>
+      <li class="opt"><a href="../../#crates">Crates</a></li>
+      <li><a href="../" aria-current="page">News</a></li>
+      <li><a href="https://docs.rs/a2a-rs">Docs</a></li>
+      <li><a href="https://github.com/EmilLindfors/a2a-rs">GitHub</a></li>
+    </ul>
+  </div>
+</nav>
+
+<main class="wrap">
+  <article class="post">
+    <header class="post-head">
+      <p class="crumbs"><a href="../">News</a> / AP2 v0.2</p>
+      <div class="post-meta">
+        <time datetime="2026-12-19">19 December 2026</time>
+        <span class="tag">a2a-ap2 v0.6.0</span>
+        <span class="tag soft">Rust</span>
+        <span class="tag soft">Agent payments</span>
+      </div>
+      <h1>AP2 v0.2 support in a2a-ap2 0.6.0</h1>
+      <p class="lede">
+        <code>a2a-ap2</code> 0.6.0 implements the Agent Payments Protocol v0.2
+        in Rust: typed payment and checkout mandates, SD-JWT delegation chains
+        with selective disclosure, constraint evaluation and signed receipts,
+        carried in A2A messages and agent cards. The crate's v0.1 model is
+        removed, so this is a breaking release.
+      </p>
+      <div class="cta">
+        <a class="btn primary" href="https://crates.io/crates/a2a-ap2">crates.io</a>
+        <a class="btn" href="https://docs.rs/a2a-ap2">docs.rs</a>
+        <a class="btn" href="https://github.com/EmilLindfors/a2a-rs/releases/tag/a2a-ap2-v0.6.0">GitHub release</a>
+        <a class="btn" href="https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-ap2/CHANGELOG.md">Changelog</a>
+      </div>
+    </header>
+
+    <div class="post-body">
+      <p>
+        The Agent Payments Protocol (AP2) defines how a user delegates
+        spending authority to an agent, how that authority narrows as the
+        request travels from a shopping agent to a merchant and payment
+        processor, and how the result is receipted. Version 0.2 of the
+        specification makes mandates selectively disclosable JWTs signed with
+        ES256: an open mandate is signed by the user and bound to the agent's
+        key, and each delegation hop is a KB-SD-JWT signed by the holder key
+        that binds to the preceding token.
+      </p>
+      <p>
+        <code>a2a-ap2</code> is the companion crate to
+        <a href="https://github.com/EmilLindfors/a2a-rs">a2a-rs</a> for that
+        protocol. Release 0.6.0 replaces its v0.1 types and helpers with the
+        current v0.2 model and its wire format.
+      </p>
+
+      <h2>What's in 0.6.0</h2>
+
+      <h3>Protocol types</h3>
+      <p>
+        Open and closed payment and checkout mandates, with the upstream
+        <code>vct</code> values (<code>mandate.payment.1</code>,
+        <code>mandate.payment.open.1</code>, <code>mandate.checkout.1</code>,
+        <code>mandate.checkout.open.1</code>), tagged constraint types, UCP
+        checkout objects (<code>Checkout</code>, <code>LineItem</code>,
+        <code>Total</code>, <code>Link</code>), <code>PaymentReceipt</code>
+        and <code>CheckoutReceipt</code>, and the shared types
+        (<code>Amount</code> in minor units, <code>Merchant</code>,
+        <code>PaymentInstrument</code>, <code>Pisp</code>,
+        <code>ProductItem</code>, <code>JsonWebKey</code>,
+        <code>Confirmation</code>). Every model implements <code>Validate</code>
+        with checks aligned to the upstream schema: ISO 4217 currency codes,
+        non-empty identifiers, base64url hashes, VCT values and the rest.
+      </p>
+
+      <h3>SD-JWT delegation chains</h3>
+      <p>
+        <code>MandateClient</code> creates the root SD-JWT with the issuer's
+        ES256 (P-256) key (<code>create</code>), appends a delegation hop with
+        <code>present</code> or <code>present_with_options</code>, and verifies
+        single tokens or whole chains with <code>verify</code> and
+        <code>verify_chain</code>. Hops bind through <code>cnf.jwk</code> and
+        support both binding modes (<code>HashMode::SdHash</code> and
+        <code>HashMode::IssuerJwtHash</code>), selective disclosure by payload
+        path through <code>claims_to_disclose</code> (including nested
+        constraint arrays), custom disclosures with <code>SdMetadata</code>,
+        and expiry checks with a configurable clock skew.
+      </p>
+      <p>
+        The compact token format matches the upstream Python SDK, so tokens
+        interoperate in both directions.
+      </p>
+
+      <h3>Constraint evaluation</h3>
+      <p>
+        <code>check_payment_constraints</code> and
+        <code>check_checkout_constraints</code> return a list of
+        human-readable violations; an empty list means the closed mandate
+        satisfies every constraint in the open one. Payment constraints cover
+        amount ranges, allowed or expected payees, instruments and PISPs,
+        budgets, agent recurrence, execution dates and payment references,
+        plus preset claims on the open mandate. Checkout constraints cover
+        allowed merchants and line-item requirements, evaluated by maximal-flow
+        matching over requirement slots and cart items
+        (<code>evaluate_line_items_max_flow</code>). Stateful budget and
+        recurrence checks take the usage so far in a <code>MandateContext</code>.
+      </p>
+
+      <h3>Signed receipts</h3>
+      <p>
+        <code>ReceiptClient</code> creates and signs payment and checkout
+        receipts and verifies them as compact ES256 JWTs, with an optional
+        callback that checks the receipt's reference against the caller's
+        store. <code>closed_mandate_reference</code> computes the
+        <code>sd_hash</code> of the final SD-JWT, which is what binds a receipt
+        to the mandate it settles.
+      </p>
+
+      <h3>A2A integration</h3>
+      <p>
+        <code>ap2_extension(roles, required)</code> builds the agent-card
+        extension declaration using the v1 AP2 URI
+        (<code>https://github.com/google-agentic-commerce/ap2/v1</code>) and
+        the five AP2 roles: <code>shopping-agent</code>,
+        <code>credential-provider</code>, <code>merchant</code>,
+        <code>merchant-payment-processor</code> and
+        <code>trusted-surface</code>. Helpers wrap and extract mandate
+        SD-JWTs and receipts as <code>Part::Data</code> in messages and
+        artifacts under the upstream keys
+        (<code>ap2.mandates.PaymentMandateSdJwt</code>,
+        <code>ap2.mandates.CheckoutMandateSdJwt</code> and
+        <code>ap2.PaymentReceipt</code>).
+      </p>
+
+      <h2>Verification fails closed</h2>
+      <p>
+        The release also tightens the verification paths, so an invalid
+        mandate, checkout or receipt is rejected rather than returned as a
+        typed value:
+      </p>
+      <ul>
+        <li>
+          <code>CheckoutMandateChain::verify</code> checks the merchant's
+          signature over <code>checkout_jwt</code>, matches it against
+          <code>checkout_hash</code>, and evaluates the open-mandate
+          constraints instead of trusting an unverified JWT.
+          <code>verify_with_sd_alg</code> handles tokens using a non-default
+          <code>_sd_alg</code>.
+        </li>
+        <li>
+          Chains reject trailing KB-JWTs and non-terminal final hops;
+          single-token verification enforces expected <code>aud</code> and
+          <code>nonce</code>; withheld disclosures are rejected.
+        </li>
+        <li>
+          Selective presentation keeps only the selected paths, including
+          nested constraint array elements. <code>SdMetadata.sd_keys</code>
+          applies to any object payload, not only mandates.
+        </li>
+        <li>
+          Schema validation runs on chain parsing, <code>MandateClient::verify</code>
+          and receipt verification. Recurrence frequencies (including calendar
+          months) are enforced, budget limits round to minor units without
+          overflow with totals computed in <code>i128</code>, line-item
+          constraints require exact quantities, and receipts bind to the final
+          SD-JWT's <code>sd_hash</code> under its <code>_sd_alg</code>.
+        </li>
+      </ul>
+
+      <h2>Breaking changes</h2>
+      <div class="note">
+        <p>
+          <strong>Stored v0.1 A2A data is not migrated.</strong> Old mandate
+          data keys read as absent, old <code>ap2.PaymentReceipt</code>
+          payloads fail parsing, and v0.1 extension URIs and roles are not
+          recognized. Drain or migrate in-flight mandates and receipts before
+          upgrading.
+        </p>
+      </div>
+      <ul>
+        <li>
+          The v0.1 types, helpers and extension constants are removed. The
+          extension URI is now the upstream v1 URI,
+          <code>https://github.com/google-agentic-commerce/ap2/v1</code>.
+        </li>
+        <li>
+          The temporary <code>a2a_ap2::v0_2</code> module is gone: modules and
+          re-exports live at the crate root
+          (<code>a2a_ap2::MandateClient</code>,
+          <code>a2a_ap2::types::*</code>, and so on).
+        </li>
+        <li>
+          <code>AP2_EXTENSION_URI</code> is removed in favour of
+          <code>EXTENSION_URI</code>; <code>Ap2Error::ExtractionError</code>
+          is removed.
+        </li>
+        <li>
+          <code>CheckoutMandateChain::verify</code> takes the merchant
+          verifying key and an optional expected <code>checkout_hash</code>.
+          <code>closed_mandate_reference</code> returns
+          <code>Result&lt;String&gt;</code>, and
+          <code>MandateClient::verify</code> requires <code>Validate</code> on
+          the deserialized mandate.
+        </li>
+      </ul>
+      <p>
+        The full list is in the
+        <a href="https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-ap2/CHANGELOG.md">crate changelog</a>.
+      </p>
+
+      <h2>A payment flow in code</h2>
+      <p>
+        The crate is on crates.io. The repository includes a complete runnable
+        flow with receipts:
+      </p>
+      <pre><code>cargo add a2a-ap2
+cargo run -p a2a-ap2 --example payment_flow</code></pre>
+      <p>
+        A minimal open mandate, delegation hop and chain verification:
+      </p>
+<pre><code>use a2a_ap2::{
+    Amount, Ap2Role, EcSigningKey, MandateClient, Merchant, OpenPaymentMandate,
+    PaymentConstraint, PaymentInstrument, PaymentMandate, VerifyOptions, ap2_extension,
+};
+
+// Declare AP2 support in an agent card.
+let ext = ap2_extension(vec![Ap2Role::ShoppingAgent], false);
+
+let user_key = EcSigningKey::from_scalar_bytes(&amp;[1; 32], Some("user".into())).unwrap();
+let agent_key = EcSigningKey::from_scalar_bytes(&amp;[2; 32], Some("agent".into())).unwrap();
+let client = MandateClient::new();
+
+// The user signs an open mandate for up to 5000 minor units, bound to the agent's key.
+let open = OpenPaymentMandate {
+    vct: a2a_ap2::OPEN_PAYMENT_MANDATE_VCT.into(),
+    constraints: vec![PaymentConstraint::AmountRange {
+        currency: "USD".into(),
+        max: 5000,
+        min: None,
+    }],
+    cnf: agent_key.verifying_key().to_confirmation(),
+    payee: None,
+    payment_amount: None,
+    payment_instrument: None,
+    pisp: None,
+    execution_date: None,
+    risk_data: None,
+    iat: None,
+    exp: None,
+};
+let open_token = client.create(&amp;open, &amp;user_key, None).unwrap();
+
+// The agent presents a closed mandate as a delegation hop.
+let closed = PaymentMandate {
+    vct: a2a_ap2::PAYMENT_MANDATE_VCT.into(),
+    transaction_id: "tx_1".into(),
+    payee: Merchant { id: "m-1".into(), name: "Shop".into(), website: None },
+    pisp: None,
+    payment_amount: Amount { amount: 2500, currency: "USD".into() },
+    payment_instrument: PaymentInstrument {
+        id: "card-1".into(),
+        r#type: "card".into(),
+        description: None,
+    },
+    execution_date: None,
+    risk_data: None,
+    iat: None,
+    exp: None,
+};
+let chain = client
+    .present(&amp;agent_key, &amp;open_token, &amp;closed, "merchant", "nonce-1")
+    .unwrap();
+
+// The merchant verifies the chain and checks the closed mandate's constraints.
+let payloads = client
+    .verify_chain(
+        &amp;chain,
+        &amp;user_key.verifying_key(),
+        &amp;VerifyOptions {
+            expected_aud: Some("merchant"),
+            expected_nonce: Some("nonce-1"),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+assert_eq!(payloads.len(), 2);
+</code></pre>
+      <p>
+        The <a href="https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-ap2/examples/payment_flow.rs">payment_flow example</a>
+        continues through typed chain parsing, constraint evaluation, receipt
+        signing and receipt verification.
+      </p>
+
+      <h2>Links</h2>
+      <div class="links">
+        <a href="https://crates.io/crates/a2a-ap2">crates.io/crates/a2a-ap2<span>Install version 0.6.0</span></a>
+        <a href="https://docs.rs/a2a-ap2">docs.rs/a2a-ap2<span>API documentation</span></a>
+        <a href="https://github.com/EmilLindfors/a2a-rs/releases/tag/a2a-ap2-v0.6.0">GitHub release<span>a2a-ap2 v0.6.0</span></a>
+        <a href="https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-ap2/CHANGELOG.md">Changelog<span>Every change in the release</span></a>
+        <a href="https://github.com/google-agentic-commerce/AP2">Upstream AP2<span>Specification and reference SDKs</span></a>
+        <a href="https://github.com/EmilLindfors/a2a-rs">a2a-rs on GitHub<span>Source, issues and pull requests</span></a>
+      </div>
+      <p>
+        <code>a2a-ap2</code> is MIT licensed and part of the a2a-rs workspace.
+        Issues and pull requests are welcome.
+      </p>
+    </div>
+  </article>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>a2a-rs · MIT licensed · an implementation of the <a href="https://a2a-protocol.org/">A2A protocol</a></span>
+    <ul>
+      <li><a href="../../">Home</a></li>
+      <li><a href="../">News</a></li>
+      <li><a href="../feed.xml">Atom feed</a></li>
+      <li><a href="https://github.com/EmilLindfors/a2a-rs">GitHub</a></li>
+    </ul>
+  </div>
+</footer>
+
+</body>
+</html>
