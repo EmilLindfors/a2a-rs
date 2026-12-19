@@ -38,6 +38,7 @@ pub use transport::negotiation::{
 pub use transport::retry::{RetryingTransport, subscribe_resilient};
 
 // Server re-exports (from various modules)
+pub use auth::Credential;
 #[cfg(feature = "http-server")]
 pub use auth::with_auth;
 #[cfg(feature = "http-server")]

@@ -1,5 +1,7 @@
 //! Authentication adapter implementations
 
+mod credential;
+
 #[cfg(feature = "http-server")]
 pub mod authenticator;
 
@@ -10,6 +12,8 @@ pub mod jwt;
 pub mod oauth2;
 
 // Re-export authentication types
+pub use credential::Credential;
+
 #[cfg(feature = "http-server")]
 pub use authenticator::{
     ApiKeyAuthenticator, ApiKeyExtractor, BearerTokenAuthenticator, BearerTokenExtractor,

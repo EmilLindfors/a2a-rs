@@ -6,7 +6,11 @@ use std::collections::HashMap;
 use crate::domain::{A2AError, core::agent::SecurityScheme};
 
 /// Authentication context containing credentials and metadata
-#[derive(Debug, Clone)]
+///
+/// `Debug` redacts the credential: this is what an extractor hands to an
+/// authenticator, and a log line about a failed authentication must not print
+/// the live token or key it carried.
+#[derive(Clone)]
 pub struct AuthContext {
     /// The authentication scheme type (e.g., "bearer", "apikey", "oauth2")
     pub scheme_type: String,
@@ -35,6 +39,16 @@ impl AuthContext {
     /// Get a metadata value
     pub fn get_metadata(&self, key: &str) -> Option<&String> {
         self.metadata.get(key)
+    }
+}
+
+impl std::fmt::Debug for AuthContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthContext")
+            .field("scheme_type", &self.scheme_type)
+            .field("credential", &"<redacted>")
+            .field("metadata", &self.metadata)
+            .finish()
     }
 }
 
@@ -109,4 +123,22 @@ pub trait CompositeAuthenticator: Send + Sync {
 
     /// Get all supported security schemes
     fn supported_schemes(&self) -> Vec<&SecurityScheme>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A log line about a failed authentication must not carry the credential.
+    #[test]
+    fn debug_redacts_the_credential() {
+        let context = AuthContext::new("bearer".to_string(), "s3cret-token".to_string());
+        let rendered = format!("{context:?}");
+        assert!(
+            !rendered.contains("s3cret-token"),
+            "token leaked: {rendered}"
+        );
+        assert!(rendered.contains("redacted"), "{rendered}");
+        assert!(rendered.contains("bearer"), "{rendered}");
+    }
 }

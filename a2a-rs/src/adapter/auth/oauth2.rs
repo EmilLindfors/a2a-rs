@@ -24,6 +24,7 @@ use std::{
 };
 
 use crate::{
+    adapter::auth::Credential,
     domain::{
         A2AError,
         core::agent::{
@@ -133,9 +134,9 @@ struct Introspection {
 /// test: an access token is opaque, so the authorization server is the only
 /// thing that can say whether it is still valid and whose it is. Without one the
 /// authenticator can do no better than match the token against
-/// [`with_valid_tokens`], and the identity it reports is the credential itself —
-/// which rotates on every refresh, so nothing an agent stores per caller
-/// survives one.
+/// [`with_valid_tokens`] and report the principal id configured for it there; a
+/// static token that outlives its revocation is what introspection exists to
+/// catch.
 ///
 /// [`with_introspection`]: Self::with_introspection
 /// [`with_valid_tokens`]: Self::with_valid_tokens
@@ -157,9 +158,9 @@ pub struct OAuth2Authenticator {
     scheme: SecurityScheme,
     /// The authorization server's introspection endpoint, when it has one.
     introspection: Option<Introspection>,
-    /// Statically accepted tokens, for tests and local development. Consulted
-    /// only when there is no introspection endpoint.
-    valid_tokens: Vec<String>,
+    /// Statically accepted credentials, for tests and local development.
+    /// Consulted only when there is no introspection endpoint.
+    valid_tokens: Vec<Credential>,
 }
 
 #[cfg(feature = "auth")]
@@ -255,15 +256,15 @@ impl OAuth2Authenticator {
         Ok(self)
     }
 
-    /// Accept these tokens without asking anyone — for tests and local
+    /// Accept these credentials without asking anyone — for tests and local
     /// development only.
     ///
     /// Ignored once [`with_introspection`](Self::with_introspection) is set: a
     /// deployment that can ask the authorization server has no reason to trust
     /// a list, and a static token that outlives its revocation is exactly what
     /// introspection exists to catch.
-    pub fn with_valid_tokens(mut self, tokens: Vec<String>) -> Self {
-        self.valid_tokens = tokens;
+    pub fn with_valid_tokens(mut self, credentials: Vec<Credential>) -> Self {
+        self.valid_tokens = credentials;
         self
     }
 
@@ -378,16 +379,17 @@ impl Authenticator for OAuth2Authenticator {
         let mut principal = match &self.introspection {
             Some(introspection) => self.introspect(introspection, token).await?,
             // Nobody to ask: the token can only be matched against the static
-            // list, and the only identity available is the credential. Prefixed
-            // so it cannot be mistaken for a subject the server vouched for.
-            None if self.valid_tokens.contains(token) => {
-                AuthPrincipal::new(format!("oauth2:{}", token), "oauth2".to_string())
-            }
-            None => {
-                return Err(A2AError::Internal(
-                    "Invalid OAuth2 access token".to_string(),
-                ));
-            }
+            // list, and the id it reports is the one configured for it there.
+            None => match Credential::matching(&self.valid_tokens, token) {
+                Some(credential) => {
+                    AuthPrincipal::new(credential.principal_id().to_string(), "oauth2".to_string())
+                }
+                None => {
+                    return Err(A2AError::Internal(
+                        "Invalid OAuth2 access token".to_string(),
+                    ));
+                }
+            },
         };
 
         // Whatever the transport observed, and only where the authorization

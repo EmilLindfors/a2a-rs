@@ -126,6 +126,13 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Run a2a-rs unit tests with full features
+        # The workspace test job never enables `sqlite`, so unit tests gated on
+        # it — including the SQL adapter's persistence tests — compile under
+        # clippy but do not run there. Run them here, where `full` is already
+        # built for the PostgreSQL test targets.
+        run: cargo test -p a2a-rs --features full --locked --lib
+
       - name: Run the PostgreSQL storage tests
         env:
           A2A_TEST_POSTGRES_URL: postgres://postgres:a2a@localhost:5432/a2a

@@ -552,6 +552,44 @@ and the shape changed with them:
 - *An unknown marker read as open.* It is now an error for every caller, and
   never idle, until a build that knows it reads the row.
 
+**A credential names a principal; it is not the principal's id.** (2026-12-19)
+
+`BearerTokenAuthenticator` and `ApiKeyAuthenticator` returned the credential
+itself as `AuthPrincipal::id`. The stores persist that id — `contexts.owner`
+for every claimed context and the `scope_key` of a `user:` state row — so a
+database dump held live bearer tokens and API keys, and rotating one changed
+the principal, orphaning every context and `user:` key under it (#132).
+
+`Credential` is the pair the authenticators now take: a secret a client
+presents and the non-secret principal id it authenticates as. The id is
+configured, not derived. A hash of the secret would be stable and would keep
+the raw token out of the table, but a low-entropy API key is recoverable from a
+plain hash by guessing; a keyed hash would add a server secret for no more than
+the label already gives. Two entries may share a principal id, which is how a
+token rotates without losing what it owned. The constructors change from
+`Vec<String>` to `Vec<Credential>`: the old shape has no place to say an id,
+and a silent hash would change every stored id anyway.
+
+Rows written before this hold the raw credential as their owner or scope key.
+They are not migrated: in SQL an old row is indistinguishable from a JWT or
+OIDC subject, so rewriting owners would mean guessing which strings were
+secrets. The new principal is refused those contexts, and `claim_context`
+refuses them too because ownership never moves from another id. Nothing
+removes them on its own: retention is off by default
+(`RetentionPolicy::keep_everything()`) and a sweep runs only when the operator
+schedules one. A sweep with a context idle window removes a caller-claimed
+(`claim = 1`) context once idle, and one with a user-state window removes idle
+`user:` rows; a context the agent assigned with `claim_context` (`claim = 3`)
+keeps its owner row after a sweep, so a credential in one stays until that row
+is rewritten or deleted. Start those conversations in fresh contexts, rewrite
+the rows where the credential-to-id mapping is known, and rotate the old
+credentials: they were already in the pre-fix database.
+
+`Credential` and `AuthContext` redact the secret in `Debug`, since both are
+what a failed-authentication log line reaches for. The static-list OAuth2
+fallback takes `Credential` too, so it names the configured principal id rather
+than `oauth2:{token}`; the list remains for tests and local development only.
+
 **Neither dialect will hand back the row an upsert replaced.** (2026-08-25)
 
 `remember` reports what the key held, and getting that out of one statement
