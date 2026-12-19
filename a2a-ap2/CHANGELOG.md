@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/EmilLindfors/a2a-rs/compare/a2a-ap2-v0.5.1...a2a-ap2-v0.5.2) - 2026-12-19
+
+### Other
+
+- Updated the following local packages: a2a-rs
+
 ## [0.5.1](https://github.com/EmilLindfors/a2a-rs/compare/a2a-ap2-v0.5.0...a2a-ap2-v0.5.1) - 2026-12-02
 
 ### Other

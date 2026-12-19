@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.5](https://github.com/EmilLindfors/a2a-rs/compare/a2a-mcp-v0.11.4...a2a-mcp-v0.11.5) - 2026-12-19
+
+### Added
+
+- *(a2a-mcp)* A host can make the ids of the tasks a bridge starts
+
+### Documentation
+
+- *(a2a-mcp)* The skill id is advisory, and a task stays with its skill
+
+### Fixed
+
+- *(a2a-mcp)* Take up every task that waits, and none that does not
+- *(a2a-mcp)* A task in flight stays with the skill that started it
+- *(a2a-mcp)* An MCP call tells the agent which skill it was for
+
+### Other
+
+- *(a2a-mcp)* Check the skill id key against every MCP envelope
+
 ## [0.11.4](https://github.com/EmilLindfors/a2a-rs/compare/a2a-mcp-v0.11.3...a2a-mcp-v0.11.4) - 2026-12-02
 
 ### Fixed

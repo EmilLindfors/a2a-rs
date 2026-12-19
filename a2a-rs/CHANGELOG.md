@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/EmilLindfors/a2a-rs/compare/a2a-rs-v0.11.0...a2a-rs-v0.12.0) - 2026-12-19
+
+### Added
+
+- *(a2a-rs)* The agent can reserve a context for its own records
+- *(a2a-rs)* The agent is a caller of its own stores
+
+### Fixed
+
+- *(a2a-rs)* Satisfy feature-only warnings and rustfmt
+- *(a2a-rs)* Validate credentials and close static OAuth2 credential ids
+- *(a2a-rs)* A credential names a principal, it is not the principal's id
+- *(a2a-rs)* Reservations and agent claims survive retention
+
 ## [0.11.0](https://github.com/EmilLindfors/a2a-rs/compare/a2a-rs-v0.10.5...a2a-rs-v0.11.0) - 2026-12-02
 
 ### Fixed
