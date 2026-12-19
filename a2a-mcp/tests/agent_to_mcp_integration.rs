@@ -2176,3 +2176,101 @@ async fn the_answer_to_a_tasks_update_carries_the_skill_id_that_asked() {
     drop(mcp_client);
     let _ = bridge_task.await;
 }
+
+/// A task id that is in flight belongs to the skill that started it: a call
+/// to another skill may not take it over and change which skill the answer
+/// carries.
+#[tokio::test]
+async fn a_task_id_in_flight_cannot_move_to_another_skill() {
+    let handler = RecordingAskHandler::default();
+    let seen = handler.seen.clone();
+    let bridge =
+        AgentToMcpBridge::with_handler_and_streaming(handler, MockStreamingHandler, desk_card());
+
+    let (server_io, client_io) = tokio::io::duplex(8192);
+    let bridge_task = tokio::spawn(async move {
+        let running = bridge.serve(server_io).await?;
+        running.waiting().await?;
+        anyhow::Ok(())
+    });
+
+    let client = TaskWatchingClient {
+        info: ClientConfig::new(
+            ClientCapabilities::builder()
+                .enable_tasks()
+                .enable_elicitation()
+                .build(),
+            Implementation::new("tasks-client", "1.0.0"),
+        ),
+        ..Default::default()
+    };
+    let mcp_client = client.serve(client_io).await.unwrap();
+    let peer = mcp_client.peer().clone();
+
+    let params = CallToolRequestParams::new("desk_refund").with_arguments(
+        serde_json::json!({ "order": 7, "task_id": "skill-rebind-1" })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    let response = peer.call_tool_once(params).await.unwrap();
+    let CallToolResponse::Task(_) = response else {
+        panic!("a call that stopped to ask is a task: {response:?}");
+    };
+
+    let hijack = CallToolRequestParams::new("desk_cancel").with_arguments(
+        serde_json::json!({ "message": "order 7", "task_id": "skill-rebind-1" })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    let refused = peer
+        .call_tool_once(hijack)
+        .await
+        .expect_err("another skill must not take over a task in flight");
+    let reason = refused.to_string();
+    assert!(
+        reason.contains("belongs to skill 'refund'"),
+        "the refusal names the skill that holds the task: {reason}"
+    );
+
+    let mut answers = InputResponses::new();
+    answers.insert(
+        "input".to_string(),
+        serde_json::json!({
+            "action": "accept",
+            "content": { "answer": "sampled response: 42" },
+        }),
+    );
+    peer.update_task(UpdateTaskParams::new("skill-rebind-1", answers))
+        .await
+        .expect("tasks/update is acknowledged");
+
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let got = peer
+                .get_task(GetTaskParams::new("skill-rebind-1"))
+                .await
+                .unwrap();
+            if got.task.status() == rmcp::model::TaskStatus::Completed {
+                return got;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the answer finishes the task");
+    assert_eq!(settled.task.status(), rmcp::model::TaskStatus::Completed);
+
+    let messages = seen.lock().unwrap().clone();
+    assert_eq!(messages.len(), 2, "the call and the answer to its question");
+    assert_eq!(skill_id_of(&messages[0]).as_deref(), Some("refund"));
+    assert_eq!(
+        skill_id_of(&messages[1]).as_deref(),
+        Some("refund"),
+        "the answer carries the skill id of the call that asked"
+    );
+
+    drop(mcp_client);
+    let _ = bridge_task.await;
+}

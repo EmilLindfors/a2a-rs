@@ -249,7 +249,9 @@ pub struct AgentToMcpBridge {
     /// Cache of tasks processed by this bridge (useful for in-process backends)
     tasks_cache: Arc<Mutex<HashMap<String, Task>>>,
     /// The skill each task in flight belongs to, so `tasks/update` can send
-    /// the next message on it. Dropped when the task settles.
+    /// the next message on it. Dropped when the task settles. A call that
+    /// names a task in flight on another skill is refused, so the entry does
+    /// not change while the task is in flight.
     task_skills: Arc<Mutex<HashMap<String, String>>>,
     /// How long a `tools/call` blocks before answering with a task id, for a
     /// client that declared the tasks extension. `None` never makes a task,
@@ -650,6 +652,14 @@ impl AgentToMcpBridge {
             .and_then(|v| v.as_str())
             .filter(|id| !id.is_empty())
             .map(str::to_string)
+    }
+
+    /// The refusal for a call that names a task id held for another skill.
+    fn task_held_by(task_id: &str, held: &str, skill_id: &str) -> McpError {
+        McpError::invalid_params(
+            format!("Task {task_id} belongs to skill '{held}', not '{skill_id}'"),
+            None,
+        )
     }
 
     /// The metadata every message this bridge sends to the agent carries: the
@@ -1109,6 +1119,14 @@ impl AgentToMcpBridge {
         let grace = match (self.task_grace, ctx.client_capabilities()) {
             (Some(grace), Some(caps)) if caps.supports_tasks() => grace,
             _ => {
+                {
+                    let task_skills = self.task_skills.lock().await;
+                    if let Some(held) = task_skills.get(&task_id)
+                        && held != &skill_id
+                    {
+                        return Err(Self::task_held_by(&task_id, held, &skill_id));
+                    }
+                }
                 return match self
                     .call_skill(
                         &skill_id,
@@ -1126,11 +1144,18 @@ impl AgentToMcpBridge {
         };
 
         // Which skill this task belongs to, so `tasks/update` can send the
-        // next message on it without the client naming the skill again.
-        self.task_skills
-            .lock()
-            .await
-            .insert(task_id.clone(), skill_id.clone());
+        // next message on it without the client naming the skill again. A
+        // task in flight keeps the skill it started on: taking it over from
+        // another tool would change the skill its answer carries.
+        {
+            let mut task_skills = self.task_skills.lock().await;
+            if let Some(held) = task_skills.get(&task_id)
+                && held != &skill_id
+            {
+                return Err(Self::task_held_by(&task_id, held, &skill_id));
+            }
+            task_skills.insert(task_id.clone(), skill_id.clone());
+        }
 
         // `tasks/get` has to answer for this id from the moment the client is
         // told it, and the agent has not replied yet — a slow agent is the
