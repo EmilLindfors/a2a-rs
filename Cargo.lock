@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "a2acli"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "a2a-rs",
  "anyhow",

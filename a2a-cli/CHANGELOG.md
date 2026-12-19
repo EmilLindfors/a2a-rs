@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.10](https://github.com/EmilLindfors/a2a-rs/compare/a2acli-v0.8.9...a2acli-v0.8.10) - 2026-12-19
+
+### Other
+
+- Update Cargo.lock dependencies
+
 ## [0.8.9](https://github.com/EmilLindfors/a2a-rs/compare/a2acli-v0.8.8...a2acli-v0.8.9) - 2026-12-19
 
 ### Other
