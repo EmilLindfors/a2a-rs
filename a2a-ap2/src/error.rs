@@ -13,10 +13,6 @@ pub enum Ap2Error {
     #[error("serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
 
-    /// Attempted to extract an AP2 type from a non-data part.
-    #[error("extraction error: {0}")]
-    ExtractionError(String),
-
     /// A cryptographic operation (signing, verification, key handling) failed.
     #[error("crypto error: {0}")]
     CryptoError(String),

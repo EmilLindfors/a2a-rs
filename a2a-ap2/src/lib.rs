@@ -101,8 +101,7 @@ pub use crypto::{
 };
 pub use error::{Ap2Error, Result};
 pub use extension::{
-    AP2_EXTENSION_URI, Ap2Role, EXTENSION_URI, ap2_extension, get_ap2_roles, has_ap2_role,
-    supports_ap2, with_ap2,
+    Ap2Role, EXTENSION_URI, ap2_extension, get_ap2_roles, has_ap2_role, supports_ap2, with_ap2,
 };
 pub use helpers::{
     CHECKOUT_MANDATE_SD_JWT_DATA_KEY, PAYMENT_MANDATE_SD_JWT_DATA_KEY, PAYMENT_RECEIPT_DATA_KEY,

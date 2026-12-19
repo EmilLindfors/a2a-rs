@@ -9,9 +9,6 @@ use serde::{Deserialize, Serialize};
 /// A2A extension URI used by AP2 v0.2-capable agents.
 pub const EXTENSION_URI: &str = "https://github.com/google-agentic-commerce/ap2/v1";
 
-/// Alias matching the v0.1 constant name in the crate root.
-pub const AP2_EXTENSION_URI: &str = EXTENSION_URI;
-
 /// Roles defined by the AP2 v0.2 specification.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ap2Role {

@@ -10,8 +10,8 @@ use crate::error::{Ap2Error, Result};
 use super::crypto::{EcSigningKey, EcVerifyingKey, now_unix_seconds};
 use super::sdjwt::{
     HashMode, ParsedToken, PublicKeyProvider, SdMetadata, TYP_KB_INTERMEDIATE, TYP_KB_TERMINAL,
-    TYP_ROOT, VerifyOptions, assemble_token, issue_sd_jwt, normalize_segment, parse_chain,
-    parse_token, redact_segment, select_disclosures, verify_chain_with_options,
+    TYP_ROOT, VerifyOptions, assemble_token, issue_sd_jwt, parse_chain, parse_token,
+    redact_segment, select_disclosures, verify_chain_with_options,
 };
 use super::validation::Validate;
 
@@ -234,10 +234,4 @@ impl MandateClient {
     ) -> Result<Vec<Map<String, Value>>> {
         verify_chain_with_options(token, public_key_provider, options)
     }
-}
-
-/// Normalize a chain segment for external callers/tests.
-#[allow(dead_code)]
-pub(crate) fn canonical_segment(segment: &str, is_last: bool) -> String {
-    normalize_segment(segment, is_last)
 }

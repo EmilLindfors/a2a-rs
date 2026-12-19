@@ -1,7 +1,6 @@
 //! Cryptographic primitives for AP2 v0.2: base64url, hashing, P-256 keys, and
 //! compact ES256 JWTs.
 
-use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -337,12 +336,6 @@ pub(crate) fn jose_header(typ: Option<&str>, kid: Option<&str>) -> Map<String, V
         header.insert("kid".into(), Value::String(kid.into()));
     }
     header
-}
-
-/// Convert a `BTreeMap` of extra claims into a JSON map (helper for tests).
-#[allow(dead_code)]
-pub(crate) fn btree_to_map(extra: BTreeMap<String, Value>) -> Map<String, Value> {
-    extra.into_iter().collect()
 }
 
 #[cfg(test)]

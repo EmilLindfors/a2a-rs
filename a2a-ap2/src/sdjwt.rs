@@ -6,8 +6,8 @@
 //! bound to the preceding token (`sd_hash` or `issuer_jwt_hash`). Hops are
 //! joined into a chain with `~~`.
 //!
-//! This module mirrors the upstream Python SDK's observable wire behavior so
-//! tokens interoperate in both directions.
+//! The wire format matches the upstream Python SDK so valid tokens interoperate
+//! in both directions.
 
 use std::collections::{HashMap, HashSet};
 
