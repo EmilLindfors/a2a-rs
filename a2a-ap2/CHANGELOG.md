@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/EmilLindfors/a2a-rs/compare/a2a-ap2-v0.5.2...a2a-ap2-v0.6.0) - 2026-12-19
+
+### Added
+
+- *(a2a-ap2)* The module speaks AP2 v0.2
+
+### Changed
+
+- *(a2a-ap2)* Drop AP2 v0.1 leftovers and dead code
+- *(a2a-ap2)* Flatten the v0_2 module into the crate root
+
+### Fixed
+
+- *(a2a-ap2)* Enforce AP2 mandate, checkout and receipt verification
+
 ## [0.5.2](https://github.com/EmilLindfors/a2a-rs/compare/a2a-ap2-v0.5.1...a2a-ap2-v0.5.2) - 2026-12-19
 
 ### Other
