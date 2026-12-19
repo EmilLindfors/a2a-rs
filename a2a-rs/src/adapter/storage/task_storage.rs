@@ -1543,10 +1543,11 @@ mod tests {
         use crate::port::{AuthContext, Authenticator, RequestContext};
 
         let store = InMemoryTaskStorage::new();
-        let bearer =
-            BearerTokenAuthenticator::new(vec![Credential::new("bearer-alice", "bearer-s3cret")]);
+        let bearer = BearerTokenAuthenticator::new(vec![
+            Credential::new("bearer-alice", "bearer-s3cret").unwrap(),
+        ]);
         let api_key = ApiKeyAuthenticator::header(
-            vec![Credential::new("key-bob", "api-key-s3cret")],
+            vec![Credential::new("key-bob", "api-key-s3cret").unwrap()],
             "X-API-Key".to_string(),
         );
 

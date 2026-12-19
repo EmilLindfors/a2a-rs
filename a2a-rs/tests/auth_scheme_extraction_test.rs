@@ -115,7 +115,7 @@ async fn an_api_key_in_its_own_header_authenticates() {
     let app = served(
         handler.clone(),
         ApiKeyAuthenticator::header(
-            vec![Credential::new("alice", "k-alice")],
+            vec![Credential::new("alice", "k-alice").unwrap()],
             "X-API-Key".to_string(),
         ),
     );
@@ -141,7 +141,7 @@ async fn a_wrong_api_key_is_refused() {
     let app = served(
         handler.clone(),
         ApiKeyAuthenticator::header(
-            vec![Credential::new("alice", "k-alice")],
+            vec![Credential::new("alice", "k-alice").unwrap()],
             "X-API-Key".to_string(),
         ),
     );
@@ -166,7 +166,7 @@ async fn an_api_key_server_refuses_a_bearer_token() {
     let app = served(
         handler.clone(),
         ApiKeyAuthenticator::header(
-            vec![Credential::new("alice", "k-alice")],
+            vec![Credential::new("alice", "k-alice").unwrap()],
             "X-API-Key".to_string(),
         ),
     );
@@ -192,7 +192,7 @@ async fn a_bearer_token_still_authenticates() {
     let handler = RecordingHandler::default();
     let app = served(
         handler.clone(),
-        BearerTokenAuthenticator::new(vec![Credential::new("alice", "t-alice")]),
+        BearerTokenAuthenticator::new(vec![Credential::new("alice", "t-alice").unwrap()]),
     );
 
     let response = app
@@ -223,7 +223,7 @@ async fn an_oauth2_access_token_authenticates() {
         TokenUrl::new("https://issuer.example.com/token".to_string()).expect("valid URL"),
         Default::default(),
     )
-    .with_valid_tokens(vec!["access-alice".to_string()]);
+    .with_valid_tokens(vec![Credential::new("alice", "access-alice").unwrap()]);
     let app = served(handler.clone(), authenticator);
 
     let response = app
@@ -234,8 +234,8 @@ async fn an_oauth2_access_token_authenticates() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         handler.callers(),
-        vec![Some("oauth2:access-alice".to_string())],
-        "an OAuth2 server with no introspection names the credential itself"
+        vec![Some("alice".to_string())],
+        "an OAuth2 server with no introspection reports the configured principal id"
     );
 }
 
@@ -254,7 +254,7 @@ async fn an_unknown_oauth2_access_token_is_refused() {
         TokenUrl::new("https://issuer.example.com/token".to_string()).expect("valid URL"),
         Default::default(),
     )
-    .with_valid_tokens(vec!["access-alice".to_string()]);
+    .with_valid_tokens(vec![Credential::new("alice", "access-alice").unwrap()]);
     let app = served(handler.clone(), authenticator);
 
     let response = app

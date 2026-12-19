@@ -3098,10 +3098,17 @@ mod tests {
             .await
             .unwrap();
 
-        let bearer =
-            BearerTokenAuthenticator::new(vec![Credential::new("bearer-alice", "bearer-s3cret")]);
+        // A credential that would accept an empty API key, or store the secret
+        // as its id, cannot be built in the first place.
+        assert!(Credential::new("alice", "").is_err());
+        assert!(Credential::new("", "token").is_err());
+        assert!(Credential::new("same", "same").is_err());
+
+        let bearer = BearerTokenAuthenticator::new(vec![
+            Credential::new("bearer-alice", "bearer-s3cret").unwrap(),
+        ]);
         let api_key = ApiKeyAuthenticator::header(
-            vec![Credential::new("key-bob", "api-key-s3cret")],
+            vec![Credential::new("key-bob", "api-key-s3cret").unwrap()],
             "X-API-Key".to_string(),
         );
 

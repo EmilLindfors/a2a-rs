@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use a2a_rs::adapter::OAuth2Authenticator;
+use a2a_rs::adapter::{Credential, OAuth2Authenticator};
 use a2a_rs::port::{AuthContext, Authenticator};
 use axum::{Form, Json, Router, routing::post};
 use oauth2::{ClientId, ClientSecret, IntrospectionUrl, TokenUrl};
@@ -147,7 +147,7 @@ async fn a_response_with_no_subject_is_an_error() {
 async fn a_statically_allowed_token_does_not_bypass_introspection() {
     let authenticator = authenticator()
         .await
-        .with_valid_tokens(vec!["revoked".to_string()]);
+        .with_valid_tokens(vec![Credential::new("alice", "revoked").unwrap()]);
 
     assert!(
         authenticator

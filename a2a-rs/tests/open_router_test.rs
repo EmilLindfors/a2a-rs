@@ -51,7 +51,7 @@ async fn an_open_route_bypasses_the_authenticator_and_the_agent_routes_do_not() 
         processor,
         agent_info,
         addr.to_string(),
-        BearerTokenAuthenticator::new(vec![Credential::new("agent", "agent-secret")]),
+        BearerTokenAuthenticator::new(vec![Credential::new("agent", "agent-secret").unwrap()]),
     )
     .with_open_router(counting_router(hits.clone()));
 
@@ -107,7 +107,7 @@ async fn the_public_card_is_read_without_signing_in() {
         processor,
         agent_info,
         addr.to_string(),
-        BearerTokenAuthenticator::new(vec![Credential::new("agent", "agent-secret")]),
+        BearerTokenAuthenticator::new(vec![Credential::new("agent", "agent-secret").unwrap()]),
     );
     let _serving = tokio::spawn(async move { server.serve_on(listener).await });
     let client = reqwest::Client::new();

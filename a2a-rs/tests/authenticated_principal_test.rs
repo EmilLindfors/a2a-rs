@@ -114,7 +114,7 @@ async fn the_handler_sees_the_authenticated_caller() {
     let handler = RecordingHandler::default();
     let app = with_auth(
         jsonrpc_router(adapter(handler.clone())),
-        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token")]),
+        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token").unwrap()]),
     );
 
     let response = app
@@ -138,7 +138,7 @@ async fn a_bad_token_never_reaches_the_handler() {
     let handler = RecordingHandler::default();
     let app = with_auth(
         jsonrpc_router(adapter(handler.clone())),
-        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token")]),
+        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token").unwrap()]),
     );
 
     let response = app
@@ -175,8 +175,8 @@ async fn two_callers_are_told_apart() {
     let app = with_auth(
         router,
         BearerTokenAuthenticator::new(vec![
-            Credential::new("alice", "alice-token"),
-            Credential::new("bob", "bob-token"),
+            Credential::new("alice", "alice-token").unwrap(),
+            Credential::new("bob", "bob-token").unwrap(),
         ]),
     );
 
@@ -202,7 +202,7 @@ async fn the_streaming_path_carries_the_caller_too() {
     let handler = RecordingHandler::default();
     let app = with_auth(
         jsonrpc_router(adapter(handler.clone())),
-        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token")]),
+        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token").unwrap()]),
     );
 
     let mut body = send_message_body();
@@ -264,7 +264,7 @@ async fn the_connectrpc_path_carries_the_caller_over_a_socket() {
         processor,
         agent_info,
         addr.to_string(),
-        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token")]),
+        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token").unwrap()]),
     );
 
     let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();

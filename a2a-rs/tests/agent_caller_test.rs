@@ -199,8 +199,8 @@ async fn no_principal_acts_as_the_agent(store: &dyn Store) {
     // client sends — not even when the label is a name set aside for the agent
     // or the token itself spells one.
     let authenticator = BearerTokenAuthenticator::new(vec![
-        Credential::new("agent", "not-the-agent-token"),
-        Credential::new("client", "agent"),
+        Credential::new("agent", "not-the-agent-token").unwrap(),
+        Credential::new("client", "agent").unwrap(),
     ]);
     let labelled_agent = authenticator
         .authenticate(&AuthContext::new(
@@ -365,14 +365,14 @@ async fn a_reserved_context_refuses_every_caller(store: &dyn Store) {
     ] {
         refused(store, &index, caller).await;
     }
-    let principal =
-        BearerTokenAuthenticator::new(vec![Credential::new("korps.open-jobs", "a-client-token")])
-            .authenticate(&AuthContext::new(
-                "bearer".to_string(),
-                "a-client-token".to_string(),
-            ))
-            .await
-            .unwrap();
+    let credentials = vec![Credential::new("korps.open-jobs", "a-client-token").unwrap()];
+    let principal = BearerTokenAuthenticator::new(credentials)
+        .authenticate(&AuthContext::new(
+            "bearer".to_string(),
+            "a-client-token".to_string(),
+        ))
+        .await
+        .unwrap();
     assert_eq!(principal.id, "korps.open-jobs");
     let request = RequestContext::anonymous()
         .with_context(index.as_str())

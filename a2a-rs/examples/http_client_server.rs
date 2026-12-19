@@ -82,7 +82,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Server with bearer token authentication
-    let credentials = vec![Credential::new("client", "secret-token")];
+    let credentials = vec![Credential::new("client", "secret-token").unwrap()];
     let authenticator = BearerTokenAuthenticator::new(credentials);
     let server = HttpServer::with_auth(
         processor,

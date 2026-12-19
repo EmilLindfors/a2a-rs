@@ -17,77 +17,10 @@ use axum::{
 type HeaderMap = std::collections::HashMap<String, String>;
 
 use crate::{
+    adapter::auth::Credential,
     domain::{A2AError, core::agent::SecurityScheme},
     port::authenticator::{AuthContext, AuthContextExtractor, AuthPrincipal, Authenticator},
 };
-
-/// One credential an authenticator accepts and the principal id it names.
-///
-/// The secret is what a client presents; the principal id is what the stores
-/// persist — a context's owner (`contexts.owner`) and the `scope_key` of
-/// `user:` state. Naming the principal by the credential would write a live
-/// bearer token or API key into the database and its backups, so the secret is
-/// only compared on the way in and the id is what is stored.
-///
-/// Two credentials may share a principal id. That is how a token is rotated
-/// without orphaning what the old one owned: keep both configured for the
-/// overlap.
-///
-/// # Upgrading from credential ids
-///
-/// Rows an older build wrote with the credential itself as owner
-/// (`contexts.owner`) or `user:` scope key keep that raw string as their id.
-/// No principal id configured here matches it, and nothing migrates it: in SQL
-/// an old row cannot be told apart from a JWT or OIDC subject, which is an
-/// arbitrary string too. Those contexts are refused to the new principal, and
-/// also
-/// to [`AsyncContextOwnership::claim_context`], since ownership is never taken
-/// from another id; retention removes them once idle. Start those
-/// conversations in a fresh context, or rewrite the rows where the mapping
-/// from old credential to principal id is known.
-///
-/// [`AsyncContextOwnership::claim_context`]:
-///     crate::port::AsyncContextOwnership::claim_context
-#[derive(Clone, PartialEq, Eq)]
-pub struct Credential {
-    principal_id: String,
-    secret: String,
-}
-
-impl Credential {
-    /// A client presenting `secret` authenticates as `principal_id`.
-    ///
-    /// `principal_id` is never derived from `secret`. `Debug` prints the id
-    /// and redacts the secret.
-    #[must_use]
-    pub fn new(principal_id: impl Into<String>, secret: impl Into<String>) -> Self {
-        Self {
-            principal_id: principal_id.into(),
-            secret: secret.into(),
-        }
-    }
-
-    /// The non-secret principal id this credential authenticates as.
-    #[must_use]
-    pub fn principal_id(&self) -> &str {
-        &self.principal_id
-    }
-
-    fn authenticates(&self, presented: &str) -> bool {
-        self.secret == presented
-    }
-}
-
-/// Redacts the secret: a derived `Debug` would print a live credential, which
-/// is exactly what this type exists to keep out of places like logs.
-impl std::fmt::Debug for Credential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Credential")
-            .field("principal_id", &self.principal_id)
-            .field("secret", &"<redacted>")
-            .finish()
-    }
-}
 
 /// HTTP Bearer token authenticator
 #[derive(Clone)]
@@ -131,13 +64,9 @@ impl Authenticator for BearerTokenAuthenticator {
     async fn authenticate(&self, context: &AuthContext) -> Result<AuthPrincipal, A2AError> {
         self.validate_context(context)?;
 
-        match self
-            .credentials
-            .iter()
-            .find(|credential| credential.authenticates(&context.credential))
-        {
+        match Credential::matching(&self.credentials, &context.credential) {
             Some(credential) => Ok(AuthPrincipal::new(
-                credential.principal_id.clone(),
+                credential.principal_id().to_string(),
                 "bearer".to_string(),
             )),
             None => Err(A2AError::Internal(
@@ -252,13 +181,9 @@ impl Authenticator for ApiKeyAuthenticator {
     async fn authenticate(&self, context: &AuthContext) -> Result<AuthPrincipal, A2AError> {
         self.validate_context(context)?;
 
-        match self
-            .credentials
-            .iter()
-            .find(|credential| credential.authenticates(&context.credential))
-        {
+        match Credential::matching(&self.credentials, &context.credential) {
             Some(credential) => Ok(AuthPrincipal::new(
-                credential.principal_id.clone(),
+                credential.principal_id().to_string(),
                 "apikey".to_string(),
             )
             .with_attribute(
@@ -560,8 +485,8 @@ mod tests {
     #[tokio::test]
     async fn a_bearer_token_authenticates_as_its_principal_id() {
         let authenticator = BearerTokenAuthenticator::new(vec![
-            Credential::new("alice", "alice-token"),
-            Credential::new("bob", "bob-token"),
+            Credential::new("alice", "alice-token").unwrap(),
+            Credential::new("bob", "bob-token").unwrap(),
         ]);
 
         let alice = authenticator
@@ -589,8 +514,8 @@ mod tests {
     async fn an_api_key_authenticates_as_its_principal_id() {
         let authenticator = ApiKeyAuthenticator::header(
             vec![
-                Credential::new("alice", "k-alice"),
-                Credential::new("bob", "k-bob"),
+                Credential::new("alice", "k-alice").unwrap(),
+                Credential::new("bob", "k-bob").unwrap(),
             ],
             "X-API-Key".to_string(),
         );
@@ -621,8 +546,8 @@ mod tests {
     #[tokio::test]
     async fn two_secrets_may_name_one_principal() {
         let authenticator = BearerTokenAuthenticator::new(vec![
-            Credential::new("alice", "old-token"),
-            Credential::new("alice", "new-token"),
+            Credential::new("alice", "old-token").unwrap(),
+            Credential::new("alice", "new-token").unwrap(),
         ]);
 
         for secret in ["old-token", "new-token"] {
@@ -638,8 +563,9 @@ mod tests {
     /// secret, and the configured label is the id.
     #[tokio::test]
     async fn a_secret_does_not_choose_the_principal_id() {
-        let authenticator =
-            BearerTokenAuthenticator::new(vec![Credential::new("client", "korps.open-jobs")]);
+        let authenticator = BearerTokenAuthenticator::new(vec![
+            Credential::new("client", "korps.open-jobs").unwrap(),
+        ]);
 
         let principal = authenticator
             .authenticate(&presenting("bearer", "korps.open-jobs"))
@@ -650,8 +576,16 @@ mod tests {
     }
 
     #[test]
+    fn credential_refuses_an_empty_or_self_naming_value() {
+        assert!(Credential::new("alice", "").is_err());
+        assert!(Credential::new("", "alice-token").is_err());
+        assert!(Credential::new("same", "same").is_err());
+        assert!(Credential::new("alice", "alice-token").is_ok());
+    }
+
+    #[test]
     fn credential_debug_redacts_the_secret() {
-        let credential = Credential::new("alice", "s3cret-token");
+        let credential = Credential::new("alice", "s3cret-token").unwrap();
         assert_eq!(credential.principal_id(), "alice");
 
         let rendered = format!("{credential:?}");
