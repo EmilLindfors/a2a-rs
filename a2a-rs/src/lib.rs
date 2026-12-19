@@ -139,7 +139,7 @@ pub use adapter::{
 pub use adapter::HttpPushNotificationSender;
 
 #[cfg(feature = "http-server")]
-pub use adapter::{ApiKeyAuthenticator, BearerTokenAuthenticator, NoopAuthenticator};
+pub use adapter::{ApiKeyAuthenticator, BearerTokenAuthenticator, Credential, NoopAuthenticator};
 #[cfg(feature = "auth")]
 pub use adapter::{JwtAuthenticator, OAuth2Authenticator, OpenIdConnectAuthenticator};
 #[cfg(feature = "http-server")]

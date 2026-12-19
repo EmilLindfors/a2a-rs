@@ -4,8 +4,8 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 use a2a_rs::adapter::{
-    BearerTokenAuthenticator, ConnectRpcAdapter, HttpClient, HttpServer, InMemoryTaskStorage,
-    NoopPushNotificationSender, SimpleAgentInfo,
+    BearerTokenAuthenticator, ConnectRpcAdapter, Credential, HttpClient, HttpServer,
+    InMemoryTaskStorage, NoopPushNotificationSender, SimpleAgentInfo,
 };
 
 mod common;
@@ -82,8 +82,8 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Server with bearer token authentication
-    let tokens = vec!["secret-token".to_string()];
-    let authenticator = BearerTokenAuthenticator::new(tokens);
+    let credentials = vec![Credential::new("client", "secret-token")];
+    let authenticator = BearerTokenAuthenticator::new(credentials);
     let server = HttpServer::with_auth(
         processor,
         agent_info,

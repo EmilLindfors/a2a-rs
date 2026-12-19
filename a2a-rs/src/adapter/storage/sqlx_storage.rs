@@ -3081,4 +3081,108 @@ mod tests {
             .await
             .expect("nobody holds a context that was swept");
     }
+
+    /// A bearer token or API key is a credential, not an identity: the two
+    /// columns that persist a principal — `contexts.owner` and a `user:` row's
+    /// `context_state.scope_key` — must hold the id its authenticator
+    /// assigned, never the secret the client presented.
+    #[cfg(all(feature = "http-server", feature = "sqlite"))]
+    #[tokio::test]
+    async fn authenticated_credentials_are_not_persisted_as_owner_or_scope_key() {
+        use crate::adapter::auth::{ApiKeyAuthenticator, BearerTokenAuthenticator, Credential};
+        use crate::port::{AuthContext, Authenticator, RequestContext};
+
+        let storage = SqlxTaskStorage::builder("sqlite::memory:")
+            .max_connections(1)
+            .connect()
+            .await
+            .unwrap();
+
+        let bearer =
+            BearerTokenAuthenticator::new(vec![Credential::new("bearer-alice", "bearer-s3cret")]);
+        let api_key = ApiKeyAuthenticator::header(
+            vec![Credential::new("key-bob", "api-key-s3cret")],
+            "X-API-Key".to_string(),
+        );
+
+        let cases: [(&dyn Authenticator, &str, &str, &str, &str); 2] = [
+            (
+                &bearer,
+                "bearer",
+                "bearer-s3cret",
+                "bearer-alice",
+                "ctx-bearer",
+            ),
+            (
+                &api_key,
+                "apikey",
+                "api-key-s3cret",
+                "key-bob",
+                "ctx-apikey",
+            ),
+        ];
+        let user_key = StateKey::scoped(StateScope::User, "tone").unwrap();
+        for (authenticator, scheme, secret, principal_id, context) in cases {
+            let principal = authenticator
+                .authenticate(&AuthContext::new(scheme.to_string(), secret.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(principal.id, principal_id);
+            assert_ne!(principal.id, secret);
+
+            let request = RequestContext::anonymous()
+                .with_context(context)
+                .with_principal(principal);
+            let caller = request.caller();
+            let context_id = cid(context);
+            storage.load(&context_id, caller, None).await.unwrap();
+            storage
+                .remember(&context_id, caller, &user_key, "brief")
+                .await
+                .unwrap();
+        }
+
+        let owners = sqlx::query("SELECT id, owner FROM contexts ORDER BY id")
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+        let persisted_owners: Vec<(String, String)> = owners
+            .iter()
+            .map(|row| {
+                let id: String = row.try_get("id").unwrap();
+                let owner: Option<String> = row.try_get("owner").unwrap();
+                (id, owner.unwrap())
+            })
+            .collect();
+        assert_eq!(
+            persisted_owners,
+            vec![
+                ("ctx-apikey".to_string(), "key-bob".to_string()),
+                ("ctx-bearer".to_string(), "bearer-alice".to_string()),
+            ]
+        );
+
+        let scope_keys = sqlx::query(
+            "SELECT scope_key FROM context_state WHERE scope = 'user' ORDER BY scope_key",
+        )
+        .fetch_all(&storage.pool)
+        .await
+        .unwrap();
+        let persisted_scope_keys: Vec<String> = scope_keys
+            .iter()
+            .map(|row| row.try_get::<String, _>("scope_key").unwrap())
+            .collect();
+        assert_eq!(
+            persisted_scope_keys,
+            vec!["bearer-alice".to_string(), "key-bob".to_string()]
+        );
+
+        let dumped = format!("{persisted_owners:?} {persisted_scope_keys:?}");
+        for secret in ["bearer-s3cret", "api-key-s3cret"] {
+            assert!(
+                !dumped.contains(secret),
+                "the database persisted the credential {secret}: {dumped}"
+            );
+        }
+    }
 }

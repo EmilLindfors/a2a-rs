@@ -16,7 +16,7 @@
 
 #![cfg(feature = "server")]
 
-use a2a_rs::adapter::auth::BearerTokenAuthenticator;
+use a2a_rs::adapter::auth::{BearerTokenAuthenticator, Credential};
 use a2a_rs::adapter::storage::InMemoryTaskStorage;
 use a2a_rs::domain::{A2AError, Caller, ContextId, Remembered, RetentionPolicy, StateKey};
 use a2a_rs::port::{
@@ -194,17 +194,36 @@ async fn no_principal_acts_as_the_agent(store: &dyn Store) {
         refused(store, &inbox, Caller::Principal(id)).await;
     }
 
-    // Through the path a request takes: the bearer authenticator names the
-    // principal by the token itself, so the token is whatever a client sends.
-    let authenticator = BearerTokenAuthenticator::new(vec!["agent".to_string()]);
-    let principal = authenticator
-        .authenticate(&AuthContext::new("bearer".to_string(), "agent".to_string()))
+    // Through the path a request takes: the authenticator names the principal
+    // by the label its configuration gave the credential, never by the token a
+    // client sends — not even when the label is a name set aside for the agent
+    // or the token itself spells one.
+    let authenticator = BearerTokenAuthenticator::new(vec![
+        Credential::new("agent", "not-the-agent-token"),
+        Credential::new("client", "agent"),
+    ]);
+    let labelled_agent = authenticator
+        .authenticate(&AuthContext::new(
+            "bearer".to_string(),
+            "not-the-agent-token".to_string(),
+        ))
         .await
         .unwrap();
     let request = RequestContext::anonymous()
         .with_context(inbox.as_str())
-        .with_principal(principal);
+        .with_principal(labelled_agent);
     assert_eq!(request.caller(), Caller::Principal("agent"));
+    refused(store, &inbox, request.caller()).await;
+
+    let client = authenticator
+        .authenticate(&AuthContext::new("bearer".to_string(), "agent".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(client.id, "client");
+    let request = RequestContext::anonymous()
+        .with_context(inbox.as_str())
+        .with_principal(client);
+    assert_eq!(request.caller(), Caller::Principal("client"));
     refused(store, &inbox, request.caller()).await;
 
     // And a request with no principal at all is anonymous, not the agent.
@@ -346,13 +365,15 @@ async fn a_reserved_context_refuses_every_caller(store: &dyn Store) {
     ] {
         refused(store, &index, caller).await;
     }
-    let principal = BearerTokenAuthenticator::new(vec!["korps.open-jobs".to_string()])
-        .authenticate(&AuthContext::new(
-            "bearer".to_string(),
-            "korps.open-jobs".to_string(),
-        ))
-        .await
-        .unwrap();
+    let principal =
+        BearerTokenAuthenticator::new(vec![Credential::new("korps.open-jobs", "a-client-token")])
+            .authenticate(&AuthContext::new(
+                "bearer".to_string(),
+                "a-client-token".to_string(),
+            ))
+            .await
+            .unwrap();
+    assert_eq!(principal.id, "korps.open-jobs");
     let request = RequestContext::anonymous()
         .with_context(index.as_str())
         .with_principal(principal);

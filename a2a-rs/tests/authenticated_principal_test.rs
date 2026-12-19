@@ -24,8 +24,8 @@ use tower::ServiceExt;
 
 use a2a_rs::adapter::streaming::InMemoryStreamingHandler;
 use a2a_rs::adapter::{
-    BearerTokenAuthenticator, InMemoryTaskStorage, JsonRpcAdapter, SimpleAgentInfo, jsonrpc_router,
-    with_auth,
+    BearerTokenAuthenticator, Credential, InMemoryTaskStorage, JsonRpcAdapter, SimpleAgentInfo,
+    jsonrpc_router, with_auth,
 };
 use a2a_rs::domain::{A2AError, Message, Task, TaskState, TaskStatus};
 use a2a_rs::port::{AsyncMessageHandler, RequestContext};
@@ -114,7 +114,7 @@ async fn the_handler_sees_the_authenticated_caller() {
     let handler = RecordingHandler::default();
     let app = with_auth(
         jsonrpc_router(adapter(handler.clone())),
-        BearerTokenAuthenticator::new(vec!["alice-token".to_string()]),
+        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token")]),
     );
 
     let response = app
@@ -125,7 +125,7 @@ async fn the_handler_sees_the_authenticated_caller() {
 
     assert_eq!(
         handler.seen(),
-        vec![(Some("alice-token".to_string()), Some("ctx-1".to_string()))],
+        vec![(Some("alice".to_string()), Some("ctx-1".to_string()))],
         "the principal the middleware authenticated has to reach the handler"
     );
 }
@@ -138,7 +138,7 @@ async fn a_bad_token_never_reaches_the_handler() {
     let handler = RecordingHandler::default();
     let app = with_auth(
         jsonrpc_router(adapter(handler.clone())),
-        BearerTokenAuthenticator::new(vec!["alice-token".to_string()]),
+        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token")]),
     );
 
     let response = app
@@ -174,7 +174,10 @@ async fn two_callers_are_told_apart() {
     let router = jsonrpc_router(adapter(handler.clone()));
     let app = with_auth(
         router,
-        BearerTokenAuthenticator::new(vec!["alice-token".to_string(), "bob-token".to_string()]),
+        BearerTokenAuthenticator::new(vec![
+            Credential::new("alice", "alice-token"),
+            Credential::new("bob", "bob-token"),
+        ]),
     );
 
     for token in ["alice-token", "bob-token"] {
@@ -189,10 +192,7 @@ async fn two_callers_are_told_apart() {
     let callers: Vec<_> = handler.seen().into_iter().map(|(who, _)| who).collect();
     assert_eq!(
         callers,
-        vec![
-            Some("alice-token".to_string()),
-            Some("bob-token".to_string())
-        ]
+        vec![Some("alice".to_string()), Some("bob".to_string())]
     );
 }
 
@@ -202,7 +202,7 @@ async fn the_streaming_path_carries_the_caller_too() {
     let handler = RecordingHandler::default();
     let app = with_auth(
         jsonrpc_router(adapter(handler.clone())),
-        BearerTokenAuthenticator::new(vec!["alice-token".to_string()]),
+        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token")]),
     );
 
     let mut body = send_message_body();
@@ -219,7 +219,7 @@ async fn the_streaming_path_carries_the_caller_too() {
 
     assert_eq!(
         handler.seen().first().map(|(who, _)| who.clone()),
-        Some(Some("alice-token".to_string())),
+        Some(Some("alice".to_string())),
         "the SSE path decodes its own request and has its own place to drop the principal"
     );
 }
@@ -264,7 +264,7 @@ async fn the_connectrpc_path_carries_the_caller_over_a_socket() {
         processor,
         agent_info,
         addr.to_string(),
-        BearerTokenAuthenticator::new(vec!["alice-token".to_string()]),
+        BearerTokenAuthenticator::new(vec![Credential::new("alice", "alice-token")]),
     );
 
     let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
@@ -290,7 +290,7 @@ async fn the_connectrpc_path_carries_the_caller_over_a_socket() {
 
     assert_eq!(
         handler.seen().first().map(|(who, _)| who.clone()),
-        Some(Some("alice-token".to_string())),
+        Some(Some("alice".to_string())),
         "the principal has to survive the trip through connectrpc's Context"
     );
 

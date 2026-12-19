@@ -13,7 +13,7 @@ pub mod oauth2;
 #[cfg(feature = "http-server")]
 pub use authenticator::{
     ApiKeyAuthenticator, ApiKeyExtractor, BearerTokenAuthenticator, BearerTokenExtractor,
-    NoopAuthenticator,
+    Credential, NoopAuthenticator,
 };
 
 #[cfg(feature = "auth")]

@@ -41,7 +41,7 @@ pub use transport::retry::{RetryingTransport, subscribe_resilient};
 #[cfg(feature = "http-server")]
 pub use auth::with_auth;
 #[cfg(feature = "http-server")]
-pub use auth::{ApiKeyAuthenticator, BearerTokenAuthenticator, NoopAuthenticator};
+pub use auth::{ApiKeyAuthenticator, BearerTokenAuthenticator, Credential, NoopAuthenticator};
 #[cfg(feature = "auth")]
 pub use auth::{JwtAuthenticator, OAuth2Authenticator, OpenIdConnectAuthenticator};
 #[cfg(all(feature = "server", feature = "http-client"))]

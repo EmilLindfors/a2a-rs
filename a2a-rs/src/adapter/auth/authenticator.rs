@@ -21,20 +21,90 @@ use crate::{
     port::authenticator::{AuthContext, AuthContextExtractor, AuthPrincipal, Authenticator},
 };
 
+/// One credential an authenticator accepts and the principal id it names.
+///
+/// The secret is what a client presents; the principal id is what the stores
+/// persist — a context's owner (`contexts.owner`) and the `scope_key` of
+/// `user:` state. Naming the principal by the credential would write a live
+/// bearer token or API key into the database and its backups, so the secret is
+/// only compared on the way in and the id is what is stored.
+///
+/// Two credentials may share a principal id. That is how a token is rotated
+/// without orphaning what the old one owned: keep both configured for the
+/// overlap.
+///
+/// # Upgrading from credential ids
+///
+/// Rows an older build wrote with the credential itself as owner
+/// (`contexts.owner`) or `user:` scope key keep that raw string as their id.
+/// No principal id configured here matches it, and nothing migrates it: in SQL
+/// an old row cannot be told apart from a JWT or OIDC subject, which is an
+/// arbitrary string too. Those contexts are refused to the new principal, and
+/// also
+/// to [`AsyncContextOwnership::claim_context`], since ownership is never taken
+/// from another id; retention removes them once idle. Start those
+/// conversations in a fresh context, or rewrite the rows where the mapping
+/// from old credential to principal id is known.
+///
+/// [`AsyncContextOwnership::claim_context`]:
+///     crate::port::AsyncContextOwnership::claim_context
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credential {
+    principal_id: String,
+    secret: String,
+}
+
+impl Credential {
+    /// A client presenting `secret` authenticates as `principal_id`.
+    ///
+    /// `principal_id` is never derived from `secret`. `Debug` prints the id
+    /// and redacts the secret.
+    #[must_use]
+    pub fn new(principal_id: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self {
+            principal_id: principal_id.into(),
+            secret: secret.into(),
+        }
+    }
+
+    /// The non-secret principal id this credential authenticates as.
+    #[must_use]
+    pub fn principal_id(&self) -> &str {
+        &self.principal_id
+    }
+
+    fn authenticates(&self, presented: &str) -> bool {
+        self.secret == presented
+    }
+}
+
+/// Redacts the secret: a derived `Debug` would print a live credential, which
+/// is exactly what this type exists to keep out of places like logs.
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("principal_id", &self.principal_id)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
 /// HTTP Bearer token authenticator
 #[derive(Clone)]
 pub struct BearerTokenAuthenticator {
-    /// The valid tokens
-    tokens: Vec<String>,
+    /// The accepted credentials, each naming the principal id it authenticates
+    /// as
+    credentials: Vec<Credential>,
     /// The security scheme configuration
     scheme: SecurityScheme,
 }
 
 impl BearerTokenAuthenticator {
-    /// Create a new bearer token authenticator with the given tokens
-    pub fn new(tokens: Vec<String>) -> Self {
+    /// Create a new bearer token authenticator, accepting each credential as
+    /// the principal id it names.
+    pub fn new(credentials: Vec<Credential>) -> Self {
         Self {
-            tokens,
+            credentials,
             scheme: SecurityScheme::http(
                 "bearer".to_string(),
                 None,
@@ -44,9 +114,9 @@ impl BearerTokenAuthenticator {
     }
 
     /// Create with a specific bearer format
-    pub fn with_format(tokens: Vec<String>, format: String) -> Self {
+    pub fn with_format(credentials: Vec<Credential>, format: String) -> Self {
         Self {
-            tokens,
+            credentials,
             scheme: SecurityScheme::http(
                 "bearer".to_string(),
                 Some(format),
@@ -61,15 +131,18 @@ impl Authenticator for BearerTokenAuthenticator {
     async fn authenticate(&self, context: &AuthContext) -> Result<AuthPrincipal, A2AError> {
         self.validate_context(context)?;
 
-        if self.tokens.contains(&context.credential) {
-            Ok(AuthPrincipal::new(
-                context.credential.clone(),
+        match self
+            .credentials
+            .iter()
+            .find(|credential| credential.authenticates(&context.credential))
+        {
+            Some(credential) => Ok(AuthPrincipal::new(
+                credential.principal_id.clone(),
                 "bearer".to_string(),
-            ))
-        } else {
-            Err(A2AError::Internal(
+            )),
+            None => Err(A2AError::Internal(
                 "Invalid authentication token".to_string(),
-            ))
+            )),
         }
     }
 
@@ -138,17 +211,18 @@ impl AuthContextExtractor for BearerTokenExtractor {
 /// API Key authenticator
 #[derive(Clone)]
 pub struct ApiKeyAuthenticator {
-    /// Valid API keys
-    api_keys: Vec<String>,
+    /// The accepted API keys, each naming the principal id it authenticates as
+    credentials: Vec<Credential>,
     /// The security scheme configuration
     scheme: SecurityScheme,
 }
 
 impl ApiKeyAuthenticator {
-    /// Create a new API key authenticator
-    pub fn new(api_keys: Vec<String>, location: String, name: String) -> Self {
+    /// Create a new API key authenticator, accepting each credential as the
+    /// principal id it names.
+    pub fn new(credentials: Vec<Credential>, location: String, name: String) -> Self {
         Self {
-            api_keys,
+            credentials,
             scheme: SecurityScheme::api_key(
                 name,
                 location,
@@ -158,18 +232,18 @@ impl ApiKeyAuthenticator {
     }
 
     /// Create for header-based API key
-    pub fn header(api_keys: Vec<String>, header_name: String) -> Self {
-        Self::new(api_keys, "header".to_string(), header_name)
+    pub fn header(credentials: Vec<Credential>, header_name: String) -> Self {
+        Self::new(credentials, "header".to_string(), header_name)
     }
 
     /// Create for query parameter-based API key
-    pub fn query(api_keys: Vec<String>, param_name: String) -> Self {
-        Self::new(api_keys, "query".to_string(), param_name)
+    pub fn query(credentials: Vec<Credential>, param_name: String) -> Self {
+        Self::new(credentials, "query".to_string(), param_name)
     }
 
     /// Create for cookie-based API key
-    pub fn cookie(api_keys: Vec<String>, cookie_name: String) -> Self {
-        Self::new(api_keys, "cookie".to_string(), cookie_name)
+    pub fn cookie(credentials: Vec<Credential>, cookie_name: String) -> Self {
+        Self::new(credentials, "cookie".to_string(), cookie_name)
     }
 }
 
@@ -178,20 +252,24 @@ impl Authenticator for ApiKeyAuthenticator {
     async fn authenticate(&self, context: &AuthContext) -> Result<AuthPrincipal, A2AError> {
         self.validate_context(context)?;
 
-        if self.api_keys.contains(&context.credential) {
-            Ok(
-                AuthPrincipal::new(context.credential.clone(), "apikey".to_string())
-                    .with_attribute(
-                        "location".to_string(),
-                        context
-                            .metadata
-                            .get("location")
-                            .unwrap_or(&String::new())
-                            .clone(),
-                    ),
+        match self
+            .credentials
+            .iter()
+            .find(|credential| credential.authenticates(&context.credential))
+        {
+            Some(credential) => Ok(AuthPrincipal::new(
+                credential.principal_id.clone(),
+                "apikey".to_string(),
             )
-        } else {
-            Err(A2AError::Internal("Invalid API key".to_string()))
+            .with_attribute(
+                "location".to_string(),
+                context
+                    .metadata
+                    .get("location")
+                    .unwrap_or(&String::new())
+                    .clone(),
+            )),
+            None => Err(A2AError::Internal("Invalid API key".to_string())),
         }
     }
 
@@ -470,3 +548,118 @@ mod http_auth {
 
 #[cfg(feature = "http-server")]
 pub use http_auth::with_auth;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn presenting(scheme: &str, credential: &str) -> AuthContext {
+        AuthContext::new(scheme.to_string(), credential.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_bearer_token_authenticates_as_its_principal_id() {
+        let authenticator = BearerTokenAuthenticator::new(vec![
+            Credential::new("alice", "alice-token"),
+            Credential::new("bob", "bob-token"),
+        ]);
+
+        let alice = authenticator
+            .authenticate(&presenting("bearer", "alice-token"))
+            .await
+            .unwrap();
+        assert_eq!(alice.id, "alice");
+        assert_ne!(alice.id, "alice-token", "the secret must not be the id");
+
+        let bob = authenticator
+            .authenticate(&presenting("bearer", "bob-token"))
+            .await
+            .unwrap();
+        assert_eq!(bob.id, "bob");
+
+        assert!(
+            authenticator
+                .authenticate(&presenting("bearer", "wrong-token"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_api_key_authenticates_as_its_principal_id() {
+        let authenticator = ApiKeyAuthenticator::header(
+            vec![
+                Credential::new("alice", "k-alice"),
+                Credential::new("bob", "k-bob"),
+            ],
+            "X-API-Key".to_string(),
+        );
+
+        let alice = authenticator
+            .authenticate(&presenting("apikey", "k-alice"))
+            .await
+            .unwrap();
+        assert_eq!(alice.id, "alice");
+        assert_ne!(alice.id, "k-alice", "the key must not be the id");
+
+        let bob = authenticator
+            .authenticate(&presenting("apikey", "k-bob"))
+            .await
+            .unwrap();
+        assert_eq!(bob.id, "bob");
+
+        assert!(
+            authenticator
+                .authenticate(&presenting("apikey", "wrong-key"))
+                .await
+                .is_err()
+        );
+    }
+
+    /// Two secrets under one principal id: configure both during a rotation
+    /// and contexts owned by the principal survive it.
+    #[tokio::test]
+    async fn two_secrets_may_name_one_principal() {
+        let authenticator = BearerTokenAuthenticator::new(vec![
+            Credential::new("alice", "old-token"),
+            Credential::new("alice", "new-token"),
+        ]);
+
+        for secret in ["old-token", "new-token"] {
+            let principal = authenticator
+                .authenticate(&presenting("bearer", secret))
+                .await
+                .unwrap();
+            assert_eq!(principal.id, "alice");
+        }
+    }
+
+    /// A token that happens to spell a reserved name is still an ordinary
+    /// secret, and the configured label is the id.
+    #[tokio::test]
+    async fn a_secret_does_not_choose_the_principal_id() {
+        let authenticator =
+            BearerTokenAuthenticator::new(vec![Credential::new("client", "korps.open-jobs")]);
+
+        let principal = authenticator
+            .authenticate(&presenting("bearer", "korps.open-jobs"))
+            .await
+            .unwrap();
+        assert_eq!(principal.id, "client");
+        assert_ne!(principal.id, "korps.open-jobs");
+    }
+
+    #[test]
+    fn credential_debug_redacts_the_secret() {
+        let credential = Credential::new("alice", "s3cret-token");
+        assert_eq!(credential.principal_id(), "alice");
+
+        let rendered = format!("{credential:?}");
+        assert!(
+            !rendered.contains("s3cret-token"),
+            "token leaked: {rendered}"
+        );
+        assert!(rendered.contains("alice"), "{rendered}");
+        assert!(rendered.contains("redacted"), "{rendered}");
+    }
+}

@@ -27,7 +27,7 @@ use tower::ServiceExt;
 
 use a2a_rs::adapter::streaming::InMemoryStreamingHandler;
 use a2a_rs::adapter::{
-    ApiKeyAuthenticator, BearerTokenAuthenticator, InMemoryTaskStorage, JsonRpcAdapter,
+    ApiKeyAuthenticator, BearerTokenAuthenticator, Credential, InMemoryTaskStorage, JsonRpcAdapter,
     SimpleAgentInfo, jsonrpc_router, with_auth,
 };
 use a2a_rs::domain::{A2AError, Message, Task, TaskState, TaskStatus};
@@ -114,7 +114,10 @@ async fn an_api_key_in_its_own_header_authenticates() {
     let handler = RecordingHandler::default();
     let app = served(
         handler.clone(),
-        ApiKeyAuthenticator::header(vec!["k-alice".to_string()], "X-API-Key".to_string()),
+        ApiKeyAuthenticator::header(
+            vec![Credential::new("alice", "k-alice")],
+            "X-API-Key".to_string(),
+        ),
     );
 
     let response = app
@@ -125,7 +128,7 @@ async fn an_api_key_in_its_own_header_authenticates() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         handler.callers(),
-        vec![Some("k-alice".to_string())],
+        vec![Some("alice".to_string())],
         "the key the middleware accepted has to reach the handler as the caller"
     );
 }
@@ -137,7 +140,10 @@ async fn a_wrong_api_key_is_refused() {
     let handler = RecordingHandler::default();
     let app = served(
         handler.clone(),
-        ApiKeyAuthenticator::header(vec!["k-alice".to_string()], "X-API-Key".to_string()),
+        ApiKeyAuthenticator::header(
+            vec![Credential::new("alice", "k-alice")],
+            "X-API-Key".to_string(),
+        ),
     );
 
     let response = app
@@ -159,7 +165,10 @@ async fn an_api_key_server_refuses_a_bearer_token() {
     let handler = RecordingHandler::default();
     let app = served(
         handler.clone(),
-        ApiKeyAuthenticator::header(vec!["k-alice".to_string()], "X-API-Key".to_string()),
+        ApiKeyAuthenticator::header(
+            vec![Credential::new("alice", "k-alice")],
+            "X-API-Key".to_string(),
+        ),
     );
 
     let response = app
@@ -183,7 +192,7 @@ async fn a_bearer_token_still_authenticates() {
     let handler = RecordingHandler::default();
     let app = served(
         handler.clone(),
-        BearerTokenAuthenticator::new(vec!["t-alice".to_string()]),
+        BearerTokenAuthenticator::new(vec![Credential::new("alice", "t-alice")]),
     );
 
     let response = app
@@ -192,7 +201,7 @@ async fn a_bearer_token_still_authenticates() {
         .expect("router responds");
 
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(handler.callers(), vec![Some("t-alice".to_string())]);
+    assert_eq!(handler.callers(), vec![Some("alice".to_string())]);
 }
 
 // --- OAuth2 ------------------------------------------------------------------

@@ -1531,4 +1531,94 @@ mod tests {
         assert_eq!(ok.version, 3);
         assert_eq!(ok.task.status.state, TaskState::Completed);
     }
+
+    /// A bearer token or API key is a credential, not an identity: what the
+    /// store records for a request — the context owner and the user-scope key
+    /// — must be the principal id its authenticator assigned, never the
+    /// secret itself.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn credentials_are_not_recorded_as_principal_ids() {
+        use crate::adapter::auth::{ApiKeyAuthenticator, BearerTokenAuthenticator, Credential};
+        use crate::port::{AuthContext, Authenticator, RequestContext};
+
+        let store = InMemoryTaskStorage::new();
+        let bearer =
+            BearerTokenAuthenticator::new(vec![Credential::new("bearer-alice", "bearer-s3cret")]);
+        let api_key = ApiKeyAuthenticator::header(
+            vec![Credential::new("key-bob", "api-key-s3cret")],
+            "X-API-Key".to_string(),
+        );
+
+        let cases: [(&dyn Authenticator, &str, &str, &str, &str); 2] = [
+            (
+                &bearer,
+                "bearer",
+                "bearer-s3cret",
+                "bearer-alice",
+                "ctx-bearer",
+            ),
+            (
+                &api_key,
+                "apikey",
+                "api-key-s3cret",
+                "key-bob",
+                "ctx-apikey",
+            ),
+        ];
+        let user_key = StateKey::scoped(StateScope::User, "tone").unwrap();
+        for (authenticator, scheme, secret, principal_id, context) in cases {
+            let principal = authenticator
+                .authenticate(&AuthContext::new(scheme.to_string(), secret.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(principal.id, principal_id);
+            assert_ne!(principal.id, secret);
+
+            let request = RequestContext::anonymous()
+                .with_context(context)
+                .with_principal(principal);
+            let caller = request.caller();
+            store.load(&cid(context), caller, None).await.unwrap();
+            store
+                .remember(&cid(context), caller, &user_key, "brief")
+                .await
+                .unwrap();
+        }
+
+        let owners = store.context_owners.lock().await;
+        for (context, expected) in [("ctx-bearer", "bearer-alice"), ("ctx-apikey", "key-bob")] {
+            match owners.get(context) {
+                Some(ContextClaim::Owner(owner)) => assert_eq!(owner, expected),
+                other => panic!("{context}: {other:?}"),
+            }
+        }
+        for secret in ["bearer-s3cret", "api-key-s3cret"] {
+            assert!(
+                !owners.values().any(|claim| matches!(
+                    claim,
+                    ContextClaim::Owner(owner) | ContextClaim::Assigned(owner) if owner == secret
+                )),
+                "an owner holds the credential itself"
+            );
+        }
+        drop(owners);
+
+        let state = store.context_state.lock().await;
+        for expected in ["bearer-alice", "key-bob"] {
+            assert!(
+                state.contains_key(&(StateScope::User, expected.to_string())),
+                "missing the user bucket for {expected}"
+            );
+        }
+        for secret in ["bearer-s3cret", "api-key-s3cret"] {
+            assert!(!state.contains_key(&(StateScope::User, secret.to_string())));
+        }
+        drop(state);
+
+        let touched = store.principal_touched.lock().await;
+        for secret in ["bearer-s3cret", "api-key-s3cret"] {
+            assert!(!touched.contains_key(secret));
+        }
+    }
 }
