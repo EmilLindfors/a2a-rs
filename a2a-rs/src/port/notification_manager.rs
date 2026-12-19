@@ -12,6 +12,8 @@ use crate::domain::{
 ///
 /// Checks that the URL is non-empty, well-formed, and uses HTTPS
 /// (HTTP is allowed only for localhost for development purposes).
+/// An `iroh://` URL names a peer by its endpoint id, which QUIC
+/// authenticates in the handshake, so it carries no TLS hostname to require.
 fn validate_push_notification_url(config: &TaskPushNotificationConfig) -> Result<(), A2AError> {
     if config.url.trim().is_empty() {
         return Err(A2AError::ValidationError {
@@ -23,7 +25,14 @@ fn validate_push_notification_url(config: &TaskPushNotificationConfig) -> Result
     match url::Url::parse(&config.url) {
         Ok(parsed_url) => {
             let scheme = parsed_url.scheme();
-            if scheme != "https" {
+            if scheme == "iroh" {
+                if !parsed_url.host_str().is_some_and(|host| !host.is_empty()) {
+                    return Err(A2AError::ValidationError {
+                        field: "url".to_string(),
+                        message: "Invalid webhook URL format".to_string(),
+                    });
+                }
+            } else if scheme != "https" {
                 let is_localhost = parsed_url
                     .host_str()
                     .map(|h| h == "localhost" || h == "127.0.0.1" || h == "::1")
@@ -192,5 +201,32 @@ impl AsyncPushNotifier for NoopPushNotifier {
         _event: &TaskArtifactUpdateEvent,
     ) -> Result<(), A2AError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(url: &str) -> TaskPushNotificationConfig {
+        TaskPushNotificationConfig {
+            url: url.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_iroh_push_url_is_accepted_with_direct_addresses() {
+        validate_push_notification_url(&config(
+            "iroh://1b077010f5f13b437fd2a408da66b5edf388e8f966e15772bf428ac430149178/korps/v1/wake?addr=127.0.0.1:1234&addr=[::1]:1234",
+        ))
+        .expect("an iroh push URL is valid");
+    }
+
+    #[test]
+    fn http_outside_localhost_and_other_schemes_are_refused() {
+        assert!(validate_push_notification_url(&config("http://example.com/wake")).is_err());
+        assert!(validate_push_notification_url(&config("ftp://127.0.0.1/wake")).is_err());
+        assert!(validate_push_notification_url(&config("iroh:///wake")).is_err());
     }
 }

@@ -98,41 +98,16 @@ where
         self
     }
 
-    /// Start the HTTP server on the configured address.
-    #[cfg_attr(feature = "tracing", instrument(skip(self), fields(
-        server.address = %self.address,
-        server.has_auth = self.authenticator.is_some()
-    )))]
-    pub async fn start(&self) -> Result<(), A2AError> {
-        let listener = tokio::net::TcpListener::bind(&self.address)
-            .await
-            .map_err(HttpServerError::Io)?;
-        self.serve_on(listener).await
-    }
-
-    /// Serve on a listener the caller has already bound.
+    /// Build the axum app this server would serve on its listener.
     ///
-    /// [`start`](Self::start) binds the address itself, which leaves a caller
-    /// that asked for port 0 no way to learn which port it got, and any caller
-    /// no way to know the socket is accepting yet. Binding first answers both:
-    /// `listener.local_addr()` reports the real address, and the kernel queues
-    /// connections from the moment of the bind, so a client may connect before
-    /// this future is ever polled. That is what a test needs to skip the
-    /// "sleep and hope" step, and what lets a supervisor hand out port 0 and
-    /// report back the port the agent actually listens on.
-    #[cfg_attr(feature = "tracing", instrument(skip(self, listener), fields(
-        server.has_auth = self.authenticator.is_some()
-    )))]
-    pub async fn serve_on(&self, listener: tokio::net::TcpListener) -> Result<(), A2AError> {
-        #[cfg(feature = "tracing")]
-        info!(
-            "HTTP server listening on {}",
-            listener
-                .local_addr()
-                .map(|addr| addr.to_string())
-                .unwrap_or_else(|_| self.address.clone())
-        );
-
+    /// For a transport that serves the same routes over something other than
+    /// TCP — an iroh QUIC stream, an in-process service — so the card routes,
+    /// authentication middleware, open router and ConnectRPC fallback stay one
+    /// assembly instead of being copied by each caller.
+    ///
+    /// The returned router has the ConnectRPC service as its fallback; a caller
+    /// must not merge a second fallback onto it.
+    pub fn router(&self) -> Router {
         let processor = self.processor.clone();
         let agent_info = self.agent_info.clone();
 
@@ -172,7 +147,45 @@ where
         if let Some(open) = &self.open_router {
             app = app.merge(open.clone());
         }
+        app
+    }
 
+    /// Start the HTTP server on the configured address.
+    #[cfg_attr(feature = "tracing", instrument(skip(self), fields(
+        server.address = %self.address,
+        server.has_auth = self.authenticator.is_some()
+    )))]
+    pub async fn start(&self) -> Result<(), A2AError> {
+        let listener = tokio::net::TcpListener::bind(&self.address)
+            .await
+            .map_err(HttpServerError::Io)?;
+        self.serve_on(listener).await
+    }
+
+    /// Serve on a listener the caller has already bound.
+    ///
+    /// [`start`](Self::start) binds the address itself, which leaves a caller
+    /// that asked for port 0 no way to learn which port it got, and any caller
+    /// no way to know the socket is accepting yet. Binding first answers both:
+    /// `listener.local_addr()` reports the real address, and the kernel queues
+    /// connections from the moment of the bind, so a client may connect before
+    /// this future is ever polled. That is what a test needs to skip the
+    /// "sleep and hope" step, and what lets a supervisor hand out port 0 and
+    /// report back the port the agent actually listens on.
+    #[cfg_attr(feature = "tracing", instrument(skip(self, listener), fields(
+        server.has_auth = self.authenticator.is_some()
+    )))]
+    pub async fn serve_on(&self, listener: tokio::net::TcpListener) -> Result<(), A2AError> {
+        #[cfg(feature = "tracing")]
+        info!(
+            "HTTP server listening on {}",
+            listener
+                .local_addr()
+                .map(|addr| addr.to_string())
+                .unwrap_or_else(|_| self.address.clone())
+        );
+
+        let app = self.router();
         axum::serve(listener, app).await.map_err(|e| {
             #[cfg(feature = "tracing")]
             error!("Server error: {}", e);
