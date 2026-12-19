@@ -381,10 +381,9 @@ impl Authenticator for OAuth2Authenticator {
             // Nobody to ask: the token can only be matched against the static
             // list, and the id it reports is the one configured for it there.
             None => match Credential::matching(&self.valid_tokens, token) {
-                Some(credential) => AuthPrincipal::new(
-                    credential.principal_id().to_string(),
-                    "oauth2".to_string(),
-                ),
+                Some(credential) => {
+                    AuthPrincipal::new(credential.principal_id().to_string(), "oauth2".to_string())
+                }
                 None => {
                     return Err(A2AError::Internal(
                         "Invalid OAuth2 access token".to_string(),

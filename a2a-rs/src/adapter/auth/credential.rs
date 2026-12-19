@@ -101,9 +101,14 @@ impl Credential {
 /// is exactly what this type exists to keep out of places like logs.
 impl std::fmt::Debug for Credential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secret = if self.secret.is_empty() {
+            "<empty>"
+        } else {
+            "<redacted>"
+        };
         f.debug_struct("Credential")
             .field("principal_id", &self.principal_id)
-            .field("secret", &"<redacted>")
+            .field("secret", &secret)
             .finish()
     }
 }
