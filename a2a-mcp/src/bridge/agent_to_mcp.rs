@@ -1996,13 +1996,18 @@ mod tests {
 
     #[test]
     fn the_skill_id_rides_under_a_key_of_its_own() {
-        // A message with MCP_TOOL_CALL_METADATA_KEY is a tool call to
-        // McpToA2ABridge and would be run instead of reaching the agent inside.
-        assert_ne!(SKILL_ID_METADATA_KEY, crate::MCP_TOOL_CALL_METADATA_KEY);
-
+        // A key that is any of McpToA2ABridge's envelopes would route the
+        // message instead of handing it to the agent inside.
         let metadata = AgentToMcpBridge::skill_metadata("refund");
         let value = serde_json::to_value(&metadata).unwrap();
+        for envelope_key in [
+            crate::MCP_TOOL_CALL_METADATA_KEY,
+            crate::MCP_PROMPT_CALL_METADATA_KEY,
+            crate::MCP_RESOURCE_READ_METADATA_KEY,
+        ] {
+            assert_ne!(SKILL_ID_METADATA_KEY, envelope_key);
+            assert!(value.get(envelope_key).is_none());
+        }
         assert_eq!(value[SKILL_ID_METADATA_KEY], "refund");
-        assert!(value.get(crate::MCP_TOOL_CALL_METADATA_KEY).is_none());
     }
 }
