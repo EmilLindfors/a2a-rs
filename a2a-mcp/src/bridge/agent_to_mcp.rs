@@ -9,7 +9,7 @@ use crate::{
 };
 use a2a_rs::{
     adapter::transport::http::HttpClient,
-    domain::{AgentCard, Message, Part, Role, SendCompletion, Task, error::A2AError},
+    domain::{AgentCard, Message, Part, Role, SendCompletion, Task, TaskStateExt, error::A2AError},
     port::AsyncMessageHandler,
     port::client::Transport,
 };
@@ -47,6 +47,9 @@ use tracing::{debug, error, info};
 /// an authorization check.
 pub const SKILL_ID_METADATA_KEY: &str = "a2a_rs_skill_id";
 
+/// Makes a task's id from the id of the skill the call is for.
+type MakeTaskId = dyn Fn(&str) -> String + Send + Sync;
+
 /// Backend abstraction the bridge uses to reach the wrapped A2A agent.
 ///
 /// Implementations of this trait are responsible for invoking skill messages,
@@ -79,6 +82,12 @@ pub trait BridgeBackend: Send + Sync {
     /// Fetch the current state of a task by ID.
     ///
     /// Returns `Ok(Some(task))` if task retrieval is supported, or `Ok(None)` otherwise.
+    ///
+    /// `tasks/update` uses this to take up a task the bridge did not start,
+    /// such as one after a restart: it needs the task's state and its history
+    /// to find the skill that asked. A backend that cannot read tasks returns
+    /// `Ok(None)`, and the bridge then refuses the update. The in-process
+    /// [`HandlerBackend`] does not implement this method.
     async fn get_task(&self, _task_id: &str) -> std::result::Result<Option<Task>, A2AError> {
         Ok(None)
     }
@@ -237,6 +246,8 @@ where
 ///
 /// Every message sent to the agent names the skill the call is for in its
 /// metadata under [`SKILL_ID_METADATA_KEY`].
+///
+/// [`AgentToMcpBridge::with_task_ids`] makes the ids of the tasks calls start.
 #[derive(Clone)]
 pub struct AgentToMcpBridge {
     /// Backend used to dispatch tool calls to the wrapped agent
@@ -258,6 +269,9 @@ pub struct AgentToMcpBridge {
     /// names a task in flight on another skill is refused, so the entry does
     /// not change while the task is in flight.
     task_skills: Arc<Mutex<HashMap<String, String>>>,
+    /// Makes the id of the task a call starts, from the id of its skill.
+    /// `None` makes a random UUID.
+    task_ids: Option<Arc<MakeTaskId>>,
     /// How long a `tools/call` blocks before answering with a task id, for a
     /// client that declared the tasks extension. `None` never makes a task,
     /// so every call blocks to the end.
@@ -307,6 +321,11 @@ impl AgentToMcpBridge {
     /// through [`AsyncMessageHandler::process_message`]. The namespace defaults
     /// to [`AgentCard::name`]; override with [`Self::with_handler_and_namespace`].
     ///
+    /// The handler backend cannot read tasks, so a bridge built this way cannot
+    /// take up a task it did not start, such as one after a restart; use
+    /// [`Self::from_backend`] with a backend whose
+    /// [`BridgeBackend::get_task`] returns the task for that.
+    ///
     /// # Arguments
     ///
     /// * `handler` - The A2A message handler to dispatch tool calls to
@@ -340,6 +359,11 @@ impl AgentToMcpBridge {
     }
 
     /// Create a new in-process bridge that supports streaming updates.
+    ///
+    /// Like [`Self::with_handler`], the handler backend cannot read tasks, so
+    /// a task it did not start cannot be taken up after a restart; use
+    /// [`Self::from_backend`] with a backend whose
+    /// [`BridgeBackend::get_task`] returns the task for that.
     pub fn with_handler_and_streaming<H, S>(
         handler: H,
         streaming_handler: S,
@@ -409,6 +433,7 @@ impl AgentToMcpBridge {
             namespace,
             tasks_cache: Arc::new(Mutex::new(HashMap::new())),
             task_skills: Arc::new(Mutex::new(HashMap::new())),
+            task_ids: None,
             task_grace: Some(DEFAULT_TASK_GRACE),
             mcp_server_name: None,
             mcp_server_version: None,
@@ -421,6 +446,43 @@ impl AgentToMcpBridge {
         self.mcp_server_name = name;
         self.mcp_server_version = version;
         self
+    }
+
+    /// Make the id of each task a call starts with `make`, which is given the
+    /// id of the skill the call is for. Without it an id is a random UUID.
+    ///
+    /// The client, the backend and every later request about the task use the
+    /// id `make` returns. `tasks/get`, `tasks/cancel`, `tasks/update` and
+    /// `resources/read` carry a task's id and nothing else about it, so a host
+    /// in front of several agents can put in the id which of them has the
+    /// task.
+    ///
+    /// Each id must be new and non-empty, and hard to guess where the id
+    /// alone lets a caller read or answer the task. A blank id from `make`
+    /// is replaced by a random UUID. A client can still name an id of its own
+    /// in `task_id`, which `make` does not see: the backend decides whether
+    /// to take it.
+    pub fn with_task_ids(mut self, make: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        self.task_ids = Some(Arc::new(make));
+        self
+    }
+
+    /// The id of the task a call to `skill_id` is for: the one the client
+    /// names, or a new one.
+    fn task_id_for(&self, skill_id: &str, named: Option<&serde_json::Value>) -> String {
+        if let Some(id) = Self::named(named) {
+            return id;
+        }
+        if let Some(make) = &self.task_ids {
+            let id = make(skill_id);
+            if !id.trim().is_empty() {
+                return id;
+            }
+            debug!(
+                "The task-id hook returned an empty id for skill '{skill_id}'; using a random UUID"
+            );
+        }
+        uuid::Uuid::new_v4().to_string()
     }
 
     /// How long a `tools/call` waits before answering with a task id instead
@@ -655,8 +717,13 @@ impl AgentToMcpBridge {
     fn named(value: Option<&serde_json::Value>) -> Option<String> {
         value
             .and_then(|v| v.as_str())
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.trim().is_empty())
             .map(str::to_string)
+    }
+
+    /// The refusal for a task that is not waiting for the caller's answer.
+    fn task_not_waiting(task_id: &str) -> McpError {
+        McpError::invalid_params(format!("Task {task_id} is not waiting for input"), None)
     }
 
     /// The refusal for a call that names a task id held for another skill.
@@ -665,6 +732,56 @@ impl AgentToMcpBridge {
             format!("Task {task_id} belongs to skill '{held}', not '{skill_id}'"),
             None,
         )
+    }
+
+    /// The skill of a task that waits for input and that this bridge did not
+    /// start: one from before a restart, or from another session. It is read
+    /// from the task the backend returns, whose messages carry it, and the
+    /// task is then this bridge's as one it started is.
+    ///
+    /// Whether the caller may answer the task is the backend's to say, by not
+    /// returning it.
+    async fn take_up(&self, task_id: &str) -> std::result::Result<String, McpError> {
+        let not_waiting = || Self::task_not_waiting(task_id);
+        let task = match self.backend.get_task(task_id).await {
+            Ok(Some(task)) => task,
+            Ok(None) => return Err(not_waiting()),
+            Err(A2AError::TaskNotFound(_) | A2AError::ContextAccessDenied { .. }) => {
+                return Err(not_waiting());
+            }
+            Err(e) => {
+                debug!("Task {task_id} could not be read to answer it: {e}");
+                return Err(McpError::internal_error(
+                    format!("Failed to read task {task_id}: {e}"),
+                    None,
+                ));
+            }
+        };
+        if !task.status.state.is_interrupted() {
+            return Err(not_waiting());
+        }
+        let skill_id = task
+            .history
+            .iter()
+            .rev()
+            .find_map(Self::skill_id_of)
+            .filter(|id| self.agent_card.skills.iter().any(|skill| &skill.id == id))
+            .ok_or_else(not_waiting)?;
+        self.tasks_cache
+            .lock()
+            .await
+            .insert(task_id.to_string(), task);
+        self.task_skills
+            .lock()
+            .await
+            .insert(task_id.to_string(), skill_id.clone());
+        Ok(skill_id)
+    }
+
+    /// The skill `message` is for, when a bridge sent it.
+    fn skill_id_of(message: &Message) -> Option<String> {
+        let metadata = serde_json::to_value(message.metadata.as_option()?).ok()?;
+        Self::named(metadata.get(SKILL_ID_METADATA_KEY))
     }
 
     /// The metadata every message this bridge sends to the agent carries: the
@@ -1440,10 +1557,7 @@ impl ServerHandler for AgentToMcpBridge {
 
             let mut arguments = params.arguments.unwrap_or_default();
 
-            let task_id = arguments
-                .remove(TASK_ID_PROPERTY)
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let task_id = self.task_id_for(&skill_id, arguments.remove(TASK_ID_PROPERTY).as_ref());
             let context_id = Self::named(arguments.remove(CONTEXT_ID_PROPERTY).as_ref());
 
             // A typed skill gets its arguments as they came, in one data part;
@@ -1557,13 +1671,13 @@ impl ServerHandler for AgentToMcpBridge {
                 ));
             }
 
-            let task_id = request
-                .arguments
-                .as_ref()
-                .and_then(|args| args.get("task_id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let task_id = self.task_id_for(
+                &skill_id,
+                request
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args.get(TASK_ID_PROPERTY)),
+            );
             let context_id = Self::named(
                 request
                     .arguments
@@ -1822,18 +1936,22 @@ impl ServerHandler for AgentToMcpBridge {
         async move {
             info!("MCP client updating task: {}", request.task_id);
 
-            let skill_id = self
-                .task_skills
-                .lock()
-                .await
-                .get(&request.task_id)
-                .cloned()
-                .ok_or_else(|| {
-                    McpError::invalid_params(
-                        format!("Task {} is not waiting for input", request.task_id),
-                        None,
-                    )
-                })?;
+            let held = self.task_skills.lock().await.get(&request.task_id).cloned();
+            let skill_id = match held {
+                Some(skill_id) => {
+                    let waiting = self
+                        .tasks_cache
+                        .lock()
+                        .await
+                        .get(&request.task_id)
+                        .is_some_and(|task| task.status.state.is_interrupted());
+                    if !waiting {
+                        return Err(Self::task_not_waiting(&request.task_id));
+                    }
+                    skill_id
+                }
+                None => self.take_up(&request.task_id).await?,
+            };
 
             match Self::answer_from(&request.input_responses) {
                 Some(answer) => {
@@ -1907,6 +2025,7 @@ impl ServerHandler for AgentToMcpBridge {
                 .lock()
                 .await
                 .insert(a2a_task.id.clone(), a2a_task);
+            self.task_skills.lock().await.remove(&request.task_id);
             Ok(())
         }
     }

@@ -162,6 +162,31 @@ fn skill_id_of(message: &a2a_rs::domain::Message) -> Option<String> {
 }
 ```
 
+A question is also answered by a bridge that did not start its task, such as
+one after a restart, when its backend implements `get_task`. The bridge asks
+the backend for the task and reads the skill from the task's messages. A
+backend that should not let a caller answer a task returns `None` for it (or
+`TaskNotFound`). The in-process backends behind `with_handler` and
+`with_handler_and_streaming` do not implement `get_task`, so a new bridge over
+one of them cannot read a task it did not start; use `from_backend` with a
+backend that can, or an HTTP agent.
+
+## Ids that say where a task is
+
+`tasks/get`, `tasks/cancel`, `tasks/update` and `resources/read` carry a task's
+id and nothing else. A host that serves several agents behind one bridge has to
+find the agent from the id. `with_task_ids` makes the id of each task a call
+starts, from the id of the skill:
+
+```rust,ignore
+let bridge = AgentToMcpBridge::from_backend(backend, card, namespace)
+    .with_task_ids(|skill_id| format!("{skill_id}.{}", uuid::Uuid::new_v4()));
+```
+
+Without it an id is a random UUID. A client can still name an id of its own in
+`task_id`, and the backend decides whether to take it. An id is new and
+non-empty; an empty or whitespace-only `task_id` names no task.
+
 ## A conversation is a handle
 
 MCP 2026-07-28 has no session, so a conversation is carried by the client.

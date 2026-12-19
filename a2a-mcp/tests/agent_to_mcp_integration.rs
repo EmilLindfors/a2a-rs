@@ -2274,3 +2274,394 @@ async fn a_task_id_in_flight_cannot_move_to_another_skill() {
     drop(mcp_client);
     let _ = bridge_task.await;
 }
+
+/// A backend whose tasks outlive the bridge, as an agent behind A2A keeps
+/// its own. A new task stops to ask, and the next message on it finishes it.
+#[derive(Clone, Default)]
+struct KeptBackend {
+    tasks: Arc<Mutex<std::collections::HashMap<String, Task>>>,
+}
+
+#[async_trait]
+impl a2a_mcp::bridge::agent_to_mcp::BridgeBackend for KeptBackend {
+    async fn invoke(
+        &self,
+        task_id: &str,
+        message: &Message,
+        context_id: Option<&str>,
+    ) -> Result<Task, A2AError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let said = |text: &str| {
+            Message::builder()
+                .role(Role::Agent)
+                .parts(vec![Part::text(text.to_string())])
+                .message_id(uuid::Uuid::new_v4().to_string())
+                .build()
+        };
+        let asked = tasks.contains_key(task_id);
+        let task = tasks.entry(task_id.to_string()).or_insert_with(|| {
+            Task::builder()
+                .id(task_id.to_string())
+                .context_id(context_id.unwrap_or("kept-context").to_string())
+                .status(TaskStatus::new(
+                    TaskState::InputRequired,
+                    Some(said("Really?")),
+                ))
+                .build()
+        });
+        let mut message = message.clone();
+        message.context_id = context_id.unwrap_or_default().to_string();
+        task.history.push(message);
+        if asked {
+            task.history.push(said("done"));
+            task.status = buffa::MessageField::some(TaskStatus::new(TaskState::Completed, None));
+        }
+        Ok(task.clone())
+    }
+
+    async fn get_task(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+        Ok(self.tasks.lock().unwrap().get(task_id).cloned())
+    }
+
+    async fn cancel_task(&self, task_id: &str) -> Result<Task, A2AError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = tasks
+            .get_mut(task_id)
+            .ok_or_else(|| A2AError::TaskNotFound(task_id.to_string()))?;
+        task.status = buffa::MessageField::some(TaskStatus::new(TaskState::Canceled, None));
+        Ok(task.clone())
+    }
+}
+
+/// A client that declared the tasks extension, over `bridge`.
+async fn tasks_client(
+    bridge: AgentToMcpBridge,
+) -> rmcp::service::RunningService<rmcp::RoleClient, TaskWatchingClient> {
+    let (server_io, client_io) = tokio::io::duplex(8192);
+    tokio::spawn(async move {
+        let running = bridge.serve(server_io).await?;
+        running.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = TaskWatchingClient {
+        info: ClientConfig::new(
+            ClientCapabilities::builder().enable_tasks().build(),
+            Implementation::new("tasks-client", "1.0.0"),
+        ),
+        ..Default::default()
+    };
+    client.serve(client_io).await.unwrap()
+}
+
+fn desk_call(tool: &'static str, arguments: serde_json::Value) -> CallToolRequestParams {
+    CallToolRequestParams::new(tool).with_arguments(arguments.as_object().cloned().unwrap())
+}
+
+fn an_answer() -> InputResponses {
+    let mut answers = InputResponses::new();
+    answers.insert(
+        "input".to_string(),
+        serde_json::json!({ "action": "accept", "content": { "answer": "yes" } }),
+    );
+    answers
+}
+
+/// A host that routes a task by its id makes the ids itself. The client is
+/// told the id that was made, the agent is asked under it, and an id the
+/// client names is the client's.
+#[tokio::test]
+async fn a_bridge_makes_task_ids_as_it_is_told_to() {
+    let kept = KeptBackend::default();
+    let made = Arc::new(AtomicUsize::new(0));
+    let bridge =
+        AgentToMcpBridge::from_backend(Arc::new(kept.clone()), desk_card(), "desk".to_string())
+            .with_task_ids(move |skill| format!("{skill}-{}", made.fetch_add(1, Ordering::SeqCst)));
+    let client = tasks_client(bridge).await;
+
+    for (tool, arguments, id) in [
+        ("desk_refund", serde_json::json!({ "order": 7 }), "refund-0"),
+        // A model fills an optional string with "", which names nothing.
+        (
+            "desk_cancel",
+            serde_json::json!({ "message": "order 7", "task_id": "" }),
+            "cancel-1",
+        ),
+        (
+            "desk_cancel",
+            serde_json::json!({ "message": "order 7", "task_id": "mine" }),
+            "mine",
+        ),
+    ] {
+        let response = client
+            .peer()
+            .call_tool_once(desk_call(tool, arguments))
+            .await
+            .unwrap();
+        let CallToolResponse::Task(task) = response else {
+            panic!("a call that stopped to ask is a task: {response:?}");
+        };
+        assert_eq!(task.task.task_id, id);
+        assert!(kept.tasks.lock().unwrap().contains_key(id), "{id}");
+    }
+
+    client
+        .peer()
+        .get_prompt(
+            GetPromptRequestParams::new("desk_cancel").with_arguments(
+                serde_json::json!({ "message": "order 7", "task_id": "" })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("a prompt that stopped to ask answers with its question");
+    assert!(kept.tasks.lock().unwrap().contains_key("cancel-2"));
+}
+
+/// The skill a task is for is on its messages, so a bridge that did not start
+/// it, such as one after a restart, can still send the answer.
+#[tokio::test]
+async fn a_question_asked_before_a_restart_is_answered_after_it() {
+    let kept = KeptBackend::default();
+    let bridge =
+        || AgentToMcpBridge::from_backend(Arc::new(kept.clone()), desk_card(), "desk".to_string());
+
+    let before = tasks_client(bridge()).await;
+    before
+        .peer()
+        .call_tool_once(desk_call(
+            "desk_refund",
+            serde_json::json!({ "order": 7, "task_id": "kept-1" }),
+        ))
+        .await
+        .unwrap();
+    drop(before);
+
+    let after = tasks_client(bridge()).await;
+    after
+        .peer()
+        .update_task(UpdateTaskParams::new("kept-1", an_answer()))
+        .await
+        .expect("the answer is taken");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while kept.tasks.lock().unwrap()["kept-1"].status.state != TaskState::Completed {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the answer finishes the task");
+    let history = kept.tasks.lock().unwrap()["kept-1"].history.clone();
+    assert_eq!(skill_id_of(&history[1]).as_deref(), Some("refund"));
+    assert_eq!(
+        history[1].context_id, "kept-context",
+        "the answer goes on in the conversation the question was asked in"
+    );
+
+    // Not waiting any more, waiting for a skill this card does not have, and
+    // a task whose messages name none.
+    {
+        let mut tasks = kept.tasks.lock().unwrap();
+        let mut stranger = tasks["kept-1"].clone();
+        stranger.status =
+            buffa::MessageField::some(TaskStatus::new(TaskState::InputRequired, None));
+        for message in &mut stranger.history {
+            message.metadata = serde_json::from_value(
+                serde_json::json!({ SKILL_ID_METADATA_KEY: "a-skill-of-another-card" }),
+            )
+            .map(buffa::MessageField::some)
+            .unwrap();
+        }
+        let mut unnamed = stranger.clone();
+        for message in &mut unnamed.history {
+            message.metadata = Default::default();
+        }
+        tasks.insert("stranger".to_string(), stranger);
+        tasks.insert("unnamed".to_string(), unnamed);
+    }
+    for id in ["kept-1", "stranger", "unnamed", "no-such-task"] {
+        let fresh = tasks_client(bridge()).await;
+        let refused = fresh
+            .peer()
+            .update_task(UpdateTaskParams::new(id, an_answer()))
+            .await
+            .expect_err(id);
+        assert!(
+            refused.to_string().contains("is not waiting for input"),
+            "{id}: {refused}"
+        );
+    }
+}
+
+/// `tasks/get` shows a task in `AuthRequired` as waiting for input, so a
+/// bridge that did not start it takes it up too.
+#[tokio::test]
+async fn a_task_waiting_for_auth_is_taken_up_after_a_restart() {
+    let kept = KeptBackend::default();
+    let bridge =
+        || AgentToMcpBridge::from_backend(Arc::new(kept.clone()), desk_card(), "desk".to_string());
+    let before = tasks_client(bridge()).await;
+    before
+        .peer()
+        .call_tool_once(desk_call(
+            "desk_refund",
+            serde_json::json!({ "order": 7, "task_id": "auth-restart-1" }),
+        ))
+        .await
+        .unwrap();
+    drop(before);
+    kept.tasks
+        .lock()
+        .unwrap()
+        .get_mut("auth-restart-1")
+        .unwrap()
+        .status = buffa::MessageField::some(TaskStatus::new(TaskState::AuthRequired, None));
+
+    let after = tasks_client(bridge()).await;
+    let shown = after
+        .peer()
+        .get_task(GetTaskParams::new("auth-restart-1"))
+        .await
+        .unwrap();
+    assert_eq!(shown.task.status(), rmcp::model::TaskStatus::InputRequired);
+    after
+        .peer()
+        .update_task(UpdateTaskParams::new("auth-restart-1", an_answer()))
+        .await
+        .expect("a task waiting for auth is answered like one waiting for input");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while kept.tasks.lock().unwrap()["auth-restart-1"].status.state != TaskState::Completed {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the answer finishes the task");
+}
+
+/// A backend that cannot be reached is a server failure, not a task in the
+/// wrong state.
+#[derive(Clone)]
+struct ReadFailingBackend;
+
+#[async_trait]
+impl a2a_mcp::bridge::agent_to_mcp::BridgeBackend for ReadFailingBackend {
+    async fn invoke(
+        &self,
+        _task_id: &str,
+        _message: &Message,
+        _context_id: Option<&str>,
+    ) -> Result<Task, A2AError> {
+        Err(A2AError::Internal("not used".to_string()))
+    }
+
+    async fn get_task(&self, _task_id: &str) -> Result<Option<Task>, A2AError> {
+        Err(A2AError::Internal("connection refused".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn a_backend_read_failure_is_not_reported_as_not_waiting() {
+    let bridge = AgentToMcpBridge::from_backend(
+        Arc::new(ReadFailingBackend),
+        desk_card(),
+        "desk".to_string(),
+    );
+    let client = tasks_client(bridge).await;
+    let refused = client
+        .peer()
+        .update_task(UpdateTaskParams::new("some-task", an_answer()))
+        .await
+        .expect_err("the backend cannot be read");
+    let reason = refused.to_string();
+    assert!(
+        !reason.contains("is not waiting for input"),
+        "a failed read must not read as the task's state: {reason}"
+    );
+    assert!(reason.contains("connection refused"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_whitespace_task_id_names_no_task() {
+    let kept = KeptBackend::default();
+    let made = Arc::new(AtomicUsize::new(0));
+    let bridge =
+        AgentToMcpBridge::from_backend(Arc::new(kept.clone()), desk_card(), "desk".to_string())
+            .with_task_ids(move |skill| format!("{skill}-{}", made.fetch_add(1, Ordering::SeqCst)));
+    let client = tasks_client(bridge).await;
+    let response = client
+        .peer()
+        .call_tool_once(desk_call(
+            "desk_cancel",
+            serde_json::json!({ "message": "order 7", "task_id": "   " }),
+        ))
+        .await
+        .unwrap();
+    let CallToolResponse::Task(task) = response else {
+        panic!("a call that stopped to ask is a task: {response:?}");
+    };
+    assert_eq!(task.task.task_id, "cancel-0");
+    assert!(kept.tasks.lock().unwrap().contains_key("cancel-0"));
+}
+
+#[tokio::test]
+async fn a_blank_id_from_the_hook_is_replaced() {
+    let kept = KeptBackend::default();
+    let bridge =
+        AgentToMcpBridge::from_backend(Arc::new(kept.clone()), desk_card(), "desk".to_string())
+            .with_task_ids(|_| "   ".to_string());
+    let client = tasks_client(bridge).await;
+    let response = client
+        .peer()
+        .call_tool_once(desk_call(
+            "desk_cancel",
+            serde_json::json!({ "message": "order 7" }),
+        ))
+        .await
+        .unwrap();
+    let CallToolResponse::Task(task) = response else {
+        panic!("a call that stopped to ask is a task: {response:?}");
+    };
+    assert!(
+        !task.task.task_id.trim().is_empty(),
+        "the hook's blank id was used: {:?}",
+        task.task.task_id
+    );
+}
+
+#[tokio::test]
+async fn a_canceled_task_is_not_answered_on_the_same_bridge() {
+    let kept = KeptBackend::default();
+    let bridge =
+        AgentToMcpBridge::from_backend(Arc::new(kept.clone()), desk_card(), "desk".to_string());
+    let client = tasks_client(bridge).await;
+    let response = client
+        .peer()
+        .call_tool_once(desk_call(
+            "desk_cancel",
+            serde_json::json!({ "message": "order 7", "task_id": "cancel-me" }),
+        ))
+        .await
+        .unwrap();
+    let CallToolResponse::Task(_) = response else {
+        panic!("a call that stopped to ask is a task: {response:?}");
+    };
+    client
+        .peer()
+        .cancel_task(CancelTaskParams::new("cancel-me"))
+        .await
+        .expect("cancel is acknowledged");
+    let refused = client
+        .peer()
+        .update_task(UpdateTaskParams::new("cancel-me", an_answer()))
+        .await
+        .expect_err("a canceled task cannot be answered");
+    assert!(
+        refused.to_string().contains("is not waiting for input"),
+        "{refused}"
+    );
+    assert_eq!(
+        kept.tasks.lock().unwrap()["cancel-me"].status.state,
+        TaskState::Canceled,
+        "the answer did not resume the task"
+    );
+}
