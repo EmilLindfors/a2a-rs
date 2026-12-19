@@ -2085,6 +2085,24 @@ mod tests {
         assert!(McpToA2ABridge::<NoOpHandler>::extract_tool_call(&normal_message).is_none());
     }
 
+    /// A skill id on a message is not an MCP tool call: the bridge forwards
+    /// the message, metadata included, to the inner handler.
+    #[test]
+    fn a_message_naming_its_skill_is_not_a_tool_call() {
+        let metadata = serde_json::from_value::<::buffa_types::google::protobuf::Struct>(
+            serde_json::json!({ crate::SKILL_ID_METADATA_KEY: "refund" }),
+        )
+        .expect("valid Struct");
+        let message = Message::builder()
+            .role(Role::User)
+            .parts(vec![Part::text("order 7".to_string())])
+            .metadata(metadata)
+            .message_id("test".to_string())
+            .build();
+
+        assert!(McpToA2ABridge::<NoOpHandler>::extract_tool_call(&message).is_none());
+    }
+
     #[test]
     fn test_extract_tool_call_legacy_text_prefix_no_longer_routes() {
         // The pre-typed convention used a `TOOL_CALL: name` text part.

@@ -151,7 +151,7 @@ pub use bridge::mcp_to_a2a::{
     attach_resource_read, attach_tool_call, create_prompt_call_message,
     create_resource_read_message, create_tool_call_message,
 };
-pub use bridge::{AgentToMcpBridge, McpToA2ABridge};
+pub use bridge::{AgentToMcpBridge, McpToA2ABridge, SKILL_ID_METADATA_KEY};
 pub use converters::{
     MessageConverter, SKILL_SCHEMA_EXTENSION_URI, SkillSchema, SkillSchemas, SkillToolConverter,
     TaskResultConverter,

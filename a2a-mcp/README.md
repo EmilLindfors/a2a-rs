@@ -122,6 +122,41 @@ Tool names are `{namespace}_{skill id}`, where the namespace is the agent's
 does not start with a letter. Gemini caps a function name at 64 characters;
 a long name is shortened with `AgentToMcpBridge::with_namespace`.
 
+## Which skill a call is for
+
+A card with several skills serves several MCP tools. The message alone does
+not always say which one was called, so `AgentToMcpBridge` puts the skill's id
+from the card in every A2A message it sends to the agent, under
+`Message.metadata[SKILL_ID_METADATA_KEY]` (`"a2a_rs_skill_id"`) as a JSON
+string:
+
+```json
+{ "a2a_rs_skill_id": "refund" }
+```
+
+This covers a `tools/call`, a `prompts/get`, and the answer to a question a
+task stopped on — from an elicitation and from `tasks/update` — so the answer
+carries the id of the call that asked it. Because it rides in `Message`
+metadata it reaches an agent over HTTP as well as in-process.
+
+The key is its own, not `MCP_TOOL_CALL_METADATA_KEY`: a message carrying that
+key is an MCP tool call to `McpToA2ABridge`, which would run it instead of
+handing it to the agent inside. An agent handler reads the id from the
+incoming message's metadata:
+
+```rust
+use a2a_mcp::SKILL_ID_METADATA_KEY;
+
+fn skill_id_of(message: &a2a_rs::domain::Message) -> Option<String> {
+    let metadata = message.metadata.as_option()?;
+    let metadata = serde_json::to_value(metadata).ok()?;
+    metadata
+        .get(SKILL_ID_METADATA_KEY)?
+        .as_str()
+        .map(str::to_string)
+}
+```
+
 ## A conversation is a handle
 
 MCP 2026-07-28 has no session, so a conversation is carried by the client.
