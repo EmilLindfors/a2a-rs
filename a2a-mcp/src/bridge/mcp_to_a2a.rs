@@ -2085,6 +2085,35 @@ mod tests {
         assert!(McpToA2ABridge::<NoOpHandler>::extract_tool_call(&normal_message).is_none());
     }
 
+    /// A skill id on a message is not an MCP tool, prompt or resource call:
+    /// its key differs from every envelope key and none of them matches, so
+    /// the bridge forwards the message, metadata included, to the inner
+    /// handler.
+    #[test]
+    fn a_message_naming_its_skill_is_not_an_mcp_call() {
+        let metadata = serde_json::from_value::<::buffa_types::google::protobuf::Struct>(
+            serde_json::json!({ crate::SKILL_ID_METADATA_KEY: "refund" }),
+        )
+        .expect("valid Struct");
+        let message = Message::builder()
+            .role(Role::User)
+            .parts(vec![Part::text("order 7".to_string())])
+            .metadata(metadata)
+            .message_id("test".to_string())
+            .build();
+
+        for envelope_key in [
+            MCP_TOOL_CALL_METADATA_KEY,
+            MCP_PROMPT_CALL_METADATA_KEY,
+            MCP_RESOURCE_READ_METADATA_KEY,
+        ] {
+            assert_ne!(crate::SKILL_ID_METADATA_KEY, envelope_key);
+        }
+        assert!(McpToA2ABridge::<NoOpHandler>::extract_tool_call(&message).is_none());
+        assert!(McpToA2ABridge::<NoOpHandler>::extract_prompt_call(&message).is_none());
+        assert!(McpToA2ABridge::<NoOpHandler>::extract_resource_read(&message).is_none());
+    }
+
     #[test]
     fn test_extract_tool_call_legacy_text_prefix_no_longer_routes() {
         // The pre-typed convention used a `TOOL_CALL: name` text part.

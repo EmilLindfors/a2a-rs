@@ -22,6 +22,31 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info};
 
+/// Metadata key under which [`AgentToMcpBridge`] records the id of the skill
+/// a call is for.
+///
+/// Every message the bridge sends to the agent — a `tools/call`, a
+/// `prompts/get`, and the answer to a question a task stopped on, whether the
+/// answer came from an elicitation or from `tasks/update` — carries the skill's
+/// id from the agent's card in [`Message::metadata`] at this key, as a JSON
+/// string. An agent whose card serves several skills reads it to tell which of
+/// them was called when the message itself does not say.
+///
+/// It is a key of its own rather than
+/// [`MCP_TOOL_CALL_METADATA_KEY`](crate::MCP_TOOL_CALL_METADATA_KEY): a message
+/// carrying that key is an MCP tool call to
+/// [`McpToA2ABridge`](crate::McpToA2ABridge), which would run it instead of
+/// handing it to the agent's handler.
+///
+/// The key rides in [`Message::metadata`], so it reaches the agent through
+/// every [`BridgeBackend`], the HTTP one included.
+///
+/// Message metadata is set by the sender and is not authenticated: an agent
+/// reachable directly over A2A can be sent any value under this key. Treat
+/// the id as advisory — which tool the bridge handled the call for — not as
+/// an authorization check.
+pub const SKILL_ID_METADATA_KEY: &str = "a2a_rs_skill_id";
+
 /// Backend abstraction the bridge uses to reach the wrapped A2A agent.
 ///
 /// Implementations of this trait are responsible for invoking skill messages,
@@ -209,6 +234,9 @@ where
 ///   [`AsyncMessageHandler`] directly and calls it without going through the
 ///   network. Use this when the bridge and the agent live in the same process
 ///   to avoid a loopback HTTP server.
+///
+/// Every message sent to the agent names the skill the call is for in its
+/// metadata under [`SKILL_ID_METADATA_KEY`].
 #[derive(Clone)]
 pub struct AgentToMcpBridge {
     /// Backend used to dispatch tool calls to the wrapped agent
@@ -226,7 +254,9 @@ pub struct AgentToMcpBridge {
     /// Cache of tasks processed by this bridge (useful for in-process backends)
     tasks_cache: Arc<Mutex<HashMap<String, Task>>>,
     /// The skill each task in flight belongs to, so `tasks/update` can send
-    /// the next message on it. Dropped when the task settles.
+    /// the next message on it. Dropped when the task settles. A call that
+    /// names a task in flight on another skill is refused, so the entry does
+    /// not change while the task is in flight.
     task_skills: Arc<Mutex<HashMap<String, String>>>,
     /// How long a `tools/call` blocks before answering with a task id, for a
     /// client that declared the tasks extension. `None` never makes a task,
@@ -629,6 +659,28 @@ impl AgentToMcpBridge {
             .map(str::to_string)
     }
 
+    /// The refusal for a call that names a task id held for another skill.
+    fn task_held_by(task_id: &str, held: &str, skill_id: &str) -> McpError {
+        McpError::invalid_params(
+            format!("Task {task_id} belongs to skill '{held}', not '{skill_id}'"),
+            None,
+        )
+    }
+
+    /// The metadata every message this bridge sends to the agent carries: the
+    /// skill the call is for, under [`SKILL_ID_METADATA_KEY`].
+    fn skill_metadata(skill_id: &str) -> ::buffa_types::google::protobuf::Struct {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            SKILL_ID_METADATA_KEY.to_string(),
+            serde_json::Value::String(skill_id.to_string()),
+        );
+        serde_json::from_value::<::buffa_types::google::protobuf::Struct>(
+            serde_json::Value::Object(map),
+        )
+        .expect("a string value is a valid Struct")
+    }
+
     /// The text of a task's status message, if it has one with any.
     fn status_text(task: &a2a_rs::domain::Task) -> Option<String> {
         task.status
@@ -822,10 +874,11 @@ impl AgentToMcpBridge {
             parts.len()
         );
 
-        // Create an A2A message
+        // Create an A2A message, naming the skill this call is for.
         let message = Message::builder()
             .role(Role::User)
             .parts(parts)
+            .metadata(Self::skill_metadata(skill_id))
             .message_id(uuid::Uuid::new_v4().to_string())
             .build();
 
@@ -866,7 +919,7 @@ impl AgentToMcpBridge {
 
                             if task.status.state == a2a_rs::domain::TaskState::InputRequired
                                 && !self
-                                    .answer_input_required(&mut task, task_id, &drive)
+                                    .answer_input_required(&mut task, skill_id, task_id, &drive)
                                     .await?
                             {
                                 break;
@@ -887,7 +940,7 @@ impl AgentToMcpBridge {
 
                             if task.status.state == a2a_rs::domain::TaskState::InputRequired
                                 && !self
-                                    .answer_input_required(&mut task, task_id, &drive)
+                                    .answer_input_required(&mut task, skill_id, task_id, &drive)
                                     .await?
                             {
                                 break;
@@ -951,7 +1004,7 @@ impl AgentToMcpBridge {
 
                         if task.status.state == a2a_rs::domain::TaskState::InputRequired
                             && !self
-                                .answer_input_required(&mut task, task_id, &drive)
+                                .answer_input_required(&mut task, skill_id, task_id, &drive)
                                 .await?
                         {
                             break;
@@ -1004,6 +1057,7 @@ impl AgentToMcpBridge {
     async fn answer_input_required(
         &self,
         task: &mut Task,
+        skill_id: &str,
         task_id: &str,
         drive: &Drive,
     ) -> Result<bool> {
@@ -1018,6 +1072,7 @@ impl AgentToMcpBridge {
         let reply_msg = Message::builder()
             .role(Role::User)
             .parts(vec![Part::text(response_text)])
+            .metadata(Self::skill_metadata(skill_id))
             .message_id(uuid::Uuid::new_v4().to_string())
             .build();
 
@@ -1069,6 +1124,14 @@ impl AgentToMcpBridge {
         let grace = match (self.task_grace, ctx.client_capabilities()) {
             (Some(grace), Some(caps)) if caps.supports_tasks() => grace,
             _ => {
+                {
+                    let task_skills = self.task_skills.lock().await;
+                    if let Some(held) = task_skills.get(&task_id)
+                        && held != &skill_id
+                    {
+                        return Err(Self::task_held_by(&task_id, held, &skill_id));
+                    }
+                }
                 return match self
                     .call_skill(
                         &skill_id,
@@ -1086,11 +1149,18 @@ impl AgentToMcpBridge {
         };
 
         // Which skill this task belongs to, so `tasks/update` can send the
-        // next message on it without the client naming the skill again.
-        self.task_skills
-            .lock()
-            .await
-            .insert(task_id.clone(), skill_id.clone());
+        // next message on it without the client naming the skill again. A
+        // task in flight keeps the skill it started on: taking it over from
+        // another tool would change the skill its answer carries.
+        {
+            let mut task_skills = self.task_skills.lock().await;
+            if let Some(held) = task_skills.get(&task_id)
+                && held != &skill_id
+            {
+                return Err(Self::task_held_by(&task_id, held, &skill_id));
+            }
+            task_skills.insert(task_id.clone(), skill_id.clone());
+        }
 
         // `tasks/get` has to answer for this id from the moment the client is
         // told it, and the agent has not replied yet — a slow agent is the
@@ -1922,5 +1992,22 @@ mod tests {
             AgentToMcpBridge::with_namespace(client, agent_card, "internal-alias".to_string());
 
         assert_eq!(bridge.tools[0].name.as_ref(), "internal_alias_do_thing");
+    }
+
+    #[test]
+    fn the_skill_id_rides_under_a_key_of_its_own() {
+        // A key that is any of McpToA2ABridge's envelopes would route the
+        // message instead of handing it to the agent inside.
+        let metadata = AgentToMcpBridge::skill_metadata("refund");
+        let value = serde_json::to_value(&metadata).unwrap();
+        for envelope_key in [
+            crate::MCP_TOOL_CALL_METADATA_KEY,
+            crate::MCP_PROMPT_CALL_METADATA_KEY,
+            crate::MCP_RESOURCE_READ_METADATA_KEY,
+        ] {
+            assert_ne!(SKILL_ID_METADATA_KEY, envelope_key);
+            assert!(value.get(envelope_key).is_none());
+        }
+        assert_eq!(value[SKILL_ID_METADATA_KEY], "refund");
     }
 }
