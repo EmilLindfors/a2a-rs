@@ -39,6 +39,7 @@ async fn introspect(Form(request): Form<IntrospectRequest>) -> Json<serde_json::
         "grouped" => serde_json::json!({
             "active": true,
             "sub": "user-7",
+            "username": "kari",
             "scope": "a2a:read",
             "exp": 4_102_444_800i64,
             "groups": ["editors", "readers"],
@@ -115,7 +116,7 @@ async fn other_members_reach_the_principal_as_json() {
     );
     assert_eq!(attribute("scope"), Some("a2a:read"));
     assert_eq!(attribute("exp"), Some("4102444800"));
-    for read in ["active", "sub"] {
+    for read in ["active", "sub", "username"] {
         assert!(!principal.attributes.contains_key(read), "{read}");
     }
 }

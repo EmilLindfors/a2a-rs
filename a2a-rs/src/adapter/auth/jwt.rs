@@ -33,6 +33,11 @@ pub struct Claims {
 }
 
 /// JWT authenticator using the jsonwebtoken crate
+///
+/// The principal's `issuer`, `audience`, `exp` and `iat` attributes are plain
+/// values; every other claim reaches the principal as its JSON, as
+/// [`OAuth2Authenticator::with_introspection`](super::OAuth2Authenticator::with_introspection)
+/// does for an introspection response's other members.
 #[cfg(feature = "auth")]
 #[derive(Clone)]
 pub struct JwtAuthenticator {

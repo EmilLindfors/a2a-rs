@@ -247,6 +247,15 @@ impl OAuth2Authenticator {
     /// the access token does not. An agent that owns anything per caller — a
     /// conversation, a quota — needs the first.
     ///
+    /// The principal's id is the server's `sub` (falling back to `username`,
+    /// then `client_id`). `scope`, `client_id` and `exp` become plain
+    /// attributes. Every other member the response carries becomes an
+    /// attribute holding its JSON, as
+    /// [`JwtAuthenticator`](crate::adapter::auth::JwtAuthenticator) does for a
+    /// token's other claims, so a string stays quoted and an array stays an
+    /// array. `username` is only a subject fallback and is not an attribute
+    /// when `sub` is present.
+    ///
     /// Redirects are not followed, for the same reason OIDC discovery does not
     /// follow them: the endpoint is named by configuration and a redirect would
     /// send the client credentials somewhere else.

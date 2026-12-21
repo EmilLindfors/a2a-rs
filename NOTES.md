@@ -360,11 +360,13 @@ is for. And `AgentConfig::validate` refuses an OAuth2 block without an
 card and refuses every request is the same silent-wrong as the echo fallback for
 an unknown handler, and the same answer applies — fail the config, name the key.
 
-(2026-12-21) Every other member of the response is kept on the principal as
-its JSON, as `JwtAuthenticator` keeps a token's other claims. So a string
-member is quoted and an array is an array, while `scope`, `client_id` and
-`exp` stay plain. A server's own claim, such as `groups`, is what a resource
-server decides what the caller may do from.
+(2026-12-21) Every member of the introspection response the struct has no field
+for is kept on the principal as its JSON, as `JwtAuthenticator` keeps a token's
+other claims. So a string member is quoted and an array is an array, while
+`scope`, `client_id` and `exp` stay plain. `active` and `sub` are not
+attributes, and `username` is only a fallback for the subject when `sub` is
+absent — with `sub` present it is not kept. A server's own claim, such as
+`groups`, is what a resource server decides what the caller may do from.
 
 **The middleware reads what the authenticator says it takes.** (2026-08-29)
 
