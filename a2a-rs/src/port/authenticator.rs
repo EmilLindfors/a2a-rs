@@ -72,7 +72,14 @@ pub struct AuthPrincipal {
     pub id: String,
     /// The authentication scheme used
     pub scheme: String,
-    /// Additional claims or attributes
+    /// Additional claims or attributes.
+    ///
+    /// Authenticators that carry token claims (JWT, OAuth2 introspection) put
+    /// members they do not name themselves here as JSON text from
+    /// `serde_json::to_string`, so a string claim is quoted and an array or
+    /// object keeps its JSON shape. Attributes an authenticator names itself,
+    /// such as `scope`, `client_id`, `exp`, `issuer`, `audience`, `iat`,
+    /// `email` and `preferred_username`, hold plain values instead.
     pub attributes: HashMap<String, String>,
 }
 
@@ -86,7 +93,11 @@ impl AuthPrincipal {
         }
     }
 
-    /// Add an attribute to the principal
+    /// Add an attribute to the principal.
+    ///
+    /// The value is stored as given. An authenticator keeping a claim it does
+    /// not name itself encodes the claim as JSON first (see
+    /// [`AuthPrincipal::attributes`]).
     pub fn with_attribute(mut self, key: String, value: String) -> Self {
         self.attributes.insert(key, value);
         self
