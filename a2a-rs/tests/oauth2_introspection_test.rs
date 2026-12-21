@@ -34,6 +34,17 @@ async fn introspect(Form(request): Form<IntrospectRequest>) -> Json<serde_json::
             "scope": "a2a:read a2a:write",
             "exp": 4_102_444_800i64,
         }),
+        // A server's own members beside the standard ones, as Keycloak's
+        // groups mapper adds them.
+        "grouped" => serde_json::json!({
+            "active": true,
+            "sub": "user-7",
+            "scope": "a2a:read",
+            "exp": 4_102_444_800i64,
+            "groups": ["editors", "readers"],
+            "role": "editor",
+            "realm_access": { "roles": ["offline_access"] },
+        }),
         // A machine token: no end user, and `client_id` is the honest subject.
         "machine" => serde_json::json!({ "active": true, "client_id": "batch-runner" }),
         // Active, and the server will not say whose it is.
@@ -82,6 +93,31 @@ async fn the_principal_is_the_subject_not_the_token() {
         principal.attributes.get("scope").map(String::as_str),
         Some("a2a:read a2a:write")
     );
+}
+
+/// A member the authenticator has no field for reaches the principal as its
+/// JSON, as a JWT's other claims do, so a string stays quoted and an array
+/// stays an array. The members it reads keep their plain values.
+#[tokio::test]
+async fn other_members_reach_the_principal_as_json() {
+    let principal = authenticator()
+        .await
+        .authenticate(&presenting("grouped"))
+        .await
+        .expect("an active token authenticates");
+
+    let attribute = |name: &str| principal.attributes.get(name).map(String::as_str);
+    assert_eq!(attribute("groups"), Some(r#"["editors","readers"]"#));
+    assert_eq!(attribute("role"), Some(r#""editor""#));
+    assert_eq!(
+        attribute("realm_access"),
+        Some(r#"{"roles":["offline_access"]}"#)
+    );
+    assert_eq!(attribute("scope"), Some("a2a:read"));
+    assert_eq!(attribute("exp"), Some("4102444800"));
+    for read in ["active", "sub"] {
+        assert!(!principal.attributes.contains_key(read), "{read}");
+    }
 }
 
 /// A refreshed token is a different string for the same person. An agent that

@@ -46,8 +46,8 @@ pub struct OAuth2Token {
 
 /// What an authorization server says about a token (RFC 7662 §2.2).
 ///
-/// Only the fields that decide whether the token is good and who presented it.
-/// Unknown members are ignored — every server adds its own.
+/// The fields that decide whether the token is good and who presented it, and
+/// every other member as it came. Servers add their own, such as `groups`.
 #[cfg(feature = "auth")]
 #[derive(Debug, Clone, Deserialize)]
 struct IntrospectionResponse {
@@ -70,6 +70,9 @@ struct IntrospectionResponse {
     /// Expiry, as a Unix timestamp.
     #[serde(default)]
     exp: Option<i64>,
+    /// Every member not named above.
+    #[serde(flatten)]
+    other: HashMap<String, serde_json::Value>,
 }
 
 /// The `oauth2` / `openidconnect` HTTP client, over the workspace's reqwest.
@@ -334,6 +337,13 @@ impl OAuth2Authenticator {
             })?;
 
         let mut principal = AuthPrincipal::new(subject, "oauth2".to_string());
+        // Each member's JSON, as `JwtAuthenticator` keeps a token's other
+        // claims, so a string stays quoted and an array stays an array.
+        for (name, value) in claims.other {
+            if let Ok(json) = serde_json::to_string(&value) {
+                principal = principal.with_attribute(name, json);
+            }
+        }
         if let Some(scope) = claims.scope {
             principal = principal.with_attribute("scope".to_string(), scope);
         }

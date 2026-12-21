@@ -13,6 +13,11 @@ they were written with. Released sections below are untouched.
 
 ### Added
 
+- **An introspected token's other claims reach the principal (`a2a-rs`)**:
+  `OAuth2Authenticator::with_introspection` keeps every member of the
+  response it has no field for, such as `groups`, as an attribute holding
+  that member's JSON. `JwtAuthenticator` keeps a token's other claims the
+  same way, so a deployment reads a role from either one.
 - **A thinking model and OpenRouter provider routing (`a2a-llm`)**:
   `LlmSettings::thinking_model` sends a request that thinks to a second
   model and the rest to `model`. `LlmSettings::routing` is OpenRouter's
