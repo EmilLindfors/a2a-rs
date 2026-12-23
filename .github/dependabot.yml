@@ -1,8 +1,8 @@
 version: 2
 updates:
-  # The release workflow pins release-plz/action to an exact version so a
-  # compromised or broken upstream tag cannot silently reach the publish job.
-  # That pin only stays useful if something bumps it, which is this.
+  # The release workflows pin their actions to commit SHAs so a compromised or
+  # broken upstream tag cannot silently reach the publish job. Those pins only
+  # stay useful if something bumps them, which is this.
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -17,5 +17,6 @@ updates:
       # The MSRV job pins `dtolnay/rust-toolchain@1.96`, which is a Rust
       # version, not an action version. Dependabot reads it as one and bumps
       # it to a tag that does not exist. It moves with `rust-version` in
-      # `Cargo.toml`, by hand.
+      # `Cargo.toml`, by hand. This also covers the SHA pins of the same action
+      # in the release workflows, so those are bumped by hand too.
       - dependency-name: dtolnay/rust-toolchain

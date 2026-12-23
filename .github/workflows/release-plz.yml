@@ -40,6 +40,11 @@ on:
 # pull-requests: write.
 permissions: {}
 
+# Actions here run next to the publishing credentials, so they are pinned to a
+# commit: a tag can be moved to different code, a commit cannot. The comment
+# after each names the version, and Dependabot bumps both together (except
+# rust-toolchain, which dependabot.yml leaves to be bumped by hand).
+
 env:
   # Force Node 20-pinned JavaScript actions (Swatinem/rust-cache,
   # taiki-e/install-action) onto Node 24, silencing the deprecation annotation
@@ -62,22 +67,24 @@ jobs:
     # it would prevent — crates.io rejects a duplicate version outright.
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # The action installs cargo-semver-checks itself (pinned), so there is no
       # separate install step.
       - name: Run release-plz (release)
         id: release-plz
-        uses: release-plz/action@v0.5.132
+        uses: release-plz/action@b5543c19b03be9bd48852d20ca89f478b7723260 # v0.5.132
         with:
           command: release
         env:
@@ -119,19 +126,21 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run release-plz (release-pr)
-        uses: release-plz/action@v0.5.132
+        uses: release-plz/action@b5543c19b03be9bd48852d20ca89f478b7723260 # v0.5.132
         with:
           command: release-pr
         env:
@@ -141,7 +150,8 @@ jobs:
           # or the regenerated Cargo.lock before merge. Opening it as
           # RELEASE_TOKEN's owner makes the release PR run CI like any other.
           GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          # No CARGO_REGISTRY_TOKEN: opening the PR publishes nothing, and
+          # release-plz needs it here only for a private registry.
 
   # The binary build used to rely on `on: push: tags: a2acli-v*`, which never
   # fired: release-plz pushes that tag with GITHUB_TOKEN, and a token-pushed tag

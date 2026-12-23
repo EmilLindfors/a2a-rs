@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ "master" ]
 
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
