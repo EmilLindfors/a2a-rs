@@ -405,6 +405,14 @@ So `foreign_agent_test.rs` holds a hand-written agent that does what the Python
 SDK does and our own server does not. A client tested only against this crate's
 server cannot tell agreeing with the specification from agreeing with itself.
 
+**A timeout is for an answer, and a stream is not one.** (2026-12-25)
+
+`connectrpc` holds a call to its deadline as a whole, streams included, as gRPC
+does, and `ClientConfig::with_default_timeout` gives every call one. So neither
+client sets a default: a request with one answer brings its timeout along, and a
+subscription has to be opened in that time and then has none. It took this long
+to be seen because `subscribe_resilient` reconnects, resumes and says nothing.
+
 **An answer without a task is a completed task without an id.** (2026-12-25)
 
 `Transport::send_task_message` returns a `Task`, and an agent is free to answer

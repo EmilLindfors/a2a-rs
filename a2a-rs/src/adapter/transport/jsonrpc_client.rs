@@ -112,7 +112,8 @@ impl JsonRpcClient {
         })
     }
 
-    /// Set the request timeout (seconds).
+    /// Set the request timeout (seconds). A subscription has to be answered in
+    /// that time, and then lasts as long as its task.
     pub fn with_timeout(mut self, timeout: u64) -> Self {
         self.timeout = timeout;
         self
@@ -289,10 +290,10 @@ impl JsonRpcClient {
         if let Some(id) = last_event_id {
             builder = builder.header("last-event-id", id);
         }
-        let response = builder
-            .json(&request)
-            .send()
+        let opening = builder.json(&request).send();
+        let response = tokio::time::timeout(Duration::from_secs(self.timeout), opening)
             .await
+            .map_err(|_| HttpClientError::Timeout)?
             .map_err(HttpClientError::Reqwest)?;
 
         let status = response.status();

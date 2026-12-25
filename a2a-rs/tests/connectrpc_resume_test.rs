@@ -48,6 +48,16 @@ fn adapter(handler: &TestBusinessHandler) -> ConnectRpcAdapter {
         .with_streaming_handler(handler.clone())
 }
 
+/// Serve `handler` on a free port and return a client pointed at it.
+async fn serve(handler: &TestBusinessHandler) -> HttpClient {
+    let agent_info = SimpleAgentInfo::new("resume".to_string(), "http://localhost".to_string());
+    let server = HttpServer::new(adapter(handler), agent_info, String::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { server.serve_on(listener).await.unwrap() });
+    HttpClient::new(base)
+}
+
 /// Call `SubscribeToTask` on the adapter directly, with `headers` as the
 /// request metadata, and return the response stream.
 async fn subscribe(
@@ -193,14 +203,7 @@ async fn a_client_that_asks_gets_an_id_on_every_update() {
 #[tokio::test]
 async fn subscribe_resumes_from_last_event_id() {
     let handler = TestBusinessHandler::with_storage(InMemoryTaskStorage::new());
-    let agent_info = SimpleAgentInfo::new("resume".to_string(), "http://localhost".to_string());
-    let server = HttpServer::new(adapter(&handler), agent_info, String::new());
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { server.serve_on(listener).await.unwrap() });
-
-    let client = HttpClient::new(base);
+    let client = serve(&handler).await;
     task_with_two_buffered_events(&client, &handler).await;
 
     // A first subscription replays everything (`id > 0`). The message handler
@@ -268,4 +271,29 @@ async fn subscribe_resumes_from_last_event_id() {
         }
         other => panic!("expected a StatusUpdate, got {other:?}"),
     }
+}
+
+/// A subscription lasts as long as its task does. The client's timeout was the
+/// deadline of the whole stream, so any task longer than 30 seconds lost it.
+#[tokio::test]
+async fn a_subscription_outlasts_the_request_timeout() {
+    let handler = TestBusinessHandler::with_storage(InMemoryTaskStorage::new());
+    let client = serve(&handler).await.with_timeout(1);
+    working_task(&handler).await;
+
+    let mut stream = client.subscribe_to_task(TASK, None, None).await.unwrap();
+    let snapshot = stream.next().await.unwrap().unwrap();
+    assert!(matches!(snapshot.item, StreamItem::Task(_)));
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    handler
+        .broadcast_status_update(TASK, status_update(TaskState::Completed))
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
+    let event = event.unwrap().expect("the stream is still open").unwrap();
+    assert!(matches!(
+        event.item,
+        StreamItem::StatusUpdate(update) if update.status.state == TaskState::Completed
+    ));
 }

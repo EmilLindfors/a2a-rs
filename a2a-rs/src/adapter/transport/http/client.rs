@@ -1,6 +1,7 @@
 //! HTTP client adapter for the A2A protocol using ConnectRPC
 
 use async_trait::async_trait;
+use connectrpc::client::CallOptions;
 use futures::stream::Stream;
 use reqwest::{
     Client,
@@ -37,10 +38,11 @@ fn map_connect_err(err: connectrpc::ConnectError) -> A2AError {
 }
 
 /// What every ConnectRPC client starts from, whatever carries its bytes.
+///
+/// A timeout set here would be the deadline of a whole stream too, and a
+/// subscription lasts as long as its task. See [`HttpClient::one_answer`].
 fn connect_config(uri: http::Uri) -> connectrpc::client::ClientConfig {
-    connectrpc::client::ClientConfig::new(uri)
-        .with_default_timeout(Duration::from_secs(30))
-        .with_default_header(VERSION_HEADER, PROTOCOL_VERSION)
+    connectrpc::client::ClientConfig::new(uri).with_default_header(VERSION_HEADER, PROTOCOL_VERSION)
 }
 
 /// HTTP client for interacting with the A2A protocol via ConnectRPC
@@ -185,15 +187,16 @@ where
         })
     }
 
-    /// Set the timeout for requests
+    /// Set the timeout for requests, in seconds. A subscription has to be
+    /// answered in that time, and then lasts as long as its task.
     pub fn with_timeout(mut self, timeout: u64) -> Self {
         self.timeout = timeout;
-        *self.connect_client.config_mut() = self
-            .connect_client
-            .config()
-            .clone()
-            .with_default_timeout(Duration::from_secs(timeout));
         self
+    }
+
+    /// The options of a call that has one answer, which is to come in time.
+    fn one_answer(&self) -> CallOptions {
+        CallOptions::default().with_timeout(Duration::from_secs(self.timeout))
     }
 
     /// Send `tenant` with every request, as an agent card's interface asks for
@@ -291,7 +294,7 @@ where
         };
         let response = self
             .connect_client
-            .get_extended_agent_card(request)
+            .get_extended_agent_card_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned())
@@ -346,7 +349,7 @@ where
 
         let response = self
             .connect_client
-            .send_message(request)
+            .send_message_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         answered_task(response.into_owned())
@@ -365,7 +368,7 @@ where
         };
         let response = self
             .connect_client
-            .get_task(request)
+            .get_task_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned())
@@ -380,7 +383,7 @@ where
         };
         let response = self
             .connect_client
-            .cancel_task(request)
+            .cancel_task_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned())
@@ -396,7 +399,7 @@ where
         }
         let response = self
             .connect_client
-            .create_task_push_notification_config(request)
+            .create_task_push_notification_config_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned())
@@ -413,7 +416,7 @@ where
         };
         let response = self
             .connect_client
-            .list_task_push_notification_configs(request)
+            .list_task_push_notification_configs_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         let configs = response.into_owned().configs;
@@ -433,7 +436,7 @@ where
         request.tenant = self.tenant.clone();
         let response = self
             .connect_client
-            .list_tasks(request)
+            .list_tasks_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         let owned = response.into_owned();
@@ -456,7 +459,7 @@ where
         };
         let response = self
             .connect_client
-            .list_task_push_notification_configs(request)
+            .list_task_push_notification_configs_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned().configs)
@@ -475,7 +478,7 @@ where
         };
         let response = self
             .connect_client
-            .get_task_push_notification_config(request)
+            .get_task_push_notification_config_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned())
@@ -493,7 +496,7 @@ where
             ..Default::default()
         };
         self.connect_client
-            .delete_task_push_notification_config(request)
+            .delete_task_push_notification_config_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(())
@@ -514,18 +517,19 @@ where
         // ConnectRPC has no SSE `id:` field, so ids ride in the update's
         // metadata — but only for a client that asks, since that changes the
         // payload. See the `resume` module.
-        let mut options =
-            connectrpc::client::CallOptions::default().with_header(resume::EVENT_IDS_HEADER, "1");
+        let mut options = CallOptions::default().with_header(resume::EVENT_IDS_HEADER, "1");
         if let Some(id) = last_event_id {
             options = options
                 .try_with_header("last-event-id", id)
                 .map_err(map_connect_err)?;
         }
 
-        let stream = self
+        let opening = self
             .connect_client
-            .subscribe_to_task_with_options(request, options)
+            .subscribe_to_task_with_options(request, options);
+        let stream = tokio::time::timeout(Duration::from_secs(self.timeout), opening)
             .await
+            .map_err(|_| HttpClientError::Timeout)?
             .map_err(map_connect_err)?;
 
         // A Connect streaming call answers HTTP 200 before the handler has

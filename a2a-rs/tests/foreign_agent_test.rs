@@ -412,3 +412,67 @@ async fn a_refusal_that_is_not_json_rpc_keeps_its_status() {
         "{said}"
     );
 }
+
+/// An agent that takes the connection and never answers does not hold a client
+/// for good. A JSON-RPC subscription waited as long as the agent did.
+#[tokio::test]
+async fn an_agent_that_does_not_answer_is_given_up() {
+    // The system takes connections for a listener that never does.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let clients: [Box<dyn Transport>; 2] = [
+        Box::new(HttpClient::new(base.clone()).with_timeout(1)),
+        Box::new(JsonRpcClient::new(base).with_timeout(1)),
+    ];
+    for client in clients {
+        let protocol = client.protocol();
+        let asking = client.get_task("t1", None);
+        let answer = tokio::time::timeout(Duration::from_secs(5), asking).await;
+        assert!(matches!(answer, Ok(Err(_))), "{protocol}: {answer:?}");
+
+        let opening = client.subscribe_to_task("t1", None, None);
+        let opened = tokio::time::timeout(Duration::from_secs(5), opening).await;
+        let why = match opened {
+            Ok(Err(error)) => error.to_string(),
+            Ok(Ok(_)) => panic!("{protocol} opened a stream"),
+            Err(_) => panic!("{protocol} is still waiting"),
+        };
+        assert!(why.contains("timeout"), "{protocol}: {why}");
+    }
+}
+
+/// Answered in time, a subscription lasts as long as its task.
+#[tokio::test]
+async fn a_subscription_outlasts_the_request_timeout() {
+    let agent = Router::new().route(
+        "/",
+        post(|body: Bytes| async move {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let frame = move |payload: Value| {
+                let response = json!({ "jsonrpc": "2.0", "id": request["id"], "result": payload });
+                Ok::<_, std::io::Error>(format!("data: {response}\r\n\r\n"))
+            };
+            let working = frame(json!({ "task": task("TASK_STATE_WORKING") }));
+            let completed = frame(json!({ "task": task("TASK_STATE_COMPLETED") }));
+            let late = stream::once(async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                completed
+            });
+            let events = stream::iter([working]).chain(late);
+            (
+                [(CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(events),
+            )
+        }),
+    );
+    let client = JsonRpcClient::new(serve(agent).await).with_timeout(1);
+    let events = client.subscribe_to_task("t1", None, None).await.unwrap();
+    let states: Vec<_> = events
+        .map(|event| match event.unwrap().item {
+            StreamItem::Task(task) => task.status.state,
+            other => panic!("{other:?}"),
+        })
+        .collect()
+        .await;
+    assert_eq!(states, [TaskState::Working, TaskState::Completed]);
+}
