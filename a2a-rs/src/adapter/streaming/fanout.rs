@@ -46,19 +46,73 @@ const CHANNEL_CAPACITY: usize = 256;
 
 /// Per-task in-process state: a broadcast channel for live readers and any
 /// synchronous callback subscribers.
+#[derive(Default)]
 struct TaskChannel {
-    sender: broadcast::Sender<SeqEvent>,
+    /// Made for the first live reader. Its buffer is allocated whole, and most
+    /// updates are of a task nobody is watching.
+    sender: Option<broadcast::Sender<SeqEvent>>,
     status: StatusSubscribers,
     artifacts: ArtifactSubscribers,
 }
 
 impl TaskChannel {
-    fn new() -> Self {
-        let (sender, _) = broadcast::channel(CHANNEL_CAPACITY);
-        Self {
-            sender,
-            status: Vec::new(),
-            artifacts: Vec::new(),
+    fn subscribe(&mut self) -> broadcast::Receiver<SeqEvent> {
+        self.sender
+            .get_or_insert_with(|| broadcast::Sender::new(CHANNEL_CAPACITY))
+            .subscribe()
+    }
+
+    fn subscribers(&self) -> usize {
+        let readers = self.sender.as_ref().map_or(0, |s| s.receiver_count());
+        readers + self.status.len() + self.artifacts.len()
+    }
+}
+
+/// One lock per task rather than one over the map. The map lock is held only
+/// long enough to hand out a task's channel; everything that awaits — the log
+/// write, a callback subscriber — happens under that task's own lock, so two
+/// tasks streaming at once do not queue behind each other. Within a task the
+/// lock still orders the log write against the send, which is what keeps ids and
+/// delivery in the same order.
+type TaskChannels = Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<TaskChannel>>>>>;
+
+/// A task's channel, for as long as it takes to use it.
+struct InUse {
+    channel: Arc<Mutex<TaskChannel>>,
+    /// Below `channel`, because fields are dropped in order and this one looks
+    /// for whoever else is using it.
+    release: Release,
+}
+
+/// What a live stream reads from.
+struct Reader {
+    receiver: broadcast::Receiver<SeqEvent>,
+    /// Below `receiver`, for the same reason.
+    _release: Release,
+}
+
+/// Forgets a task's channel on drop, unless somebody is using or listening to
+/// it.
+///
+/// Whoever takes a channel out of the map drops one of these when done, so the
+/// last to finish clears up, and one that is cancelled halfway does too. Without
+/// it a server would hold a channel for every task that ever streamed.
+struct Release {
+    tasks: TaskChannels,
+    task_id: String,
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        // `Arc::get_mut` refuses while anyone else holds the channel, and nobody
+        // can come to hold it without the lock on the map.
+        let unused = tasks
+            .get_mut(&self.task_id)
+            .and_then(Arc::get_mut)
+            .is_some_and(|channel| channel.get_mut().subscribers() == 0);
+        if unused {
+            tasks.remove(&self.task_id);
         }
     }
 }
@@ -70,13 +124,8 @@ impl TaskChannel {
 /// log, so a clone observes the same channels and subscribers.
 #[derive(Clone)]
 pub struct StreamingFanout<L> {
-    /// One lock per task rather than one over the map. The map lock is held
-    /// only long enough to hand out a task's channel; everything that awaits —
-    /// the log write, a callback subscriber — happens under that task's own
-    /// lock, so two tasks streaming at once do not queue behind each other.
-    /// Within a task the lock still orders the log write against the send, which
-    /// is what keeps ids and delivery in the same order.
-    tasks: Arc<Mutex<HashMap<String, Arc<Mutex<TaskChannel>>>>>,
+    /// The tasks somebody is listening to, or updating right now.
+    tasks: TaskChannels,
     log: L,
 }
 
@@ -92,19 +141,21 @@ impl<L> StreamingFanout<L> {
     /// resumption has to survive a restart.
     pub fn over(log: L) -> Self {
         Self {
-            tasks: Arc::new(Mutex::new(HashMap::new())),
+            tasks: TaskChannels::default(),
             log,
         }
     }
 
-    /// This task's channel, created if it is the first anyone has asked.
-    async fn channel(&self, task_id: &str) -> Arc<Mutex<TaskChannel>> {
-        self.tasks
-            .lock()
-            .await
-            .entry(task_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(TaskChannel::new())))
-            .clone()
+    /// This task's channel, created if nobody is using or listening to it.
+    fn channel(&self, task_id: &str) -> InUse {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        InUse {
+            channel: tasks.entry(task_id.to_string()).or_default().clone(),
+            release: Release {
+                tasks: self.tasks.clone(),
+                task_id: task_id.to_string(),
+            },
+        }
     }
 }
 
@@ -134,9 +185,11 @@ impl<L: AsyncEventLog> StreamingFanout<L> {
         event: UpdateEvent,
     ) -> Result<(), A2AError> {
         let seq = self.log.append(task_id, event).await?;
-        // A send error just means there are no live readers; the log still has
-        // the event for a later resume, so it is ignored.
-        let _ = channel.sender.send(seq);
+        if let Some(sender) = &channel.sender {
+            // A send error just means there are no live readers; the log still
+            // has the event for a later resume, so it is ignored.
+            let _ = sender.send(seq);
+        }
         Ok(())
     }
 }
@@ -154,12 +207,8 @@ impl<L: AsyncEventLog + Clone + 'static> AsyncStreamingHandler for StreamingFano
             "✅ Adding subscriber for status updates"
         );
 
-        self.channel(task_id)
-            .await
-            .lock()
-            .await
-            .status
-            .push(subscriber);
+        let task = self.channel(task_id);
+        task.channel.lock().await.status.push(subscriber);
 
         Ok(format!("status-{}-{}", task_id, uuid::Uuid::new_v4()))
     }
@@ -169,12 +218,8 @@ impl<L: AsyncEventLog + Clone + 'static> AsyncStreamingHandler for StreamingFano
         task_id: &str,
         subscriber: Box<dyn Subscriber<TaskArtifactUpdateEvent> + Send + Sync>,
     ) -> Result<String, A2AError> {
-        self.channel(task_id)
-            .await
-            .lock()
-            .await
-            .artifacts
-            .push(subscriber);
+        let task = self.channel(task_id);
+        task.channel.lock().await.artifacts.push(subscriber);
 
         Ok(format!("artifact-{}-{}", task_id, uuid::Uuid::new_v4()))
     }
@@ -192,17 +237,19 @@ impl<L: AsyncEventLog + Clone + 'static> AsyncStreamingHandler for StreamingFano
     /// case a client is about to resume from. Deleting the events is
     /// [`AsyncEventLog::discard`], which an operator's retention sweep calls.
     async fn remove_task_subscribers(&self, task_id: &str) -> Result<(), A2AError> {
-        let mut guard = self.tasks.lock().await;
-        guard.remove(task_id);
+        let removed = {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks.remove(task_id)
+        };
+        // Outside the lock: a callback subscriber may have a `Drop` of its own.
+        drop(removed);
         Ok(())
     }
 
     async fn get_subscriber_count(&self, task_id: &str) -> Result<usize, A2AError> {
-        let Some(channel) = self.tasks.lock().await.get(task_id).cloned() else {
-            return Ok(0);
-        };
-        let channel = channel.lock().await;
-        Ok(channel.status.len() + channel.artifacts.len() + channel.sender.receiver_count())
+        let task = self.channel(task_id);
+        let channel = task.channel.lock().await;
+        Ok(channel.subscribers())
     }
 
     async fn broadcast_status_update(
@@ -217,8 +264,8 @@ impl<L: AsyncEventLog + Clone + 'static> AsyncStreamingHandler for StreamingFano
             "📡 Broadcasting status update to subscribers"
         );
 
-        let channel = self.channel(task_id).await;
-        let channel = channel.lock().await;
+        let task = self.channel(task_id);
+        let channel = task.channel.lock().await;
         self.publish(&channel, task_id, UpdateEvent::StatusUpdate(update.clone()))
             .await?;
         for subscriber in channel.status.iter() {
@@ -237,8 +284,8 @@ impl<L: AsyncEventLog + Clone + 'static> AsyncStreamingHandler for StreamingFano
         task_id: &str,
         update: TaskArtifactUpdateEvent,
     ) -> Result<(), A2AError> {
-        let channel = self.channel(task_id).await;
-        let channel = channel.lock().await;
+        let task = self.channel(task_id);
+        let channel = task.channel.lock().await;
         self.publish(
             &channel,
             task_id,
@@ -286,14 +333,18 @@ impl<L: AsyncEventLog + Clone + 'static> AsyncStreamingHandler for StreamingFano
         // Subscribing and reading the log under the task's lock is what makes
         // the two halves meet exactly: a broadcast cannot land between them, so
         // the reader neither misses an event nor sees one twice.
-        let channel = self.channel(task_id).await;
-        let guard = channel.lock().await;
-        let receiver = guard.sender.subscribe();
+        let task = self.channel(task_id);
+        let mut channel = task.channel.lock().await;
+        let receiver = channel.subscribe();
         let replay = match from_event_id {
             Some(from) => self.log.replay(task_id, from).await?,
             None => Default::default(),
         };
-        drop(guard);
+        drop(channel);
+        let reader = Reader {
+            receiver,
+            _release: task.release,
+        };
 
         // A replay that starts partway through the gap is a fragment of what the
         // client missed, not the remainder of it — and replaying it would re-apply
@@ -313,16 +364,16 @@ impl<L: AsyncEventLog + Clone + 'static> AsyncStreamingHandler for StreamingFano
             Vec::new()
         };
 
-        let live = futures::stream::unfold(receiver, |mut rx| async move {
-            match rx.recv().await {
-                Ok(event) => Some((Ok(event), rx)),
+        let live = futures::stream::unfold(reader, |mut reader| async move {
+            match reader.receiver.recv().await {
+                Ok(event) => Some((Ok(event), reader)),
                 // Reader fell behind the broadcast channel: surface an error so a
                 // resilient client reconnects and resumes from its last id.
                 Err(broadcast::error::RecvError::Lagged(n)) => Some((
                     Err(A2AError::Internal(format!(
                         "streaming reader lagged, dropped {n} events"
                     ))),
-                    rx,
+                    reader,
                 )),
                 Err(broadcast::error::RecvError::Closed) => None,
             }
@@ -337,6 +388,7 @@ impl<L: AsyncEventLog + Clone + 'static> AsyncStreamingHandler for StreamingFano
 mod tests {
     use super::*;
     use crate::domain::{TaskState, TaskStatus, TaskStatusUpdateEvent};
+    use crate::port::event_log::Replay;
 
     fn status_event(task_id: &str, state: TaskState) -> TaskStatusUpdateEvent {
         TaskStatusUpdateEvent {
@@ -450,6 +502,96 @@ mod tests {
         let mut stream = handler.combined_update_stream("t1", Some(0)).await.unwrap();
         let replayed = stream.next().await.unwrap().unwrap();
         assert_eq!(replayed.id, 1);
+    }
+
+    /// How many tasks the fan-out holds anything for.
+    fn held(handler: &InMemoryStreamingHandler) -> usize {
+        handler.tasks.lock().unwrap().len()
+    }
+
+    /// A channel is allocated whole, so one kept for every task that ever
+    /// streamed is a server that grows until it is restarted.
+    #[tokio::test]
+    async fn a_task_nobody_listens_to_is_not_held() {
+        let handler = InMemoryStreamingHandler::new();
+        let working = || status_event("t1", TaskState::Working);
+
+        handler
+            .broadcast_status_update("t1", working())
+            .await
+            .unwrap();
+        assert_eq!(held(&handler), 0, "nobody was listening");
+
+        let first = handler.combined_update_stream("t1", None).await.unwrap();
+        let second = handler.combined_update_stream("t1", None).await.unwrap();
+        drop(first);
+        handler
+            .broadcast_status_update("t1", working())
+            .await
+            .unwrap();
+        assert_eq!(held(&handler), 1, "the second is still listening");
+        assert_eq!(handler.get_subscriber_count("t1").await.unwrap(), 1);
+
+        drop(second);
+        assert_eq!(held(&handler), 0, "the last one has gone");
+        assert_eq!(handler.get_subscriber_count("t1").await.unwrap(), 0);
+        assert_eq!(held(&handler), 0, "asking does not bring it back");
+    }
+
+    /// A log that takes an update only once it is let through.
+    #[derive(Clone)]
+    struct Gated {
+        log: InMemoryEventLog,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait]
+    impl AsyncEventLog for Gated {
+        async fn append(&self, task_id: &str, event: UpdateEvent) -> Result<SeqEvent, A2AError> {
+            self.gate.acquire().await.unwrap().forget();
+            self.log.append(task_id, event).await
+        }
+
+        async fn replay(&self, task_id: &str, from: u64) -> Result<Replay, A2AError> {
+            self.log.replay(task_id, from).await
+        }
+
+        async fn discard(&self, task_id: &str) -> Result<(), A2AError> {
+            self.log.discard(task_id).await
+        }
+    }
+
+    /// One reader leaves and the next arrives while an update is on its way into
+    /// the log. The update has the channel, so the last reader leaving must not
+    /// take it away: the next would get a new one, on which nothing is coming.
+    #[tokio::test]
+    async fn a_reader_that_arrives_during_an_update_hears_it() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let handler = StreamingFanout::over(Gated {
+            log: InMemoryEventLog::new(),
+            gate: gate.clone(),
+        });
+        let leaving = handler.combined_update_stream("t1", None).await.unwrap();
+
+        let writer = handler.clone();
+        let update = tokio::spawn(async move {
+            let event = status_event("t1", TaskState::Working);
+            writer.broadcast_status_update("t1", event).await
+        });
+        tokio::task::yield_now().await;
+        drop(leaving);
+        let reader = handler.clone();
+        let arriving =
+            tokio::spawn(async move { reader.combined_update_stream("t1", Some(0)).await });
+        tokio::task::yield_now().await;
+        gate.add_permits(1);
+
+        update.await.unwrap().unwrap();
+        let mut stream = arriving.await.unwrap().unwrap();
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .expect("the update went to a channel nobody listens to");
+        assert_eq!(heard.unwrap().unwrap().id, 1);
     }
 
     /// A synchronous callback subscriber still receives broadcasts (the push API
