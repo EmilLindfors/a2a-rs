@@ -379,6 +379,27 @@ not know, and a webhook deleted through it would have stayed, without a word.
 Setting one fails there instead, and says so. SQLite's `INSERT OR REPLACE` names
 no key and works on either.
 
+**Passing against one foreign SDK says little about the next.** (2026-12-25)
+
+`a2acli` passed against upstream's Rust `helloworld-server` in August, and in
+December could not make one call to a stock agent on the official Python SDK.
+Nothing here had changed. The specification has an agent read a request without
+`A2A-Version` as 0.3 (§3.6.2); the Python server does, and the Rust one did not
+look. The two servers we had read event streams from both end a line with `\n`,
+and the Python one's SSE library ends it with `\r\n`.
+
+So `foreign_agent_test.rs` holds a hand-written agent that does what the Python
+SDK does and our own server does not. A client tested only against this crate's
+server cannot tell agreeing with the specification from agreeing with itself.
+
+**An answer without a task is a completed task without an id.** (2026-12-25)
+
+`Transport::send_task_message` returns a `Task`, and an agent is free to answer
+with a message and make none. An enum would put a second case in front of every
+caller, and all of them would do the same with it: show what the agent said. The
+`id` stays empty because any other would be made up, and a caller would go and
+ask the agent about it.
+
 **A database belongs to one agent.** (2026-08-16)
 
 The schema has no agent column and no tenant column — tasks are keyed by a

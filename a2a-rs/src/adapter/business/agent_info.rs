@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crate::{
     domain::{
         A2AError, AgentCard, AgentExtension, AgentInterface, AgentProvider, AgentSkill,
-        SecurityScheme,
+        PROTOCOL_VERSION, SecurityScheme,
     },
     services::server::AgentInfoProvider,
 };
@@ -77,7 +77,7 @@ impl SimpleAgentInfo {
         } else {
             self.card.supported_interfaces.push(AgentInterface {
                 protocol_binding: transport,
-                protocol_version: "1.0".to_string(),
+                protocol_version: PROTOCOL_VERSION.to_string(),
                 ..Default::default()
             });
         }
@@ -95,7 +95,7 @@ impl SimpleAgentInfo {
         self.card.supported_interfaces.push(AgentInterface {
             url,
             protocol_binding,
-            protocol_version: "1.0".to_string(),
+            protocol_version: PROTOCOL_VERSION.to_string(),
             ..Default::default()
         });
         self

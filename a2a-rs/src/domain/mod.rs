@@ -26,7 +26,7 @@ pub use core::{
     ClientCredentialsOAuthFlow, DeleteTaskPushNotificationConfigParams, DeviceCodeOAuthFlow,
     FilePartBuilder, GetTaskPushNotificationConfigParams, ListTaskPushNotificationConfigsParams,
     ListTasksParams, ListTasksResult, Message, OAuthFlows, PROTOCOL_BINDING_CONNECTRPC,
-    PROTOCOL_BINDING_HTTP_JSON, PROTOCOL_BINDING_JSONRPC, Part, PartBuilder,
+    PROTOCOL_BINDING_HTTP_JSON, PROTOCOL_BINDING_JSONRPC, PROTOCOL_VERSION, Part, PartBuilder,
     PushNotificationAuthenticationInfo, Role, SecurityRequirement, SecurityScheme, SendCompletion,
     StringList, Task, TaskIdParams, TaskPushNotificationConfig, TaskQueryParams, TaskState,
     TaskStateExt, TaskStatus, VersionedTask, part,

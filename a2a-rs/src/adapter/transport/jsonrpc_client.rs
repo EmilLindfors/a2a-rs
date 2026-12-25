@@ -16,7 +16,7 @@
 use async_trait::async_trait;
 use futures::stream::Stream;
 use reqwest::{
-    Client,
+    Client, StatusCode,
     header::{HeaderMap, HeaderValue},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -27,16 +27,17 @@ use std::time::Duration;
 
 use crate::{
     adapter::error::HttpClientError,
-    adapter::transport::codec::{list_tasks_request, stream_response_to_item},
+    adapter::transport::codec::{answered_task, list_tasks_request, stream_response_to_item},
+    adapter::transport::version::VERSION_HEADER,
     domain::{
-        A2AError, AgentCard, ListTasksParams, ListTasksResult, Message, SendCompletion, Task,
-        TaskPushNotificationConfig,
+        A2AError, AgentCard, ListTasksParams, ListTasksResult, Message, PROTOCOL_VERSION,
+        SendCompletion, Task, TaskPushNotificationConfig,
         generated::{
             CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
             GetTaskPushNotificationConfigRequest, GetTaskRequest,
             ListTaskPushNotificationConfigsRequest, ListTaskPushNotificationConfigsResponse,
             ListTasksResponse, SendMessageConfiguration, SendMessageRequest, SendMessageResponse,
-            StreamResponse, SubscribeToTaskRequest, send_message_response,
+            StreamResponse, SubscribeToTaskRequest,
         },
     },
     port::{
@@ -56,6 +57,8 @@ pub struct JsonRpcClient {
     base_url: String,
     client: Client,
     auth_token: Option<String>,
+    /// The tenant the agent's interface names, empty for none.
+    tenant: String,
     /// Request timeout in seconds.
     timeout: u64,
     /// Client-side interceptor chain wrapping every call.
@@ -90,6 +93,7 @@ impl JsonRpcClient {
             base_url,
             client: crate::adapter::error::http_client()?,
             auth_token: None,
+            tenant: String::new(),
             timeout: 30,
             interceptors: Vec::new(),
         })
@@ -102,6 +106,7 @@ impl JsonRpcClient {
             base_url,
             client: crate::adapter::error::http_client()?,
             auth_token: Some(auth_token),
+            tenant: String::new(),
             timeout: 30,
             interceptors: Vec::new(),
         })
@@ -110,6 +115,14 @@ impl JsonRpcClient {
     /// Set the request timeout (seconds).
     pub fn with_timeout(mut self, timeout: u64) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Send `tenant` with every request, as an agent card's interface asks for
+    /// by naming one: it is how several agents are served at one URL. Empty
+    /// sends none. A client negotiated from a card has it set already.
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = tenant.into();
         self
     }
 
@@ -134,6 +147,7 @@ impl JsonRpcClient {
             reqwest::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        headers.insert(VERSION_HEADER, HeaderValue::from_static(PROTOCOL_VERSION));
         if let Some(token) = &self.auth_token {
             let value = HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|e| A2AError::Internal(format!("Invalid auth token for header: {e}")))?;
@@ -176,6 +190,25 @@ impl JsonRpcClient {
         )))
     }
 
+    /// The envelope that asks for `method`.
+    fn request<P: Serialize>(&self, method: &str, params: &P) -> Result<JsonRpcRequest, A2AError> {
+        let mut params = serde_json::to_value(params)
+            .map_err(|e| A2AError::Internal(format!("failed to encode params: {e}")))?;
+        // Every request message has a `tenant`, so it is filled in here rather
+        // than once for each of them.
+        if !self.tenant.is_empty()
+            && let Some(params) = params.as_object_mut()
+        {
+            params.insert("tenant".to_string(), self.tenant.clone().into());
+        }
+        Ok(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: JsonRpcId::Num(1),
+            method: method.to_string(),
+            params: Some(params),
+        })
+    }
+
     /// Send a JSON-RPC request envelope and decode the typed `result`, running
     /// the client interceptor chain around the call.
     async fn rpc<P: Serialize, T: DeserializeOwned>(
@@ -199,15 +232,7 @@ impl JsonRpcClient {
         method: &str,
         params: &P,
     ) -> Result<T, A2AError> {
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: JsonRpcId::Num(1),
-            method: method.to_string(),
-            params: Some(
-                serde_json::to_value(params)
-                    .map_err(|e| A2AError::Internal(format!("failed to encode params: {e}")))?,
-            ),
-        };
+        let request = self.request(method, params)?;
 
         let response = self
             .client
@@ -219,18 +244,24 @@ impl JsonRpcClient {
             .await
             .map_err(HttpClientError::Reqwest)?;
 
-        let body: JsonRpcResponse = response
-            .json()
-            .await
-            .map_err(|e| A2AError::Internal(format!("invalid JSON-RPC response: {e}")))?;
+        let status = response.status();
+        let body = response.bytes().await.map_err(HttpClientError::Reqwest)?;
+        let body: JsonRpcResponse = match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(_) if !status.is_success() => return Err(refusal(status, &body)),
+            Err(e) => {
+                return Err(A2AError::Internal(format!(
+                    "invalid JSON-RPC response: {e}"
+                )));
+            }
+        };
 
         if let Some(err) = body.error {
             return Err(jsonrpc_to_a2a(&err));
         }
-        let result = body
-            .result
-            .ok_or_else(|| A2AError::Internal("JSON-RPC response missing result".to_string()))?;
-        serde_json::from_value(result)
+        // A method with nothing to return may answer `null`, which reads the same
+        // as no `result` at all. Whether that will do is up to the type asked for.
+        serde_json::from_value(body.result.unwrap_or_default())
             .map_err(|e| A2AError::Internal(format!("failed to decode result: {e}")))
     }
 
@@ -242,18 +273,13 @@ impl JsonRpcClient {
         task_id: &str,
         last_event_id: Option<&str>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent, A2AError>> + Send>>, A2AError> {
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: JsonRpcId::Num(1),
-            method: methods::SUBSCRIBE_TO_TASK.to_string(),
-            params: Some(
-                serde_json::to_value(SubscribeToTaskRequest {
-                    id: task_id.to_string(),
-                    ..Default::default()
-                })
-                .map_err(|e| A2AError::Internal(format!("failed to encode params: {e}")))?,
-            ),
-        };
+        let request = self.request(
+            methods::SUBSCRIBE_TO_TASK,
+            &SubscribeToTaskRequest {
+                id: task_id.to_string(),
+                ..Default::default()
+            },
+        )?;
 
         let mut builder = self
             .client
@@ -269,14 +295,10 @@ impl JsonRpcClient {
             .await
             .map_err(HttpClientError::Reqwest)?;
 
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let body = response.text().await.unwrap_or_default();
-            return Err(HttpClientError::Response {
-                status,
-                message: body,
-            }
-            .into());
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.bytes().await.unwrap_or_default();
+            return Err(refusal(status, &body));
         }
 
         // A JSON-RPC error to a streaming call is HTTP 200 with a JSON body —
@@ -298,21 +320,41 @@ impl JsonRpcClient {
         if let Some(content_type) = content_type.as_deref()
             && content_type != "text/event-stream"
         {
-            let body = response.text().await.unwrap_or_default();
-            return Err(serde_json::from_str::<JsonRpcResponse>(&body)
-                .ok()
-                .and_then(|resp| resp.error)
-                .map(|e| jsonrpc_to_a2a(&e))
-                .unwrap_or_else(|| {
-                    let shown: String = body.chars().take(500).collect();
-                    A2AError::Internal(format!(
-                        "expected an event stream, got a {content_type} response: {shown}"
-                    ))
-                }));
+            let body = response.bytes().await.unwrap_or_default();
+            return Err(jsonrpc_refusal(&body).unwrap_or_else(|| {
+                A2AError::Internal(format!(
+                    "expected an event stream, got a {content_type} response: {}",
+                    start_of(&body)
+                ))
+            }));
         }
 
         Ok(Box::pin(sse_stream(response)))
     }
+}
+
+/// The error an unsuccessful response stands for: the agent's own when it sent
+/// one, and otherwise the status, which something in front of the agent chose,
+/// with the start of what it said.
+fn refusal(status: StatusCode, body: &[u8]) -> A2AError {
+    jsonrpc_refusal(body).unwrap_or_else(|| {
+        HttpClientError::Response {
+            status: status.as_u16(),
+            message: start_of(body),
+        }
+        .into()
+    })
+}
+
+/// The error in `body`, when it is a JSON-RPC response carrying one.
+fn jsonrpc_refusal(body: &[u8]) -> Option<A2AError> {
+    let response: JsonRpcResponse = serde_json::from_slice(body).ok()?;
+    response.error.map(|error| jsonrpc_to_a2a(&error))
+}
+
+/// Enough of a body that is not JSON-RPC to recognise what sent it.
+fn start_of(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).chars().take(500).collect()
 }
 
 #[async_trait]
@@ -350,12 +392,7 @@ impl Transport for JsonRpcClient {
         };
 
         let response: SendMessageResponse = self.rpc(methods::SEND_MESSAGE, &request).await?;
-        match response.payload {
-            Some(send_message_response::Payload::Task(task)) => Ok(*task),
-            _ => Err(A2AError::Internal(
-                "Expected task in SendMessageResponse payload".to_string(),
-            )),
-        }
+        answered_task(response)
     }
 
     async fn get_task(&self, task_id: &str, history_length: Option<u32>) -> Result<Task, A2AError> {
@@ -469,28 +506,26 @@ impl Transport for JsonRpcClient {
 // SSE consumption
 // ---------------------------------------------------------------------------
 
-/// Reassemble an `text/event-stream` body into a stream of [`StreamEvent`]s.
+/// Reassemble a `text/event-stream` body into a stream of [`StreamEvent`]s.
 ///
 /// Each SSE event is a `data:` payload carrying a [`JsonRpcResponse`] whose
 /// `result` is a [`StreamResponse`] union (this is exactly what
 /// [`JsonRpcAdapter`](super::jsonrpc::JsonRpcAdapter)'s SSE path emits), plus an
 /// optional `id:` line carrying the server's per-task event id (surfaced on the
-/// [`StreamEvent`] for `Last-Event-ID` resumption). Chunks from the socket may
-/// split mid-event or mid-UTF-8-sequence, so we buffer and only emit on a
-/// complete event boundary (`\n\n`).
+/// [`StreamEvent`] for `Last-Event-ID` resumption).
 fn sse_stream(
     response: reqwest::Response,
 ) -> impl Stream<Item = Result<StreamEvent, A2AError>> + Send {
     struct State {
         response: reqwest::Response,
-        buf: String,
+        reader: SseReader,
         pending: VecDeque<Result<StreamEvent, A2AError>>,
         done: bool,
     }
 
     let state = State {
         response,
-        buf: String::new(),
+        reader: SseReader::default(),
         pending: VecDeque::new(),
         done: false,
     };
@@ -503,67 +538,102 @@ fn sse_stream(
             if st.done {
                 return None;
             }
-            match st.response.chunk().await {
-                Ok(Some(chunk)) => {
-                    st.buf.push_str(&String::from_utf8_lossy(&chunk));
-                    drain_sse_events(&mut st.buf, &mut st.pending, false);
-                }
+            let events = match st.response.chunk().await {
+                Ok(Some(chunk)) => st.reader.read(&chunk),
                 Ok(None) => {
-                    drain_sse_events(&mut st.buf, &mut st.pending, true);
                     st.done = true;
+                    st.reader.finish().into_iter().collect()
                 }
                 Err(e) => {
                     st.pending
                         .push_back(Err(A2AError::Internal(format!("SSE read error: {e}"))));
                     st.done = true;
+                    continue;
                 }
-            }
+            };
+            st.pending.extend(
+                events.into_iter().map(|(id, data)| {
+                    parse_sse_frame(&data).map(|item| StreamEvent::new(id, item))
+                }),
+            );
         }
     })
 }
 
-/// Extract complete SSE events from `buf`, pushing each decoded event to `out`.
-/// When `flush` is true, a trailing event with no terminating blank line is also
-/// processed (end of stream).
-fn drain_sse_events(
-    buf: &mut String,
-    out: &mut VecDeque<Result<StreamEvent, A2AError>>,
-    flush: bool,
-) {
-    loop {
-        let event = match buf.find("\n\n") {
-            Some(i) => {
-                let event = buf[..i].to_string();
-                *buf = buf[i + 2..].to_string();
-                event
+/// One event of an event stream: its numeric id, if it has one, and its data.
+type SseEvent = (Option<u64>, String);
+
+/// Splits an event stream into events, a chunk at a time.
+///
+/// It works on bytes and decodes a line only once it is whole, because a chunk
+/// ends where the network cut it, inside a character as readily as between two.
+/// A line ends in `\n`, `\r\n` or `\r`: this crate's server writes the first and
+/// the official Python SDK's the second.
+#[derive(Default)]
+struct SseReader {
+    /// The line still arriving.
+    line: Vec<u8>,
+    /// The last byte was a `\r`, so a `\n` right after it ends the same line.
+    after_cr: bool,
+    /// The event still arriving.
+    id: Option<u64>,
+    data: String,
+}
+
+impl SseReader {
+    /// Take in a chunk and return the events it completes.
+    fn read(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        for &byte in chunk {
+            let same_ending = byte == b'\n' && self.after_cr;
+            self.after_cr = byte == b'\r';
+            match byte {
+                _ if same_ending => {}
+                b'\n' | b'\r' => events.extend(self.end_line()),
+                _ => self.line.push(byte),
             }
-            None => {
-                if flush && !buf.trim().is_empty() {
-                    std::mem::take(buf)
-                } else {
-                    return;
-                }
-            }
+        }
+        events
+    }
+
+    /// The stream is over: whatever is still arriving is all there will be. An
+    /// event nothing closed is taken as it stands, for a server that leaves out
+    /// the last blank line.
+    fn finish(&mut self) -> Option<SseEvent> {
+        let last = if self.line.is_empty() {
+            None
+        } else {
+            self.end_line()
         };
+        last.or_else(|| self.end_event())
+    }
 
-        let data: String = event
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let event_id = event
-            .lines()
-            .find_map(|line| line.strip_prefix("id:").map(str::trim_start))
-            .and_then(|s| s.parse::<u64>().ok());
-
-        if !data.is_empty() {
-            out.push_back(parse_sse_frame(&data).map(|item| StreamEvent::new(event_id, item)));
+    fn end_line(&mut self) -> Option<SseEvent> {
+        let line = std::mem::take(&mut self.line);
+        if line.is_empty() {
+            return self.end_event();
         }
-
-        if flush && buf.is_empty() {
-            return;
+        let line = String::from_utf8_lossy(&line);
+        let (field, value) = line.split_once(':').unwrap_or((&line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "data" => {
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+            }
+            "id" => self.id = value.trim().parse().ok(),
+            // A comment, which has no name before its colon, or a field that
+            // changes nothing here (`event`, `retry`).
+            _ => {}
         }
+        None
+    }
+
+    fn end_event(&mut self) -> Option<SseEvent> {
+        let event = (self.id.take(), std::mem::take(&mut self.data));
+        (!event.1.is_empty()).then_some(event)
     }
 }
 

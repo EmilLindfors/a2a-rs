@@ -3,8 +3,9 @@
 //! ConnectRPC's `HttpClient` and the JSON-RPC `JsonRpcClient` speak the same
 //! generated messages: they receive one [`StreamResponse`] union on a
 //! subscription, to map to the protocol-neutral [`StreamItem`] the
-//! [`Transport`](crate::port::Transport) port yields, and they send one
-//! `ListTasksRequest`. Keeping both mappings here is what keeps the two clients
+//! [`Transport`](crate::port::Transport) port yields, and one
+//! `SendMessageResponse` union to a sent message, and they send one
+//! `ListTasksRequest`. Keeping the mappings here is what keeps the two clients
 //! agreeing.
 
 use crate::domain::generated::{StreamResponse, stream_response};
@@ -23,6 +24,36 @@ pub fn stream_response_to_item(resp: StreamResponse) -> Option<StreamItem> {
             Some(StreamItem::ArtifactUpdate((*update).into()))
         }
         _ => None,
+    }
+}
+
+/// The task an answer to `SendMessage` stands for.
+///
+/// An agent may answer with a message and make no task (specification §3.1.1).
+/// The exchange is over then and the message is its outcome, which is what a
+/// completed task with that status message says. Its `id` is empty, since the
+/// agent has no task by any id.
+#[cfg(any(feature = "http-client", feature = "jsonrpc-client"))]
+pub(super) fn answered_task(
+    response: crate::domain::generated::SendMessageResponse,
+) -> Result<crate::domain::Task, crate::domain::A2AError> {
+    use crate::domain::generated::send_message_response::Payload;
+    use crate::domain::{A2AError, Task, TaskState, TaskStatus};
+
+    match response.payload {
+        Some(Payload::Task(task)) => Ok(*task),
+        Some(Payload::Message(message)) => Ok(Task {
+            context_id: message.context_id.clone(),
+            status: ::buffa::MessageField::some(TaskStatus {
+                state: ::buffa::EnumValue::from(TaskState::Completed),
+                message: ::buffa::MessageField::some(*message),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        None => Err(A2AError::InvalidAgentResponse(
+            "the answer to SendMessage holds neither a task nor a message".to_string(),
+        )),
     }
 }
 

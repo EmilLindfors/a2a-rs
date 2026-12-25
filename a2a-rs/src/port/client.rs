@@ -54,6 +54,10 @@ pub trait Transport: Send + Sync {
     /// follow-up — a poll loop or a subscription with its own deadline —
     /// otherwise it inherits the server's wait on top of its own, and whichever
     /// is longer wins.
+    ///
+    /// An agent may answer with a message and make no task. The task returned
+    /// is then one only the caller has: completed, with the message as its
+    /// status, the context the message names, and an empty `id`.
     async fn send_task_message(
         &self,
         task_id: Option<&str>,

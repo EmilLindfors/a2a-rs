@@ -132,7 +132,14 @@ gitignored for exactly this.
 | our `a2acli` → upstream `helloworld-server` | JSONRPC, `--transport jsonrpc` | `send`, `list` pass |
 | either direction | GRPC | not crossed — upstream serves gRPC on `:50051`, we do not speak it |
 
-`subscribe` and `cancel` are absent from the table because neither echo agent
+Run on 2026-12-25 against the official Python SDK 1.4.1 (`a2a-sdk` on PyPI), an
+agent of a few lines on its `DefaultRequestHandler`:
+
+| Direction | Transport | Result |
+|---|---|---|
+| our `a2acli` → stock Python agent | JSONRPC, negotiated and forced | `card`, `send` (settled, `--no-wait`, a question, an answer that is a message), `get`, `list`, `cancel`, `stream` with and without `--resilient` pass |
+
+`subscribe` and `cancel` are absent from the first table because neither echo agent
 leaves a task in a state where they apply: both answer synchronously, so a task
 is finished by the time either call reaches it, and both correctly return the
 spec's refusals (`-32004` unsupported-operation for subscribe, `-32002`

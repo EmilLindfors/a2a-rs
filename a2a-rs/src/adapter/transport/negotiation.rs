@@ -21,6 +21,8 @@ use async_trait::async_trait;
 use crate::domain::PROTOCOL_BINDING_CONNECTRPC;
 #[cfg(feature = "jsonrpc-client")]
 use crate::domain::PROTOCOL_BINDING_JSONRPC;
+#[cfg(any(feature = "http-client", feature = "jsonrpc-client"))]
+use crate::domain::PROTOCOL_VERSION;
 use crate::domain::{A2AError, AgentCard, AgentInterface};
 use crate::port::Transport;
 
@@ -156,7 +158,8 @@ impl TransportFactory for JsonRpcTransportFactory {
         iface: &AgentInterface,
         config: &ClientConfig,
     ) -> Result<Box<dyn Transport>, A2AError> {
-        Ok(Box::new(jsonrpc_client(iface.url.clone(), config)?))
+        let client = jsonrpc_client(iface.url.clone(), config)?;
+        Ok(Box::new(client.with_tenant(iface.tenant.clone())))
     }
 }
 
@@ -180,7 +183,8 @@ impl TransportFactory for ConnectRpcTransportFactory {
         // A URL the ConnectRPC client cannot represent is a recoverable
         // negotiation miss — the negotiator falls through to the next
         // interface — rather than a crash.
-        Ok(Box::new(connect_rpc_client(iface.url.clone(), config)?))
+        let client = connect_rpc_client(iface.url.clone(), config)?;
+        Ok(Box::new(client.with_tenant(iface.tenant.clone())))
     }
 }
 
@@ -432,7 +436,9 @@ pub async fn fetch_agent_card_with(
     let base = base_url.trim_end_matches('/');
     for path in [".well-known/agent-card.json", "agent-card"] {
         let url = format!("{base}/{path}");
-        let mut request = client.get(&url);
+        let mut request = client
+            .get(&url)
+            .header(super::version::VERSION_HEADER, PROTOCOL_VERSION);
         if let Some(token) = config.auth_token() {
             request = request.bearer_auth(token);
         }

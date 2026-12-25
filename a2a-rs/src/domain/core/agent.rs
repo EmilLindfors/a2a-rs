@@ -12,6 +12,11 @@ pub use crate::domain::generated::{
 
 pub type PushNotificationAuthenticationInfo = AuthenticationInfo;
 
+/// The version of the A2A protocol this crate speaks, as `Major.Minor`: what an
+/// interface on an agent card declares, and what a client names in the
+/// `A2A-Version` header of every request.
+pub const PROTOCOL_VERSION: &str = "1.0";
+
 /// JSON-RPC 2.0 over HTTP — the spec-default protocol binding, served by
 /// [`jsonrpc_router`](crate::adapter::transport::jsonrpc_router).
 pub const PROTOCOL_BINDING_JSONRPC: &str = "JSONRPC";
@@ -255,7 +260,7 @@ impl AgentCard {
         self.supported_interfaces
             .first()
             .map(|i| i.protocol_version.as_str())
-            .unwrap_or("1.0")
+            .unwrap_or(PROTOCOL_VERSION)
     }
 
     /// The extension declared under `uri` in `capabilities.extensions`, if
@@ -452,7 +457,9 @@ impl AgentCardBuilder {
                 protocol_binding: self
                     .preferred_transport
                     .unwrap_or_else(|| PROTOCOL_BINDING_JSONRPC.to_string()),
-                protocol_version: self.protocol_version.unwrap_or_else(|| "1.0".to_string()),
+                protocol_version: self
+                    .protocol_version
+                    .unwrap_or_else(|| PROTOCOL_VERSION.to_string()),
                 ..Default::default()
             };
             supported_interfaces.insert(0, primary);

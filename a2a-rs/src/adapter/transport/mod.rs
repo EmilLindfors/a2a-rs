@@ -34,6 +34,9 @@ mod resume;
 /// Resilient streaming: reconnect-with-backoff over the `Transport` port.
 #[cfg(feature = "client")]
 pub mod retry;
+/// The header a request names its protocol version in.
+#[cfg(any(feature = "http-client", feature = "jsonrpc-client"))]
+mod version;
 
 #[cfg(feature = "server")]
 pub use connectrpc::ConnectRpcAdapter;

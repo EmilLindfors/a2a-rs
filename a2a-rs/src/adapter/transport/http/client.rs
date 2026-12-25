@@ -13,15 +13,16 @@ use tracing::{debug, instrument};
 
 use crate::{
     adapter::error::HttpClientError,
-    adapter::transport::codec::{list_tasks_request, stream_response_to_item},
+    adapter::transport::codec::{answered_task, list_tasks_request, stream_response_to_item},
+    adapter::transport::version::VERSION_HEADER,
     domain::{
-        A2AError, AgentCard, ListTasksParams, ListTasksResult, Message, SendCompletion, Task,
-        TaskPushNotificationConfig,
+        A2AError, AgentCard, ListTasksParams, ListTasksResult, Message, PROTOCOL_VERSION,
+        SendCompletion, Task, TaskPushNotificationConfig,
         generated::{
             A2aServiceClient, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
             GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
             ListTaskPushNotificationConfigsRequest, SendMessageConfiguration, SendMessageRequest,
-            SubscribeToTaskRequest, send_message_response,
+            SubscribeToTaskRequest,
         },
     },
     port::{StreamEvent, Transport},
@@ -33,6 +34,13 @@ use crate::adapter::transport::resume;
 /// server is a2a-rs, a category otherwise.
 fn map_connect_err(err: connectrpc::ConnectError) -> A2AError {
     crate::adapter::transport::connect_wire::from_connect_error(err)
+}
+
+/// What every ConnectRPC client starts from, whatever carries its bytes.
+fn connect_config(uri: http::Uri) -> connectrpc::client::ClientConfig {
+    connectrpc::client::ClientConfig::new(uri)
+        .with_default_timeout(Duration::from_secs(30))
+        .with_default_header(VERSION_HEADER, PROTOCOL_VERSION)
 }
 
 /// HTTP client for interacting with the A2A protocol via ConnectRPC
@@ -51,6 +59,8 @@ pub struct HttpClient<T = connectrpc::client::HttpClient> {
     connect_client: A2aServiceClient<T>,
     /// Authorization token, if any
     auth_token: Option<String>,
+    /// The tenant the agent's interface names, empty for none
+    tenant: String,
     /// Timeout in seconds
     timeout: u64,
 }
@@ -84,6 +94,7 @@ impl HttpClient<connectrpc::client::HttpClient> {
             client: crate::adapter::error::http_client()?,
             connect_client: A2aServiceClient::new(transport, config),
             auth_token: None,
+            tenant: String::new(),
             timeout: 30,
         })
     }
@@ -107,6 +118,7 @@ impl HttpClient<connectrpc::client::HttpClient> {
             client: crate::adapter::error::http_client()?,
             connect_client: A2aServiceClient::new(transport, config),
             auth_token: Some(auth_token),
+            tenant: String::new(),
             timeout: 30,
         })
     }
@@ -139,9 +151,7 @@ impl HttpClient<connectrpc::client::HttpClient> {
             connectrpc::client::HttpClient::plaintext()
         };
 
-        let config = connectrpc::client::ClientConfig::new(uri)
-            .with_default_timeout(Duration::from_secs(30));
-        Ok((transport, config))
+        Ok((transport, connect_config(uri)))
     }
 }
 
@@ -161,8 +171,7 @@ where
         auth_token: Option<String>,
     ) -> Result<Self, A2AError> {
         let base_url = base_uri.to_string();
-        let mut config = connectrpc::client::ClientConfig::new(base_uri)
-            .with_default_timeout(Duration::from_secs(30));
+        let mut config = connect_config(base_uri);
         if let Some(token) = &auth_token {
             config = config.with_default_header("authorization", format!("Bearer {token}"));
         }
@@ -171,6 +180,7 @@ where
             client: crate::adapter::error::http_client()?,
             connect_client: A2aServiceClient::new(transport, config),
             auth_token,
+            tenant: String::new(),
             timeout: 30,
         })
     }
@@ -186,6 +196,14 @@ where
         self
     }
 
+    /// Send `tenant` with every request, as an agent card's interface asks for
+    /// by naming one: it is how several agents are served at one URL. Empty
+    /// sends none. A client negotiated from a card has it set already.
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = tenant.into();
+        self
+    }
+
     /// Get the headers for a request (used for reqwest)
     fn get_headers(&self) -> Result<HeaderMap, A2AError> {
         let mut headers = HeaderMap::new();
@@ -193,6 +211,7 @@ where
             reqwest::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        headers.insert(VERSION_HEADER, HeaderValue::from_static(PROTOCOL_VERSION));
 
         if let Some(token) = &self.auth_token {
             let auth_value = HeaderValue::from_str(&format!("Bearer {}", token)).map_err(|e| {
@@ -260,13 +279,14 @@ where
         }
     }
 
-    /// Fetch the extended agent card using ConnectRPC
+    /// Fetch the extended agent card using ConnectRPC. `tenant` stands in for
+    /// the client's own when it is given.
     pub async fn get_extended_agent_card(
         &self,
         tenant: Option<String>,
     ) -> Result<AgentCard, A2AError> {
         let request = GetExtendedAgentCardRequest {
-            tenant: tenant.unwrap_or_default(),
+            tenant: tenant.unwrap_or_else(|| self.tenant.clone()),
             ..Default::default()
         };
         let response = self
@@ -318,6 +338,7 @@ where
         };
 
         let request = SendMessageRequest {
+            tenant: self.tenant.clone(),
             message: ::buffa::MessageField::some(msg),
             configuration: ::buffa::MessageField::some(config),
             ..Default::default()
@@ -328,14 +349,7 @@ where
             .send_message(request)
             .await
             .map_err(map_connect_err)?;
-        let owned_response = response.into_owned();
-
-        match owned_response.payload {
-            Some(send_message_response::Payload::Task(task)) => Ok(*task),
-            _ => Err(A2AError::Internal(
-                "Expected task in SendMessageResponse payload".to_string(),
-            )),
-        }
+        answered_task(response.into_owned())
     }
 
     #[cfg_attr(
@@ -344,6 +358,7 @@ where
     )]
     async fn get_task(&self, task_id: &str, history_length: Option<u32>) -> Result<Task, A2AError> {
         let request = GetTaskRequest {
+            tenant: self.tenant.clone(),
             id: task_id.to_string(),
             history_length: history_length.map(|l| l as i32),
             ..Default::default()
@@ -359,6 +374,7 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip(self), fields(task_id)))]
     async fn cancel_task(&self, task_id: &str) -> Result<Task, A2AError> {
         let request = CancelTaskRequest {
+            tenant: self.tenant.clone(),
             id: task_id.to_string(),
             ..Default::default()
         };
@@ -374,7 +390,10 @@ where
         &self,
         config: &TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        let request = config.clone();
+        let mut request = config.clone();
+        if !self.tenant.is_empty() {
+            request.tenant = self.tenant.clone();
+        }
         let response = self
             .connect_client
             .create_task_push_notification_config(request)
@@ -388,6 +407,7 @@ where
         task_id: &str,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         let request = ListTaskPushNotificationConfigsRequest {
+            tenant: self.tenant.clone(),
             task_id: task_id.to_string(),
             ..Default::default()
         };
@@ -409,7 +429,8 @@ where
 
     #[cfg_attr(feature = "tracing", instrument(skip(self, params)))]
     async fn list_tasks(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError> {
-        let request = list_tasks_request(params)?;
+        let mut request = list_tasks_request(params)?;
+        request.tenant = self.tenant.clone();
         let response = self
             .connect_client
             .list_tasks(request)
@@ -429,6 +450,7 @@ where
         task_id: &str,
     ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
         let request = ListTaskPushNotificationConfigsRequest {
+            tenant: self.tenant.clone(),
             task_id: task_id.to_string(),
             ..Default::default()
         };
@@ -446,6 +468,7 @@ where
         config_id: &str,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         let request = GetTaskPushNotificationConfigRequest {
+            tenant: self.tenant.clone(),
             task_id: task_id.to_string(),
             id: config_id.to_string(),
             ..Default::default()
@@ -464,6 +487,7 @@ where
         config_id: &str,
     ) -> Result<(), A2AError> {
         let request = DeleteTaskPushNotificationConfigRequest {
+            tenant: self.tenant.clone(),
             task_id: task_id.to_string(),
             id: config_id.to_string(),
             ..Default::default()
@@ -482,6 +506,7 @@ where
         last_event_id: Option<&str>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent, A2AError>> + Send>>, A2AError> {
         let request = SubscribeToTaskRequest {
+            tenant: self.tenant.clone(),
             id: task_id.to_string(),
             ..Default::default()
         };
