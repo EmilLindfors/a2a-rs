@@ -443,6 +443,25 @@ them would break each deployed client on the day its agent is upgraded, to turn
 away 0.3 clients whose method names give them away anyway. It can change once
 clients that send the header are what is out there.
 
+**A handler says whether its work outlives the request.** (2026-12-25)
+
+A `Responder` answered inside the request that brought the message, so a client
+that timed out took a minute of a model's work with it and left the task
+`Working`. The service could spawn every handler and be done with it. But a
+dropped call is how some of them learn that nobody is waiting:
+`McpToA2ABridge` cancels the MCP server's work then, and keeps no task that
+the answer could be written to later. Only the handler knows, so it says so with
+`outlives_request`, and one that says nothing is treated as before.
+
+A server that leaves such a call still has to know that there is a task to answer
+with. It goes by an update that it heard, or, when it has waited long enough, by
+what the store has. An answer straight away would need neither, but the streaming
+backend of the service and that of the handler can be two, and then the end of
+the task is never heard. A test of ours was wired like that, and it worked.
+
+An error goes to the client if that is still there, and to the task either way.
+The official Python SDK does the same.
+
 **A database belongs to one agent.** (2026-08-16)
 
 The schema has no agent column and no tenant column — tasks are keyed by a

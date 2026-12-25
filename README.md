@@ -144,8 +144,13 @@ Both halves run together in
 cargo run -p a2a-rs --example quickstart --features http-server,http-client
 ```
 
-An agent that acknowledges now and finishes later implements
-`AsyncMessageHandler` directly instead of `Responder`. The other examples in
+The reply may take a while. A client that hangs up or does not want to wait finds
+it on the task, a responder that returns an error ends the task as `Failed`, and
+one whose task is cancelled is stopped.
+
+An agent with more to say than one reply, such as progress or artifacts,
+implements `AsyncMessageHandler` directly instead of `Responder`. The other
+examples in
 [`a2a-rs/examples`](a2a-rs/examples) cover bearer auth, the JSON-RPC server
 and client, and SQLx storage.
 

@@ -7,6 +7,7 @@
 #![cfg(all(feature = "http-client", feature = "jsonrpc-server"))]
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header::CONTENT_TYPE};
@@ -79,6 +80,18 @@ impl Webhook {
                 state.as_str().unwrap_or("not a status").to_string()
             })
             .collect()
+    }
+
+    /// The task states it was told of, once the last of them is `last`. A client
+    /// has its answer without waiting for the webhook to have its own.
+    async fn states_until(&self, last: &str) -> Vec<String> {
+        let told = tokio::time::timeout(Duration::from_secs(5), async {
+            while self.states().last().is_none_or(|state| state != last) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let _ = told.await;
+        self.states()
     }
 
     fn config(&self) -> TaskPushNotificationConfig {
@@ -307,7 +320,7 @@ async fn a_message_brings_the_webhook_of_the_task_it_starts<S>(
         let (status, body) = call(&agent, "POST", path, message_with_webhook(&webhook.url)).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
         assert_eq!(
-            webhook.states(),
+            webhook.states_until("TASK_STATE_COMPLETED").await,
             ["TASK_STATE_WORKING", "TASK_STATE_COMPLETED"],
             "{path}"
         );

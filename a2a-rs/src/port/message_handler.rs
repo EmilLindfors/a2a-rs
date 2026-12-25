@@ -35,6 +35,12 @@ pub trait AsyncMessageHandler: Send + Sync {
     /// caller supplied and the principal it authenticated. A handler that keeps
     /// per-caller state reads [`RequestContext::caller`]; one that does not can
     /// ignore it.
+    ///
+    /// The call is part of the request. A client that hangs up drops it, and work
+    /// that is done in it ends there. See [`outlives_request`] for a handler whose
+    /// work does not.
+    ///
+    /// [`outlives_request`]: Self::outlives_request
     async fn process_message(
         &self,
         task_id: &str,
@@ -60,6 +66,22 @@ pub trait AsyncMessageHandler: Send + Sync {
     /// so what a handler puts in the task's history.
     async fn transform_message(&self, message: Message) -> Result<Message, A2AError> {
         Ok(message)
+    }
+
+    /// Whether the work goes on when [`process_message`](Self::process_message)
+    /// is dropped.
+    ///
+    /// A server that cannot tell waits for the call to return, however long that
+    /// takes. A handler that answers `true` promises two things: that dropping the
+    /// call does not stop the work, and that whatever comes of it, a failure too, is
+    /// written to the task and announced. The server is then free to answer with the
+    /// task as it stands, when the client does not want to wait or has waited for
+    /// long enough.
+    ///
+    /// A handler that wraps another passes this on only if it holds for what it
+    /// does itself.
+    fn outlives_request(&self) -> bool {
+        false
     }
 
     /// Validate, transform and process a message.
