@@ -419,6 +419,21 @@ after a disconnect fetches the task and ends the stream with it. On the first
 attempt it is passed on, since a caller that subscribes to a finished task has
 made a mistake and `Transport::subscribe_to_task` says so too.
 
+**One table of errors, and it is 1.0.1's.** (2026-12-25)
+
+The specification gives each error a JSON-RPC code, a gRPC status and an HTTP
+status (§5.4). 1.0.0 made a task that cannot be canceled a 409 and most refusals
+`UNIMPLEMENTED`; 1.0.1 made them 400 and `FAILED_PRECONDITION`, and the official
+Python SDK followed. A client cannot say which of the two it was written for,
+since a patch version does not count in `A2A-Version`, so there is one table to
+answer from, and it is the later one.
+
+In it the HTTP status is always the one Connect gives the gRPC status, so
+`connect_code` is the whole table and HTTP+JSON reads its statuses there. Six of
+the nine errors are then the same 400 `FAILED_PRECONDITION`. What tells them
+apart is `ErrorInfo.reason`, and another SDK's client goes by nothing else, so a
+reason spelled our own way is an error it does not know.
+
 **A database belongs to one agent.** (2026-08-16)
 
 The schema has no agent column and no tenant column — tasks are keyed by a

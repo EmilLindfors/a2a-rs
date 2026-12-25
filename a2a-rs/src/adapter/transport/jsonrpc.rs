@@ -36,13 +36,14 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post},
 };
+use connectrpc::ErrorCode;
 use futures::{Stream, StreamExt};
 use serde::Serialize;
 use serde_json::Value;
@@ -68,6 +69,7 @@ use crate::{
     services::server::AgentInfoProvider,
 };
 
+use super::connect_wire::connect_code;
 use super::connectrpc::{
     NoopStreamingHandler, decode_send_config, list_request_to_params, map_update_event,
 };
@@ -81,6 +83,10 @@ use super::resume::parse_last_event_id;
 pub use super::jsonrpc_wire::{
     JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse, a2a_to_jsonrpc, error_code, methods,
 };
+
+/// The media type of what the HTTP+JSON binding answers (§11.1). A stream is
+/// `text/event-stream`, and JSON-RPC stays `application/json`.
+const REST_MEDIA_TYPE: &str = "application/a2a+json";
 
 /// A stream of wire [`StreamResponse`]s — the unified output of both streaming
 /// methods, before it is framed as SSE (enveloped for JSON-RPC, bare for REST).
@@ -460,32 +466,12 @@ async fn jsonrpc_handler(
     Caller(caller): Caller,
     body: Bytes,
 ) -> Response {
-    let req: JsonRpcRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return Json(JsonRpcResponse::err(
-                JsonRpcId::Null,
-                JsonRpcError {
-                    code: error_code::PARSE_ERROR,
-                    message: e.to_string(),
-                    data: None,
-                },
-            ))
-            .into_response();
+    let req = match read_envelope(&body) {
+        Ok(req) => req,
+        Err((id, e)) => {
+            return Json(JsonRpcResponse::err(id, a2a_to_jsonrpc(&e))).into_response();
         }
     };
-
-    if req.jsonrpc != "2.0" {
-        return Json(JsonRpcResponse::err(
-            req.id,
-            JsonRpcError {
-                code: error_code::INVALID_REQUEST,
-                message: "jsonrpc must be \"2.0\"".to_string(),
-                data: None,
-            },
-        ))
-        .into_response();
-    }
 
     if methods::is_streaming(&req.method) {
         let id = req.id.clone();
@@ -528,6 +514,10 @@ fn jsonrpc_sse(
 /// Build the HTTP+JSON (REST) router with the official-SDK paths (no `/v1`
 /// prefix). Bodies and responses are bare ProtoJSON (no JSON-RPC envelope).
 ///
+/// `:subscribe` is served as a `POST`, as the specification's text has it
+/// (§11.3.2), and as a `GET`, as its `a2a.proto` does. SDKs follow one or the
+/// other.
+///
 /// The canonical custom-method paths use a `:`-suffix on a collection segment
 /// (`/message:send`) — those work as pure-literal segments. The *task*
 /// custom-method paths (`/tasks/{id}:cancel`, `/tasks/{id}:subscribe`) put the
@@ -551,7 +541,10 @@ pub fn rest_router(adapter: Arc<JsonRpcAdapter>) -> Router {
         .route("/tasks", get(rest_list_tasks))
         .route("/tasks/{id}", get(rest_task_get).post(rest_task_post))
         .route("/tasks/{id}/cancel", post(rest_cancel_task))
-        .route("/tasks/{id}/subscribe", get(rest_subscribe))
+        .route(
+            "/tasks/{id}/subscribe",
+            get(rest_subscribe).post(rest_subscribe),
+        )
         .route(
             "/tasks/{id}/pushNotificationConfigs",
             post(rest_create_push_config).get(rest_list_push_configs),
@@ -566,25 +559,48 @@ pub fn rest_router(adapter: Arc<JsonRpcAdapter>) -> Router {
 }
 
 /// Convert a unary `Result<Value, A2AError>` into a REST HTTP response: 200 with
-/// the bare ProtoJSON body, or an error status + `{code, message, data?}`.
+/// the bare ProtoJSON body, or the refusal of [`rest_error`].
 fn rest_result(result: Result<Value, A2AError>) -> Response {
     match result {
-        Ok(value) => Json(value).into_response(),
+        Ok(value) => rest_response(StatusCode::OK, value),
         Err(e) => a2a_to_http(&e),
     }
 }
 
 /// Map a domain [`A2AError`] onto an HTTP status + JSON error body for REST.
 fn a2a_to_http(err: &A2AError) -> Response {
-    let status = match err {
-        A2AError::TaskNotFound(_) | A2AError::MethodNotFound(_) => StatusCode::NOT_FOUND,
-        A2AError::InvalidParams(_) | A2AError::ValidationError { .. } => StatusCode::BAD_REQUEST,
-        A2AError::UnsupportedOperation(_) => StatusCode::NOT_IMPLEMENTED,
-        A2AError::AuthenticatedExtendedCardNotConfigured => StatusCode::PRECONDITION_FAILED,
-        A2AError::ContextAccessDenied { .. } => StatusCode::FORBIDDEN,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    let (status, body) = rest_error(err);
+    rest_response(status, body)
+}
+
+fn rest_response(status: StatusCode, body: Value) -> Response {
+    (status, [(CONTENT_TYPE, REST_MEDIA_TYPE)], Json(body)).into_response()
+}
+
+/// The HTTP status and the body the specification gives an error on this
+/// binding (§5.4, §11.6). The body is a `google.rpc.Status` as Google's own
+/// APIs write one, so its `code` is the HTTP status, and which A2A error it is
+/// stands in the `ErrorInfo` among its `details`.
+fn rest_error(err: &A2AError) -> (StatusCode, Value) {
+    let JsonRpcError {
+        code,
+        message,
+        data,
+    } = a2a_to_jsonrpc(err);
+    let category = match connect_code(code) {
+        // A method that does not exist has a code of its own over Connect. Over
+        // HTTP it is a path that does not.
+        ErrorCode::Unimplemented => ErrorCode::NotFound,
+        category => category,
     };
-    (status, Json(a2a_to_jsonrpc(err))).into_response()
+    let status = category.http_status();
+    let body = serde_json::json!({ "error": {
+        "code": status.as_u16(),
+        "status": category.as_str().to_ascii_uppercase(),
+        "message": message,
+        "details": data,
+    }});
+    (status, body)
 }
 
 async fn rest_send_message(
@@ -592,8 +608,12 @@ async fn rest_send_message(
     Caller(caller): Caller,
     body: Bytes,
 ) -> Response {
+    let params = match parse_body(&body) {
+        Ok(params) => params,
+        Err(e) => return a2a_to_http(&e),
+    };
     rest_result(
-        a.dispatch_intercepted(methods::SEND_MESSAGE, parse_body(&body), caller)
+        a.dispatch_intercepted(methods::SEND_MESSAGE, Some(params), caller)
             .await,
     )
 }
@@ -638,19 +658,23 @@ async fn rest_task_get(
     }
 }
 
-/// The canonical `POST /tasks/{id}:cancel`, which lands on `/tasks/{id}`
-/// because the verb is part of the captured segment.
+/// The canonical `POST /tasks/{id}:cancel` and `POST /tasks/{id}:subscribe`,
+/// which land on `/tasks/{id}` because the verb is part of the captured segment.
 async fn rest_task_post(
     state: State<Arc<JsonRpcAdapter>>,
+    headers: HeaderMap,
     caller: Caller,
     Path(id): Path<String>,
 ) -> Response {
-    match strip_verb(&id, "cancel") {
-        Some(task_id) => rest_cancel_task(state, caller, Path(task_id.to_string())).await,
-        None => a2a_to_http(&A2AError::MethodNotFound(format!(
-            "POST /tasks/{id} is not a method; the only task-scoped POST is /tasks/{{id}}:cancel"
-        ))),
+    if let Some(task_id) = strip_verb(&id, "cancel") {
+        return rest_cancel_task(state, caller, Path(task_id.to_string())).await;
     }
+    if let Some(task_id) = strip_verb(&id, "subscribe") {
+        return rest_subscribe(state, headers, caller, Path(task_id.to_string())).await;
+    }
+    a2a_to_http(&A2AError::MethodNotFound(format!(
+        "POST /tasks/{id} is not a method; /tasks/{{id}}:cancel and /tasks/{{id}}:subscribe are"
+    )))
 }
 
 async fn rest_get_task(
@@ -692,8 +716,11 @@ async fn rest_create_push_config(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let mut config = match parse_body(&body) {
+        Ok(config) => config,
+        Err(e) => return a2a_to_http(&e),
+    };
     // The path task id is authoritative for the config's parent.
-    let mut config = parse_body(&body).unwrap_or_else(|| serde_json::json!({}));
     config["taskId"] = id.into();
     rest_result(
         a.dispatch_intercepted(methods::CREATE_PUSH_CONFIG, Some(config), caller)
@@ -762,11 +789,15 @@ async fn rest_stream_message(
     Caller(caller): Caller,
     body: Bytes,
 ) -> Response {
+    let params = match parse_body(&body) {
+        Ok(params) => params,
+        Err(e) => return a2a_to_http(&e),
+    };
     let from_event_id = parse_last_event_id(&headers);
     match a
         .open_stream(
             methods::SEND_STREAMING_MESSAGE,
-            parse_body(&body),
+            Some(params),
             from_event_id,
             caller,
         )
@@ -803,10 +834,7 @@ fn rest_sse(stream: StreamResponseStream) -> Sse<impl Stream<Item = Result<Event
     let events = stream.map(|item| {
         let (seq_id, data) = match item {
             Ok((seq_id, sr)) => (seq_id, serde_json::to_string(&sr).unwrap_or_default()),
-            Err(e) => (
-                None,
-                serde_json::to_string(&a2a_to_jsonrpc(&e)).unwrap_or_default(),
-            ),
+            Err(e) => (None, rest_error(&e).1.to_string()),
         };
         let event = Event::default().data(data);
         Ok(match seq_id {
@@ -821,19 +849,47 @@ fn rest_sse(stream: StreamResponseStream) -> Sse<impl Stream<Item = Result<Event
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Read a JSON-RPC request. One that is refused is refused under its own id,
+/// where it has one that can be read.
+///
+/// JSON-RPC tells a body that is not JSON (`-32700`) from one that is and is not
+/// a request (`-32600`). A client that is told the first looks for a broken
+/// encoder, or a proxy that cut its request short.
+fn read_envelope(body: &[u8]) -> Result<JsonRpcRequest, (JsonRpcId, A2AError)> {
+    let envelope: Value = serde_json::from_slice(body).map_err(|e| (JsonRpcId::Null, e.into()))?;
+    let id = envelope
+        .get("id")
+        .and_then(|id| serde_json::from_value(id.clone()).ok())
+        .unwrap_or_default();
+    let refused = if envelope.is_array() {
+        "batches are not supported".to_string()
+    } else {
+        match serde_json::from_value::<JsonRpcRequest>(envelope) {
+            Ok(request) if request.jsonrpc == "2.0" => return Ok(request),
+            Ok(_) => "jsonrpc must be \"2.0\"".to_string(),
+            Err(e) => e.to_string(),
+        }
+    };
+    Err((id, A2AError::InvalidRequest(refused)))
+}
+
 /// Deserialize JSON-RPC `params` into a concrete proto request type, mapping
-/// serde failures to `InvalidParams`.
+/// serde failures to `InvalidParams`. Leaving them out is leaving out each.
 fn parse_params<T: serde::de::DeserializeOwned>(params: Option<Value>) -> Result<T, A2AError> {
-    serde_json::from_value(params.unwrap_or(Value::Null))
+    serde_json::from_value(params.unwrap_or_else(|| serde_json::json!({})))
         .map_err(|e| A2AError::InvalidParams(format!("invalid params: {e}")))
 }
 
-/// Parse a REST request body into a JSON value (empty body → `None`).
-fn parse_body(body: &Bytes) -> Option<Value> {
+/// Read a REST request body, which is a JSON object. No body is an empty one.
+fn parse_body(body: &Bytes) -> Result<Value, A2AError> {
     if body.is_empty() {
-        None
-    } else {
-        serde_json::from_slice(body).ok()
+        return Ok(serde_json::json!({}));
+    }
+    match serde_json::from_slice(body)? {
+        object @ Value::Object(_) => Ok(object),
+        _ => Err(A2AError::InvalidParams(
+            "the request body has to be a JSON object".to_string(),
+        )),
     }
 }
 
@@ -841,7 +897,7 @@ fn parse_body(body: &Bytes) -> Option<Value> {
 /// internal error.
 fn to_value<T: Serialize>(value: &T) -> Result<Value, A2AError> {
     serde_json::to_value(value)
-        .map_err(|e| A2AError::InvalidParams(format!("failed to serialize result: {e}")))
+        .map_err(|e| A2AError::Internal(format!("failed to serialize result: {e}")))
 }
 
 /// Decode a [`SendMessageRequest`] into the arguments [`TaskService::send_message`]
@@ -919,5 +975,28 @@ where
             field: name.to_string(),
             message: format!("cannot be read from {value:?}: {e}"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// This binding has no event type for an error, so a client tells one by
+    /// its body, which is the one it would have had without a stream.
+    #[tokio::test]
+    async fn an_error_inside_a_stream_has_the_body_of_a_refusal() {
+        let gone = || A2AError::TaskNotFound("t1".to_string());
+        let stream = futures::stream::iter([Err(gone())]);
+
+        let response = rest_sse(Box::pin(stream)).into_response();
+
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let event = std::str::from_utf8(&body).unwrap().trim();
+        let data: Value = serde_json::from_str(event.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(data["error"]["status"], "NOT_FOUND");
+        assert_eq!(data, rest_error(&gone()).1);
     }
 }

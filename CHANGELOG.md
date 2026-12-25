@@ -305,6 +305,22 @@ they were written with. Released sections below are untouched.
   - Resuming against this crate's server, the updates that were missed follow the finished task. They were dropped.
   - `a2acli stream` prints what a task says and its artifacts, where it printed only the state.
 
+- **BREAKING — a refusal over HTTP+JSON has the status and the body the specification gives it (`a2a-rs`)**: the body is `{"error": {"code": 404, "status": "NOT_FOUND", "message": …, "details": […]}}`. It was the JSON-RPC error object, in which the official Python client finds nothing it knows: a task that does not exist was reported as a method that does not, and most others as an HTTP error without a type.
+  - The statuses are those of A2A 1.0.1. Refusing to cancel a finished task, to set a webhook where there are none, or a content type is 400 and was 500. An operation that is not supported is 400 and was 501, and an extended card that is not configured is 400 and was 412. `VersionConflict` is 409 and was 500.
+  - An error inside an event stream has the same body.
+  - Answers are `application/a2a+json`, and were `application/json`.
+  - `POST /tasks/{id}:subscribe` is served next to `GET`. `a2a.proto` has the one and the specification's text the other, which is what the official client sends, and it got a 404.
+
+- **BREAKING — an error's reason is the one other SDKs know (`a2a-rs`)**: `ErrorInfo.domain` is `a2a-protocol.org` for the protocol's errors, on every binding, and `a2a-rs` for those only this crate has. A missing extended card is `EXTENDED_AGENT_CARD_NOT_CONFIGURED`, which was `AUTHENTICATED_EXTENDED_CARD_NOT_CONFIGURED`, and a parameter that does not validate is `INVALID_PARAMS`, which was `VALIDATION_ERROR`.
+  - `A2AError` has `ExtensionSupportRequired` (`-32008`) and `VersionNotSupported` (`-32009`), the two errors of the specification it was missing. A match on every variant has to name them.
+  - Over ConnectRPC, `UnsupportedOperation` and `PushNotificationNotSupported` are `failed_precondition` and `ContentTypeNotSupported` is `invalid_argument`, where all three were `unimplemented`. Our client reads the error object that comes with it, as before.
+
+- **A request that could not be read was reported as something else (`a2a-rs`)**:
+  - `POST /tasks/{id}/pushNotificationConfigs` with a body such as `[]` panicked, and the client saw its connection close. It is refused, as is any REST body that is not a JSON object.
+  - A REST body that is not JSON is refused as that. It was taken for an empty one, so what came back was about a missing message.
+  - Over JSON-RPC, a body that is JSON and not a request is `-32600` under its own id. It was a parse error, `-32700`, without one. A batch is refused by name.
+  - `params` can be left out for a method that needs none, such as `ListTasks`.
+
 - **AP2 mandate, checkout and receipt verification fail closed (`a2a-ap2`)**: `CheckoutMandateChain::verify` now checks the merchant signature over `checkout_jwt`, the `checkout_hash` and the open-mandate constraints instead of trusting an unverified JWT; chains reject trailing KB-JWTs and non-terminal final hops, and single-token verification enforces `expected_aud` and `expected_nonce`; withheld payload disclosures are rejected; selective presentation keeps only selected paths, including nested constraint array elements; `SdMetadata.sd_keys` applies to any object payload; schema validation runs on chain parsing, `MandateClient::verify` and receipt verification; recurrence frequency is enforced, budget limits round to minor units without overflow, line-item constraints require exact quantities, and receipts bind to the final SD-JWT's `sd_hash` under its `_sd_alg`. The payment flow example signs receipts with a payment-processor key.
 
 - **A model can leave an optional tool argument out (`a2a-llm`)**: the OpenAI-compatible provider sends each optional property of a tool's schema as also accepting `null`, and removes that `null` from the call before the tool sees it. Some models fill every property they are shown, so an optional `enum` got a member nobody asked for: `openai/gpt-6-luna` on OpenRouter set strata's `time_grain` on four calls of four when told to leave it out, and sent `null` on four of four once it could. A `null` the tool's own schema admits is passed through.

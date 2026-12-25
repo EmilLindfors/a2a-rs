@@ -44,10 +44,11 @@ pub mod methods {
 pub mod error_code {
     pub use crate::domain::error::{
         AUTHENTICATED_EXTENDED_CARD_NOT_CONFIGURED as EXTENDED_CARD_NOT_CONFIGURED,
-        CONTENT_TYPE_NOT_SUPPORTED, CONTEXT_ACCESS_DENIED, DATABASE_ERROR, INTERNAL_ERROR,
-        INVALID_AGENT_RESPONSE, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
-        PUSH_NOTIFICATION_NOT_SUPPORTED, TASK_NOT_CANCELABLE, TASK_NOT_FOUND,
-        UNSUPPORTED_OPERATION, VERSION_CONFLICT,
+        CONTENT_TYPE_NOT_SUPPORTED, CONTEXT_ACCESS_DENIED, DATABASE_ERROR,
+        EXTENSION_SUPPORT_REQUIRED, INTERNAL_ERROR, INVALID_AGENT_RESPONSE, INVALID_PARAMS,
+        INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, PUSH_NOTIFICATION_NOT_SUPPORTED,
+        TASK_NOT_CANCELABLE, TASK_NOT_FOUND, UNSUPPORTED_OPERATION, VERSION_CONFLICT,
+        VERSION_NOT_SUPPORTED,
     };
 }
 
@@ -136,6 +137,8 @@ pub fn a2a_error_code(err: &A2AError) -> i32 {
         A2AError::ContentTypeNotSupported(_) => CONTENT_TYPE_NOT_SUPPORTED,
         A2AError::InvalidAgentResponse(_) => INVALID_AGENT_RESPONSE,
         A2AError::AuthenticatedExtendedCardNotConfigured => EXTENDED_CARD_NOT_CONFIGURED,
+        A2AError::ExtensionSupportRequired(_) => EXTENSION_SUPPORT_REQUIRED,
+        A2AError::VersionNotSupported(_) => VERSION_NOT_SUPPORTED,
         A2AError::VersionConflict { .. } => VERSION_CONFLICT,
         A2AError::DatabaseError(_) => DATABASE_ERROR,
         A2AError::ContextAccessDenied { .. } => CONTEXT_ACCESS_DENIED,
@@ -189,6 +192,8 @@ pub fn jsonrpc_to_a2a(err: &JsonRpcError) -> A2AError {
         CONTENT_TYPE_NOT_SUPPORTED => A2AError::ContentTypeNotSupported(message()),
         INVALID_AGENT_RESPONSE => A2AError::InvalidAgentResponse(message()),
         EXTENDED_CARD_NOT_CONFIGURED => A2AError::AuthenticatedExtendedCardNotConfigured,
+        EXTENSION_SUPPORT_REQUIRED => A2AError::ExtensionSupportRequired(message()),
+        VERSION_NOT_SUPPORTED => A2AError::VersionNotSupported(message()),
         DATABASE_ERROR => A2AError::DatabaseError(message()),
         VERSION_CONFLICT => version_conflict_from_data(err)
             .unwrap_or_else(|| A2AError::Internal(err.message.clone())),
@@ -248,7 +253,7 @@ mod tests {
         );
         assert_eq!(data[0]["fieldViolations"][0]["field"], "history_length");
         // Second detail is the stable reason code.
-        assert_eq!(data[1]["reason"], "VALIDATION_ERROR");
+        assert_eq!(data[1]["reason"], "INVALID_PARAMS");
     }
 
     #[test]
@@ -279,6 +284,6 @@ mod tests {
         let wire = a2a_to_jsonrpc(&A2AError::TaskNotFound("x".to_string()));
         let data = wire.data.expect("errors carry an ErrorInfo reason");
         assert_eq!(data[0]["reason"], "TASK_NOT_FOUND");
-        assert_eq!(data[0]["domain"], "a2a-rs");
+        assert_eq!(data[0]["domain"], "a2a-protocol.org");
     }
 }

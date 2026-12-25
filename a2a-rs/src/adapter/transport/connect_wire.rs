@@ -1,14 +1,13 @@
 //! The `A2AError` ⇄ `ConnectError` mapping for the ConnectRPC binding.
 //!
 //! ConnectRPC has sixteen error codes and A2A has its own numbered set, and no
-//! table from one to the other is invertible: `MethodNotFound` and
-//! `UnsupportedOperation` are both `Unimplemented`, and a refusal with no
-//! Connect analogue (`PushNotificationNotSupported`) has nowhere to go but
-//! `Internal`. So the A2A code does not round-trip through the Connect code at
-//! all. The server attaches the same JSON-RPC error object the JSON-RPC binding
-//! would have sent — code, message, typed details — as a Connect error detail,
-//! and the client reads it back through the JSON-RPC table. The Connect code is
-//! kept as the nearest transport-level category, for a client that is not ours.
+//! table from one to the other is invertible: the specification makes six of the
+//! nine A2A errors a `FailedPrecondition`. So the A2A code does not round-trip
+//! through the Connect code at all. The server attaches the same JSON-RPC error
+//! object the JSON-RPC binding would have sent — code, message, typed details —
+//! as a Connect error detail, and the client reads it back through the JSON-RPC
+//! table. The Connect code is kept as the transport-level category, for a client
+//! that is not ours.
 //!
 //! One module for both directions, for the reason `jsonrpc_wire` is one: two
 //! tables kept in step by hand are the bug this replaces.
@@ -25,23 +24,28 @@ use crate::domain::A2AError;
 /// the detail's `debug` field carries the object as JSON and `value` is absent.
 pub const A2A_ERROR_DETAIL_TYPE: &str = "a2a_rs.JsonRpcError";
 
-/// The nearest Connect category for an A2A error code.
+/// The Connect category for an A2A error code.
+///
+/// For the protocol's own errors this is the specification's gRPC column (§5.4),
+/// and the HTTP status that Connect gives each category is its HTTP column. So
+/// the HTTP+JSON binding reads its statuses here too.
 ///
 /// This is what a client that does not read the detail sees. It is lossy on
 /// purpose and never read back by our own client when the detail is present.
 pub fn connect_code(a2a_code: i32) -> ErrorCode {
     match a2a_code {
         error_code::TASK_NOT_FOUND => ErrorCode::NotFound,
-        error_code::PARSE_ERROR | error_code::INVALID_REQUEST | error_code::INVALID_PARAMS => {
-            ErrorCode::InvalidArgument
-        }
-        error_code::METHOD_NOT_FOUND
-        | error_code::UNSUPPORTED_OPERATION
+        error_code::PARSE_ERROR
+        | error_code::INVALID_REQUEST
+        | error_code::INVALID_PARAMS
+        | error_code::CONTENT_TYPE_NOT_SUPPORTED => ErrorCode::InvalidArgument,
+        error_code::TASK_NOT_CANCELABLE
         | error_code::PUSH_NOTIFICATION_NOT_SUPPORTED
-        | error_code::CONTENT_TYPE_NOT_SUPPORTED => ErrorCode::Unimplemented,
-        error_code::TASK_NOT_CANCELABLE | error_code::EXTENDED_CARD_NOT_CONFIGURED => {
-            ErrorCode::FailedPrecondition
-        }
+        | error_code::UNSUPPORTED_OPERATION
+        | error_code::EXTENDED_CARD_NOT_CONFIGURED
+        | error_code::EXTENSION_SUPPORT_REQUIRED
+        | error_code::VERSION_NOT_SUPPORTED => ErrorCode::FailedPrecondition,
+        error_code::METHOD_NOT_FOUND => ErrorCode::Unimplemented,
         error_code::VERSION_CONFLICT => ErrorCode::Aborted,
         // A context owned by someone else is a refusal, not a fault. As
         // `Internal` it reads as a server bug and invites a retry that will be
@@ -78,7 +82,9 @@ pub fn from_connect_error(err: ConnectError) -> A2AError {
         ErrorCode::NotFound => error_code::TASK_NOT_FOUND,
         ErrorCode::Unimplemented => error_code::METHOD_NOT_FOUND,
         ErrorCode::InvalidArgument => error_code::INVALID_PARAMS,
-        ErrorCode::FailedPrecondition => error_code::EXTENDED_CARD_NOT_CONFIGURED,
+        // Six errors share this category. This is the one that says no more than
+        // the category does: the request is fine, and not possible here.
+        ErrorCode::FailedPrecondition => error_code::UNSUPPORTED_OPERATION,
         ErrorCode::PermissionDenied => error_code::CONTEXT_ACCESS_DENIED,
         _ => error_code::INTERNAL_ERROR,
     };
@@ -120,6 +126,8 @@ mod tests {
             A2AError::ContentTypeNotSupported("ct".into()),
             A2AError::InvalidAgentResponse("a".into()),
             A2AError::AuthenticatedExtendedCardNotConfigured,
+            A2AError::ExtensionSupportRequired("e".into()),
+            A2AError::VersionNotSupported("v".into()),
             A2AError::DatabaseError("d".into()),
             A2AError::VersionConflict {
                 id: "t1".into(),
@@ -167,27 +175,49 @@ mod tests {
     }
 
     /// The two refusals the issue named: a push refusal is not a server fault,
-    /// and an unsupported operation is not a missing method.
+    /// and an unsupported operation is not a missing method. Two refusals of one
+    /// category are still told apart.
     #[test]
     fn a_refusal_is_not_an_internal_error() {
         let push = to_connect_error(&A2AError::PushNotificationNotSupported);
-        assert_eq!(push.code, ErrorCode::Unimplemented);
+        let unsupported = to_connect_error(&A2AError::UnsupportedOperation("no".into()));
+        assert_eq!(push.code, ErrorCode::FailedPrecondition);
+        assert_eq!(unsupported.code, push.code, "same Connect category");
         assert!(matches!(
             from_connect_error(push),
             A2AError::PushNotificationNotSupported
         ));
-
-        let unsupported = to_connect_error(&A2AError::UnsupportedOperation("no".into()));
-        let method = to_connect_error(&A2AError::MethodNotFound("no".into()));
-        assert_eq!(unsupported.code, method.code, "same Connect category");
         assert!(matches!(
             from_connect_error(unsupported),
             A2AError::UnsupportedOperation(_)
         ));
+
+        let method = to_connect_error(&A2AError::MethodNotFound("no".into()));
+        assert_eq!(method.code, ErrorCode::Unimplemented);
         assert!(matches!(
             from_connect_error(method),
             A2AError::MethodNotFound(_)
         ));
+    }
+
+    /// §5.4's gRPC and HTTP columns. Connect's own status for a category is the
+    /// one the specification has beside it, which is why one table serves both.
+    #[test]
+    fn the_categories_are_the_specifications() {
+        for (code, category, http) in [
+            (-32001, ErrorCode::NotFound, 404),
+            (-32002, ErrorCode::FailedPrecondition, 400),
+            (-32003, ErrorCode::FailedPrecondition, 400),
+            (-32004, ErrorCode::FailedPrecondition, 400),
+            (-32005, ErrorCode::InvalidArgument, 400),
+            (-32006, ErrorCode::Internal, 500),
+            (-32007, ErrorCode::FailedPrecondition, 400),
+            (-32008, ErrorCode::FailedPrecondition, 400),
+            (-32009, ErrorCode::FailedPrecondition, 400),
+        ] {
+            assert_eq!(connect_code(code), category, "{code}");
+            assert_eq!(connect_code(code).http_status().as_u16(), http, "{code}");
+        }
     }
 
     /// A validation error keeps its field. The message is the one the JSON-RPC

@@ -151,7 +151,7 @@ The official `a2acli` drops a JSON-RPC error on the *streaming* path. Such an
 error is HTTP 200 with a JSON body, and its SSE reader finds no frames, so the
 command prints nothing and exits 0. Visible two ways against our server: a
 `subscribe` on a finished task reports the refusal over HTTP+JSON (where the
-status is 501) and says nothing over JSON-RPC, and `stream` against a server
+status is not 200) and says nothing over JSON-RPC, and `stream` against a server
 with no streaming backend says nothing on either. Our client had the same bug
 until 2026-08-21 — see `CHANGELOG.md`.
 
