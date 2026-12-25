@@ -259,6 +259,9 @@ they were written with. Released sections below are untouched.
 
 ### Fixed
 
+- **An error reads the same on both sides (`a2a-rs`)**: the message on the wire starts with what the error is, and the client put the same in front of it again, so a refused cancel read "Task not cancelable: Task not cancelable: …". `A2AError::TaskNotCancelable` and the others now hold the text they held in the agent. Another SDK's message is left as it came.
+  - An error of the agent's own, `A2AError::JsonRpc { code, message, data }`, was sent as "JSON-RPC error: -32050 - out of credit", and its `data` was replaced. Both go out as the agent gave them, which is also how an agent passes on the error of an agent it asked.
+
 - **A task read from SQL storage carries the time its status was set (`a2a-rs`, #146)**: `SqlxTaskStorage` filled `status.timestamp` with the time of the read, so a client polling a finished task saw its status time move forward on every call, and nothing could ask when the task had finished. It is now the time of the task's newest `task_history` row, which every build has written for every status, so there is no migration and a task stored by 0.12.2 reads back with its stored time.
   - A status and its history row are written in one transaction. They were two statements, so a process that stopped between them left a task whose newest row, and so whose time and last message, belonged to the status before.
   - SQLite records the time to the millisecond. `datetime('now')`, the column's default, stops at the second.

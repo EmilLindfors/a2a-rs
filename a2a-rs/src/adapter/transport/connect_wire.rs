@@ -175,10 +175,9 @@ mod tests {
     }
 
     /// Every variant with a spec code comes back as itself, over Connect and
-    /// over gRPC. The message is the error's `Display` text, prefixed, as on the
-    /// JSON-RPC wire; what has to survive is the variant, so that is what is
-    /// compared. Written as a list rather than a loop over variants so a new
-    /// variant that lands in the catch-all shows up as a missing line here.
+    /// over gRPC, and says the same. Written as a list rather than a loop over
+    /// variants so a new variant that lands in the catch-all shows up as a missing
+    /// line here.
     #[test]
     fn every_spec_error_round_trips() {
         let cases = vec![
@@ -223,6 +222,7 @@ mod tests {
                     super::super::jsonrpc_wire::a2a_error_code(&back),
                     super::super::jsonrpc_wire::a2a_error_code(&err)
                 );
+                assert_eq!(back.to_string(), err.to_string());
             }
         }
     }
