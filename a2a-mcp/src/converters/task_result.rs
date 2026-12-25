@@ -2,7 +2,7 @@
 
 use crate::converters::MessageConverter;
 use crate::error::Result;
-use a2a_rs::domain::{Message, Role, Task, TaskState};
+use a2a_rs::domain::{Message, Role, Task, TaskState, TaskStateExt};
 use rmcp::model::{CallToolResult, ContentBlock};
 
 /// Converts between A2A Task and MCP CallToolResult
@@ -32,13 +32,13 @@ impl TaskResultConverter {
         task: &Task,
         output_schema: Option<&serde_json::Value>,
     ) -> Result<CallToolResult> {
-        let is_input_required = task.status.state == TaskState::InputRequired;
+        let is_suspended = task.status.state.is_interrupted();
         let in_status = Self::status_message(task);
         let in_history = task.history.iter().rev().find(|m| m.role == Role::Agent);
 
         // What the agent asks comes last, next to how to answer it, and after
         // whatever it said before that.
-        let question = in_status.filter(|_| is_input_required);
+        let question = in_status.filter(|_| is_suspended);
         let answer = match question {
             Some(question) => in_history.filter(|m| m.message_id != question.message_id),
             None => in_status.or(in_history),
@@ -103,21 +103,27 @@ impl TaskResultConverter {
             content.push(ContentBlock::text(failure));
         }
 
-        if is_input_required {
+        if is_suspended {
             if let Some(question) = question {
                 content.extend(MessageConverter::message_to_content(question)?);
             }
-            let prompt = match Self::context(task) {
-                Some(context) => format!(
-                    "\n\n[Task suspended awaiting input. To continue, please call this tool again with `task_id`: '{}' and `context_id`: '{}', and provide the requested information in the `message` parameter.]",
-                    task.id, context
-                ),
-                None => format!(
-                    "\n\n[Task suspended awaiting input. To continue, please call this tool again with `task_id`: '{}' and provide the requested information in the `message` parameter.]",
-                    task.id
-                ),
+            let ids = match Self::context(task) {
+                Some(context) => {
+                    format!("`task_id`: '{}' and `context_id`: '{context}',", task.id)
+                }
+                None => format!("`task_id`: '{}'", task.id),
             };
-            content.push(ContentBlock::text(prompt));
+            content.push(ContentBlock::text(
+                if task.status.state == TaskState::AuthRequired {
+                    format!(
+                        "\n\n[Task suspended awaiting authorization. Once the user has given it, please call this tool again with {ids} and say so in the `message` parameter.]"
+                    )
+                } else {
+                    format!(
+                        "\n\n[Task suspended awaiting input. To continue, please call this tool again with {ids} and provide the requested information in the `message` parameter.]"
+                    )
+                },
+            ));
         } else if let Some(context) = Self::context(task) {
             content.push(ContentBlock::text(format!(
                 "[To continue this conversation, call this tool again with `context_id`: '{context}'.]"
@@ -381,15 +387,19 @@ mod tests {
         let agent = |text| message(Role::Agent, text);
         let (note, question) = (agent("found two"), agent("which one?"));
 
-        for said in [vec![note.clone()], vec![question.clone()]] {
-            let state = TaskState::InputRequired;
+        let states = [TaskState::InputRequired, TaskState::AuthRequired];
+        for (state, said) in states
+            .into_iter()
+            .flat_map(|state| [(state, vec![note.clone()]), (state, vec![question.clone()])])
+        {
             let (texts, error) = result_of(state, Some(question.clone()), &said, Some("a map"));
             let expected: &[&str] = match said[0].message_id == question.message_id {
                 true => &["Artifact: a map", "which one?"],
                 false => &["found two", "Artifact: a map", "which one?"],
             };
             assert_eq!(texts[..texts.len() - 1], *expected);
-            assert!(texts.last().unwrap().starts_with("[Task suspended"));
+            let how = texts.last().unwrap();
+            assert!(how.starts_with("[Task suspended") && how.contains("`task_id`: 't'"));
             assert!(!error);
         }
     }

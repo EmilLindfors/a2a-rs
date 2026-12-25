@@ -223,7 +223,9 @@ all name the same task on both sides.
   naming it for another skill is refused rather than moving the task, so an
   answer through `tasks/update` carries the asking call's skill id.
 - A client that did not declare the extension blocks to the end as before,
-  elicitation and cancel-on-disconnect included.
+  elicitation and cancel-on-disconnect included. When its user cannot be asked,
+  or the agent needs an authorization, the call returns with what the agent says
+  and the `task_id` to go on with.
 
 ## A question asked mid-call
 

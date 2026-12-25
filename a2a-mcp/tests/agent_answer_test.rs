@@ -49,10 +49,6 @@ impl AsyncMessageHandler for Diver {
             .history(vec![message.clone()])
             .build();
         tokio::spawn(async move {
-            // The bridge listens for updates once it has the task.
-            while !streaming.has_subscribers(&task_id).await.unwrap() {
-                tokio::task::yield_now().await;
-            }
             for (state, message) in steps {
                 let update = TaskStatusUpdateEvent {
                     task_id: task_id.clone(),

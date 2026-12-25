@@ -9,7 +9,10 @@ use crate::{
 };
 use a2a_rs::{
     adapter::transport::http::HttpClient,
-    domain::{AgentCard, Message, Part, Role, SendCompletion, Task, TaskStateExt, error::A2AError},
+    domain::{
+        AgentCard, Message, Part, Role, SendCompletion, Task, TaskArtifactUpdateEvent, TaskState,
+        TaskStateExt, error::A2AError,
+    },
     port::AsyncMessageHandler,
     port::client::Transport,
 };
@@ -50,6 +53,18 @@ pub const SKILL_ID_METADATA_KEY: &str = "a2a_rs_skill_id";
 /// Makes a task's id from the id of the skill the call is for.
 type MakeTaskId = dyn Fn(&str) -> String + Send + Sync;
 
+/// What an agent says about a task while it works on it.
+pub type TaskUpdates =
+    Pin<Box<dyn Stream<Item = std::result::Result<a2a_rs::StreamItem, A2AError>> + Send>>;
+
+/// The updates a subscription gives, with its failure in place of the first of
+/// them. It matters only once there is something to wait for.
+fn updates_from(
+    subscribed: std::result::Result<Option<TaskUpdates>, A2AError>,
+) -> Option<TaskUpdates> {
+    subscribed.unwrap_or_else(|e| Some(futures::stream::iter([Err(e)]).boxed()))
+}
+
 /// Backend abstraction the bridge uses to reach the wrapped A2A agent.
 ///
 /// Implementations of this trait are responsible for invoking skill messages,
@@ -70,13 +85,34 @@ pub trait BridgeBackend: Send + Sync {
     async fn subscribe(
         &self,
         _task_id: &str,
-    ) -> std::result::Result<
-        Option<
-            Pin<Box<dyn Stream<Item = std::result::Result<a2a_rs::StreamItem, A2AError>> + Send>>,
-        >,
-        A2AError,
-    > {
+    ) -> std::result::Result<Option<TaskUpdates>, A2AError> {
         Ok(None)
+    }
+
+    /// Send a message as [`invoke`](Self::invoke) does, and listen to what the
+    /// agent says from then on.
+    ///
+    /// An agent may say all it has to, and end the task, before it has answered
+    /// the message, so the updates have to begin with the message. The default
+    /// subscribes once it is answered, which will do for a subscription that
+    /// opens with the task as it stands. A backend whose subscription gives only
+    /// what is new has to open it first, as [`HandlerBackend`] does.
+    ///
+    /// Returns no updates for a task that has ended, and where
+    /// [`subscribe`](Self::subscribe) has none to give.
+    async fn invoke_and_listen(
+        &self,
+        task_id: &str,
+        message: &Message,
+        context_id: Option<&str>,
+    ) -> std::result::Result<(Task, Option<TaskUpdates>), A2AError> {
+        let task = self.invoke(task_id, message, context_id).await?;
+        let updates = if TaskResultConverter::is_task_final(&task) {
+            None
+        } else {
+            updates_from(self.subscribe(&task.id).await)
+        };
+        Ok((task, updates))
     }
 
     /// Fetch the current state of a task by ID.
@@ -203,15 +239,21 @@ where
             .await
     }
 
-    async fn subscribe(
+    async fn invoke_and_listen(
         &self,
         task_id: &str,
-    ) -> std::result::Result<
-        Option<
-            Pin<Box<dyn Stream<Item = std::result::Result<a2a_rs::StreamItem, A2AError>> + Send>>,
-        >,
-        A2AError,
-    > {
+        message: &Message,
+        context_id: Option<&str>,
+    ) -> std::result::Result<(Task, Option<TaskUpdates>), A2AError> {
+        let mut updates = updates_from(self.subscribe(task_id).await);
+        let task = self.invoke(task_id, message, context_id).await?;
+        if task.id != task_id {
+            updates = updates_from(self.subscribe(&task.id).await);
+        }
+        Ok((task, updates))
+    }
+
+    async fn subscribe(&self, task_id: &str) -> std::result::Result<Option<TaskUpdates>, A2AError> {
         if let Some(ref sh) = self.streaming_handler {
             let stream = sh.combined_update_stream(task_id, None).await?;
             let mapped = stream.map(|res| {
@@ -600,6 +642,11 @@ enum Drive {
 }
 
 impl Drive {
+    /// Whether the client is still waiting for the answer to its request.
+    fn is_in_request(&self) -> bool {
+        matches!(self, Self::InRequest { .. })
+    }
+
     /// A call whose length nobody can predict has no measurable progress, so
     /// the state stands in for one.
     fn progress_for(state: &buffa::enumeration::EnumValue<a2a_rs::domain::TaskState>) -> f64 {
@@ -832,6 +879,21 @@ impl AgentToMcpBridge {
         task.status = ::buffa::MessageField::some(status);
     }
 
+    /// Bring the bridge's copy of a task up to date with an artifact, or with
+    /// the next part of one.
+    fn apply_artifact(task: &mut Task, event: TaskArtifactUpdateEvent) {
+        if event.append.unwrap_or(false)
+            && let Some(kept) = task
+                .artifacts
+                .iter_mut()
+                .find(|kept| kept.artifact_id == event.artifact.artifact_id)
+        {
+            kept.parts.extend(event.artifact.parts);
+        } else {
+            task.put_artifact(event.artifact);
+        }
+    }
+
     /// The elicitation that asks the MCP client's user what an
     /// `InputRequired` task is waiting for: the status message as the
     /// question, one required string as the answer.
@@ -1004,6 +1066,10 @@ impl AgentToMcpBridge {
     /// `drive` says who is listening and what to do with a question; it is
     /// owned rather than borrowed from the request so this can be spawned and
     /// outlive the `tools/call` that started it.
+    ///
+    /// Where a task stands is looked at in one place, however it was heard of:
+    /// in the answer to a message, from an update, or by asking. An agent is
+    /// free to say it in any of them, and only in one.
     async fn call_skill(
         &self,
         skill_id: &str,
@@ -1018,27 +1084,18 @@ impl AgentToMcpBridge {
             parts.len()
         );
 
-        // Create an A2A message, naming the skill this call is for.
-        let message = Message::builder()
-            .role(Role::User)
-            .parts(parts)
-            .metadata(Self::skill_metadata(skill_id))
-            .message_id(uuid::Uuid::new_v4().to_string())
-            .build();
-
         let mut cancel_guard = TaskCancelGuard {
             backend: self.backend.clone(),
             task_id: Some(task_id.to_string()),
         };
 
-        // Dispatch to the configured backend (HTTP or in-process).
-        let mut task = match self.backend.invoke(task_id, &message, context_id).await {
-            Ok(task) => task,
+        let (mut task, mut updates) = match self.send(skill_id, task_id, context_id, parts).await {
+            Ok(sent) => sent,
             Err(e) => {
                 // A message the agent refused started nothing, and the task it
                 // was for may be waiting for another.
                 cancel_guard.task_id = None;
-                return Err(A2aMcpError::AgentCommunication(e.to_string()));
+                return Err(e);
             }
         };
 
@@ -1046,132 +1103,64 @@ impl AgentToMcpBridge {
         cancel_guard.task_id = Some(task.id.clone());
         self.record(&task, &drive).await;
 
-        if !TaskResultConverter::is_task_final(&task) {
-            let stream_opt = self
-                .backend
-                .subscribe(&task.id)
-                .await
-                .map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))?;
+        let answered = TaskResultConverter::is_task_final(&task);
+        let mut last_progress: f64 = 0.0;
+        let mut poll_count = 0;
+        while !TaskResultConverter::is_task_final(&task) {
+            if task.status.state == TaskState::InputRequired {
+                let Some(answer) = self.ask_for_input(&task, &drive).await else {
+                    debug!(
+                        "No input obtainable for task {}; leaving it for the caller",
+                        task.id
+                    );
+                    break;
+                };
+                let context_id = Self::context_of(&task);
+                let parts = vec![Part::text(answer)];
+                (task, updates) = self.send(skill_id, task_id, context_id, parts).await?;
+                self.record(&task, &drive).await;
+                continue;
+            }
+            // The agent may go on by itself once the user has signed in, and a
+            // task goes on listening for that. A call has to return: until it
+            // does, nobody has told the user to.
+            if task.status.state == TaskState::AuthRequired && drive.is_in_request() {
+                break;
+            }
 
-            if let Some(mut stream) = stream_opt {
-                debug!("Subscribed to task stream for task: {}", task.id);
-                let mut last_progress: f64 = 0.0;
-                while let Some(item_res) = stream.next().await {
-                    let item =
-                        item_res.map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))?;
-                    match item {
-                        a2a_rs::StreamItem::Task(t) => {
-                            debug!("Stream initial task for {}: {:?}", t.id, t.status.state);
-                            task = t;
-                            self.record(&task, &drive).await;
-                            drive.progress(&task, &mut last_progress).await;
-
-                            if task.status.state == a2a_rs::domain::TaskState::InputRequired
-                                && !self
-                                    .answer_input_required(&mut task, skill_id, task_id, &drive)
-                                    .await?
-                            {
-                                break;
-                            }
-
-                            if TaskResultConverter::is_task_final(&task) {
-                                break;
-                            }
-                        }
-                        a2a_rs::StreamItem::StatusUpdate(event) => {
-                            debug!(
-                                "Stream status update for {}: {:?}",
-                                task.id, event.status.state
-                            );
-                            Self::apply_status(&mut task, event.status);
-                            self.record(&task, &drive).await;
-                            drive.progress(&task, &mut last_progress).await;
-
-                            if task.status.state == a2a_rs::domain::TaskState::InputRequired
-                                && !self
-                                    .answer_input_required(&mut task, skill_id, task_id, &drive)
-                                    .await?
-                            {
-                                break;
-                            }
-
-                            if TaskResultConverter::is_task_final(&task) {
-                                break;
-                            }
-                        }
-                        a2a_rs::StreamItem::ArtifactUpdate(event) => {
-                            debug!(
-                                "Stream artifact update for {}: {}",
-                                task.id, event.artifact.artifact_id
-                            );
-                            if event.append.unwrap_or(false) {
-                                if let Some(existing) = task
-                                    .artifacts
-                                    .iter_mut()
-                                    .find(|a| a.artifact_id == event.artifact.artifact_id)
-                                {
-                                    existing.parts.extend(event.artifact.parts.clone());
-                                } else {
-                                    task.artifacts.push(event.artifact);
-                                }
-                            } else if let Some(pos) = task
-                                .artifacts
-                                .iter()
-                                .position(|a| a.artifact_id == event.artifact.artifact_id)
-                            {
-                                task.artifacts[pos] = event.artifact;
-                            } else {
-                                task.artifacts.push(event.artifact);
-                            }
-                            self.record(&task, &drive).await;
-                        }
+            if let Some(updates) = &mut updates {
+                let Some(update) = updates.next().await else {
+                    break;
+                };
+                match update.map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))? {
+                    a2a_rs::StreamItem::Task(now) => {
+                        task = now;
+                        drive.progress(&task, &mut last_progress).await;
+                    }
+                    a2a_rs::StreamItem::StatusUpdate(event) => {
+                        Self::apply_status(&mut task, event.status);
+                        drive.progress(&task, &mut last_progress).await;
+                    }
+                    a2a_rs::StreamItem::ArtifactUpdate(event) => {
+                        Self::apply_artifact(&mut task, event);
                     }
                 }
             } else {
-                debug!(
-                    "Streaming not supported, falling back to polling for task: {}",
-                    task.id
-                );
-                let mut last_state = task.status.state;
-                let mut poll_count = 0;
-                loop {
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                    poll_count += 1;
-                    drive.polled(poll_count).await;
-
-                    if let Ok(Some(updated_task)) = self.backend.get_task(&task.id).await {
-                        task = updated_task;
-                        self.record(&task, &drive).await;
-
-                        if task.status.state != last_state {
-                            debug!(
-                                "Polled task {} state changed to: {:?}",
-                                task.id, task.status.state
-                            );
-                            last_state = task.status.state;
-                        }
-
-                        if task.status.state == a2a_rs::domain::TaskState::InputRequired
-                            && !self
-                                .answer_input_required(&mut task, skill_id, task_id, &drive)
-                                .await?
-                        {
-                            break;
-                        }
-
-                        if TaskResultConverter::is_task_final(&task) {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+                poll_count += 1;
+                drive.polled(poll_count).await;
+                let Ok(Some(now)) = self.backend.get_task(&task.id).await else {
+                    break;
+                };
+                task = now;
             }
+            debug!("Task {} is now {:?}", task.id, task.status.state);
+            self.record(&task, &drive).await;
+        }
 
-            // Do a final query to fetch the full task history and final state if supported
-            if let Ok(Some(final_task)) = self.backend.get_task(&task.id).await {
-                task = final_task;
-            }
+        // Do a final query to fetch the full task history and final state if supported
+        if !answered && let Ok(Some(final_task)) = self.backend.get_task(&task.id).await {
+            task = final_task;
         }
 
         self.record(&task, &drive).await;
@@ -1194,44 +1183,25 @@ impl AgentToMcpBridge {
         Ok(result)
     }
 
-    /// A task that stopped to ask something: answered where there is somebody
-    /// to ask, parked where there is not.
-    ///
-    /// `true` when the answer went back to the agent and `task` now holds
-    /// what it said next, so the caller keeps driving. `false` when the
-    /// question stands — the client has no elicitation capability, the user
-    /// declined, or the call is a task, where `InputRequired` is a state the
-    /// client answers with `tasks/update` rather than a question the bridge
-    /// raises on its own.
-    async fn answer_input_required(
+    /// Send the agent the user's next message on a task, naming the skill it is
+    /// for, and listen to what comes of it.
+    async fn send(
         &self,
-        task: &mut Task,
         skill_id: &str,
         task_id: &str,
-        drive: &Drive,
-    ) -> Result<bool> {
-        let Some(response_text) = self.ask_for_input(task, drive).await else {
-            debug!(
-                "No input obtainable for task {}; leaving it for the caller",
-                task.id
-            );
-            return Ok(false);
-        };
-
-        let reply_msg = Message::builder()
+        context_id: Option<&str>,
+        parts: Vec<Part>,
+    ) -> Result<(Task, Option<TaskUpdates>)> {
+        let message = Message::builder()
             .role(Role::User)
-            .parts(vec![Part::text(response_text)])
+            .parts(parts)
             .metadata(Self::skill_metadata(skill_id))
             .message_id(uuid::Uuid::new_v4().to_string())
             .build();
-
-        *task = self
-            .backend
-            .invoke(task_id, &reply_msg, Self::context_of(task))
+        self.backend
+            .invoke_and_listen(task_id, &message, context_id)
             .await
-            .map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))?;
-        self.record(task, drive).await;
-        Ok(true)
+            .map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))
     }
 
     /// The drive for a call the request is waiting on.

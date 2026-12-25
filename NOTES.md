@@ -1200,6 +1200,18 @@ can be spawned. Everything else is one `call_skill`, which used to hold a
 verbatim copy of the message loop per code path, and a copy is where a feature
 lands on one path and not the other.
 
+**A call returns for an authorization, a task goes on listening.** (2026-12-25)
+An agent that needs one says so with `AuthRequired`, and may go on by itself when
+the user has given it, without another message. So waiting looks right, and the
+bridge did. But the user acts only when told to, and a call tells nobody anything
+until it returns: it ran into the client's timeout, and the text saying where to
+sign in was lost. A client that holds a task reads the state and the text with
+`tasks/get`, so there the bridge keeps listening for the agent to go on.
+
+The bridge does not raise an elicitation for it, as it does for `InputRequired`.
+MCP forbids asking for a credential with a form, and the agent's text may do just
+that.
+
 **A detached call has to write down what happened to it.** (2026-09-07) Two
 holes, both from nobody waiting on the return value. The task id is handed to
 the client before the agent has replied, so `tasks/get` had nothing to answer
