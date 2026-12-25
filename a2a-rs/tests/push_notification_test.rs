@@ -441,3 +441,83 @@ async fn an_unknown_task_has_no_webhooks_to_speak_of() {
     let (status, answer) = call(&agent, "DELETE", path, Value::Null).await;
     assert!(status.is_success(), "{status}: {answer}");
 }
+
+/// Whoever may talk to an agent may name it a webhook, and the call comes from the
+/// agent's own machine. One that is open to others can refuse to call what only
+/// that machine or its network can reach.
+async fn a_public_agent_calls_nothing_behind_it<S>(storage: S, notifier: Arc<dyn AsyncPushNotifier>)
+where
+    S: AsyncTaskLifecycle + AsyncTaskQuery + AsyncNotificationManager + Clone + 'static,
+{
+    let agent = rest_agent(storage.clone(), notifier);
+    for url in [
+        "http://localhost:15020/quitquitquit",
+        "https://admin.localhost/hook",
+        "http://127.0.0.1:15020/quitquitquit",
+        "http://[::1]/hook",
+        "https://10.0.0.7/hook",
+        "https://[::ffff:10.0.0.7]/hook",
+        "https://0x0a000007/hook",
+    ] {
+        let (status, body) = call(&agent, "POST", "/message:send", message_with_webhook(url)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{url}: {body}");
+    }
+    // Being refused, none of them left a task behind.
+    let listed = storage.list(&ListTasksParams::default()).await.unwrap();
+    assert_eq!(listed.total_size, 0);
+
+    let (task, context) = ("t".parse().unwrap(), "c".parse().unwrap());
+    storage.create(&task, &context).await.unwrap();
+    let hook = json!({ "url": "https://example.com/hook" });
+    let path = "/tasks/t/pushNotificationConfigs";
+    let (status, body) = call(&agent, "POST", path, hook).await;
+    assert!(status.is_success(), "{status}: {body}");
+}
+
+fn public_only() -> HttpPushNotificationSender {
+    HttpPushNotificationSender::public_only()
+        .unwrap()
+        .with_max_retries(0)
+}
+
+#[tokio::test]
+async fn a_public_agent_calls_nothing_behind_it_in_memory() {
+    let storage = InMemoryTaskStorage::with_push_sender(public_only());
+    let notifier = storage.push_notifier();
+    a_public_agent_calls_nothing_behind_it(storage, notifier).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_public_agent_calls_nothing_behind_it_with_sql() {
+    let storage = a2a_rs::adapter::storage::SqlxTaskStorage::builder("sqlite::memory:")
+        .push_sender(public_only())
+        .connect()
+        .await
+        .unwrap();
+    let notifier = storage.push_notifier();
+    a_public_agent_calls_nothing_behind_it(storage, notifier).await;
+}
+
+/// What a name leads to can change after the webhook is set, so it is looked at when
+/// the webhook is called.
+#[tokio::test]
+async fn a_name_that_leads_behind_a_public_agent_is_not_called() {
+    let webhook = Webhook::answering([]).await;
+    let config = TaskPushNotificationConfig {
+        url: webhook.url.replace("127.0.0.1", "localhost"),
+        ..webhook.config()
+    };
+    for config in [&config, &webhook.config()] {
+        let sent = public_only().send_status_update(config, &working()).await;
+        let why = sent.unwrap_err().to_string();
+        assert!(why.contains("public address"), "{why}");
+    }
+    assert_eq!(webhook.states(), [""; 0]);
+
+    sender()
+        .send_status_update(&config, &working())
+        .await
+        .unwrap();
+    assert_eq!(webhook.states(), ["TASK_STATE_WORKING"]);
+}

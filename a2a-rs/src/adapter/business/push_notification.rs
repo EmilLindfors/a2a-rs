@@ -9,12 +9,14 @@ use async_trait::async_trait;
 use futures::StreamExt;
 #[cfg(feature = "http-client")]
 use reqwest::{
-    Client,
+    Client, ClientBuilder,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
     redirect,
 };
 use tokio::sync::Mutex;
 
+#[cfg(feature = "http-client")]
+use super::public_address::{PublicAddresses, may_be_public};
 #[cfg(feature = "http-client")]
 use crate::adapter::error::{HttpClientError, describe_error};
 #[cfg(feature = "http-client")]
@@ -27,6 +29,14 @@ use crate::port::AsyncPushNotifier;
 /// Interface for a push notification sender
 #[async_trait]
 pub trait PushNotificationSender: Send + Sync {
+    /// Refuse a webhook that this sender would not call.
+    ///
+    /// A store asks before it takes a webhook, so that the client hears of it. A
+    /// sender that wraps another has to pass the question on.
+    fn check(&self, _config: &TaskPushNotificationConfig) -> Result<(), A2AError> {
+        Ok(())
+    }
+
     /// Send a status update notification
     async fn send_status_update(
         &self,
@@ -88,6 +98,9 @@ where
 pub struct HttpPushNotificationSender {
     /// HTTP client for sending notifications
     client: Client,
+    /// Whether it calls webhooks on public addresses only. `client` sees to that
+    /// for a name, and is not asked about an address.
+    public_only: bool,
     /// Timeout in seconds
     timeout: u64,
     /// Maximum number of retries
@@ -120,11 +133,46 @@ impl HttpPushNotificationSender {
     /// Create a push notification sender, reporting an HTTP client that will
     /// not build rather than panicking.
     pub fn try_new() -> Result<Self, A2AError> {
+        Self::over(Client::builder())
+    }
+
+    /// Create a push notification sender for an agent that is open to others. It
+    /// calls webhooks on public addresses only.
+    ///
+    /// A client names the URL, and the call comes from this machine. A webhook on
+    /// `localhost`, which a store takes for the sake of development, reaches what
+    /// listens there for local callers, and one on a private address reaches the
+    /// network around. The specification asks an agent to refuse both (§13.2).
+    ///
+    /// A URL that says so itself is refused when the webhook is set. A name is
+    /// looked up when it is called, and only its public addresses are connected
+    /// to. For that to hold the calls are made directly, and not through a proxy
+    /// that the environment names.
+    ///
+    /// ```no_run
+    /// use a2a_rs::adapter::{HttpPushNotificationSender, InMemoryTaskStorage};
+    ///
+    /// # fn main() -> Result<(), a2a_rs::A2AError> {
+    /// let sender = HttpPushNotificationSender::public_only()?;
+    /// let storage = InMemoryTaskStorage::with_push_sender(sender);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn public_only() -> Result<Self, A2AError> {
+        let client = Client::builder().no_proxy().dns_resolver(PublicAddresses);
+        Ok(Self {
+            public_only: true,
+            ..Self::over(client)?
+        })
+    }
+
+    fn over(client: ClientBuilder) -> Result<Self, A2AError> {
         // A redirect leads to an address that nobody has checked, and would be
         // given the token. Most of them also make a GET without a body of a POST.
-        let client = Client::builder().redirect(redirect::Policy::none()).build();
+        let client = client.redirect(redirect::Policy::none()).build();
         Ok(Self {
             client: client.map_err(HttpClientError::Reqwest)?,
+            public_only: false,
             timeout: 30,      // Default timeout in seconds
             max_retries: 3,   // Default max retries
             backoff_ms: 1000, // Default backoff in milliseconds (1 second)
@@ -159,6 +207,7 @@ impl HttpPushNotificationSender {
         config: &TaskPushNotificationConfig,
         update: StreamResponse,
     ) -> Result<(), A2AError> {
+        self.check(config)?;
         let headers = headers(config)?;
         let mut retries = 0;
         loop {
@@ -265,6 +314,18 @@ async fn excerpt(mut answer: reqwest::Response) -> String {
 #[cfg(feature = "http-client")]
 #[async_trait]
 impl PushNotificationSender for HttpPushNotificationSender {
+    fn check(&self, config: &TaskPushNotificationConfig) -> Result<(), A2AError> {
+        let url = url::Url::parse(&config.url).ok();
+        let host = url.as_ref().and_then(url::Url::host);
+        if self.public_only && !host.is_some_and(may_be_public) {
+            return Err(A2AError::ValidationError {
+                field: "url".to_string(),
+                message: "Webhook URL must lead to a public address".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     async fn send_status_update(
         &self,
         config: &TaskPushNotificationConfig,
@@ -328,6 +389,11 @@ impl PushNotificationRegistry {
             sender,
             registry: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Refuse a webhook that the sender would not call.
+    pub(crate) fn check(&self, config: &TaskPushNotificationConfig) -> Result<(), A2AError> {
+        self.sender.check(config)
     }
 
     /// Add a webhook to a task, or replace the one with the same id.
@@ -432,5 +498,28 @@ impl AsyncPushNotifier for PushNotificationRegistry {
         event: &TaskArtifactUpdateEvent,
     ) -> Result<(), A2AError> {
         self.send_artifact_update(task_id, event).await
+    }
+}
+
+#[cfg(all(test, feature = "http-client"))]
+mod tests {
+    use super::*;
+
+    /// The client looks a name up when it connects, and gets public addresses only.
+    #[tokio::test]
+    async fn a_public_sender_connects_to_public_addresses_only() {
+        let sender = HttpPushNotificationSender {
+            // `check` knows `localhost` by its name, and nothing would be looked up.
+            public_only: false,
+            max_retries: 0,
+            ..HttpPushNotificationSender::public_only().unwrap()
+        };
+        let config = TaskPushNotificationConfig {
+            url: "http://localhost:9/hook".to_string(),
+            ..Default::default()
+        };
+        let sent = sender.post(&config, StreamResponse::default()).await;
+        let why = sent.unwrap_err().to_string();
+        assert!(why.contains("localhost has no public address"), "{why}");
     }
 }

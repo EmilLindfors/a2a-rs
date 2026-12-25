@@ -4,6 +4,8 @@
 pub mod agent_info;
 #[cfg(feature = "server")]
 pub mod message_handler;
+#[cfg(all(feature = "server", feature = "http-client"))]
+mod public_address;
 #[cfg(feature = "server")]
 pub mod push_notification;
 

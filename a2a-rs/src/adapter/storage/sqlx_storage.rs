@@ -317,6 +317,9 @@ impl SqlxStorageBuilder {
 
     /// Deliver push notifications through this sender rather than the default
     /// (HTTP with the `http-client` feature, a no-op without it).
+    ///
+    /// `HttpPushNotificationSender::public_only` is the one for an agent that is
+    /// open to others.
     pub fn push_sender(mut self, sender: impl PushNotificationSender + 'static) -> Self {
         self.push_sender = Some(Arc::new(sender));
         self
@@ -1767,6 +1770,7 @@ impl AsyncNotificationManager for SqlxTaskStorage {
         &self,
         config: &TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
+        self.push_sender.check(config)?;
         let mut config = config.clone();
         if config.id.is_empty() {
             config.id = uuid::Uuid::new_v4().to_string();

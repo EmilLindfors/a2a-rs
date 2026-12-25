@@ -133,7 +133,10 @@ impl InMemoryTaskStorage {
         }
     }
 
-    /// Create a new task storage with a custom push notification sender
+    /// Create a new task storage with a custom push notification sender.
+    ///
+    /// `HttpPushNotificationSender::public_only` is the one for an agent that is
+    /// open to others.
     pub fn with_push_sender(push_sender: impl PushNotificationSender + 'static) -> Self {
         let push_registry = PushNotificationRegistry::new(push_sender);
 
@@ -791,6 +794,9 @@ impl AsyncNotificationManager for InMemoryTaskStorage {
         &self,
         config: &TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
+        // Before anything is said of the task: one that is missing is made for the
+        // webhook of a message, and is not wanted if the webhook is refused.
+        self.push_notification_registry.check(config)?;
         // Held until the webhook is set, or a sweep could take the task in
         // between and leave the webhook behind.
         let tasks = self.tasks.lock().await;

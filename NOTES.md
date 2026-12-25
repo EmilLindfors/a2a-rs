@@ -379,6 +379,19 @@ not know, and a webhook deleted through it would have stayed, without a word.
 Setting one fails there instead, and says so. SQLite's `INSERT OR REPLACE` names
 no key and works on either.
 
+**A webhook on this machine is fine until strangers can name one.** (2026-12-25)
+
+The specification asks an agent to refuse webhooks on local and private addresses
+(§13.2). Refusing them for everyone would end development against `localhost` and
+break a fleet that shares a machine or a network. So it is a sender to choose,
+`HttpPushNotificationSender::public_only`, where strangers can send a message.
+
+It checks the address in the client's resolver, which hands out the one that is
+connected to. A check of the name when the webhook is set is worth little by
+itself, since the name's owner can point it somewhere else a minute later. There
+are two ways around a resolver. A redirect can name an address outright, and no
+sender follows one. A proxy looks names up by itself, and this sender uses none.
+
 **Passing against one foreign SDK says little about the next.** (2026-12-25)
 
 `a2acli` passed against upstream's Rust `helloworld-server` in August, and in

@@ -13,6 +13,10 @@ they were written with. Released sections below are untouched.
 
 ### Added
 
+- **An agent that is open to others can refuse webhooks that lead behind it (`a2a-rs`)**: whoever may talk to an agent may name it a webhook, and it is the agent that makes the call. `HttpPushNotificationSender::public_only` calls public addresses only, so nobody gets at what listens on the agent's own machine or in its network that way. It goes to `InMemoryTaskStorage::with_push_sender` or `SqlxStorageBuilder::push_sender`. A URL that names such an address is refused when the webhook is set, and a name that leads to one when it is called.
+  - Without it `http://localhost` is taken as before, for development and for agents that share a machine.
+  - `PushNotificationSender::check` is new. A sender of your own can refuse a webhook with it, and takes every one if it does not implement it.
+
 - **An introspected token's other claims reach the principal (`a2a-rs`)**:
   `OAuth2Authenticator::with_introspection` keeps every member of the
   response it has no field for, such as `groups`, as an attribute holding
