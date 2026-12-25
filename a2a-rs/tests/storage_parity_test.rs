@@ -11,11 +11,18 @@
 //! answers side by side.
 //!
 //! So the assertions live once and the backends are the parameter. Anything
-//! added here has to hold for both, which is the property the `Any`-driver work
-//! was for and the one nothing was checking.
+//! added here has to hold for all of them, which is the property the
+//! `Any`-driver work was for and the one nothing was checking.
 
-use a2a_rs::domain::{A2AError, ListTasksParams, Message, TaskState};
+#[cfg(feature = "postgres")]
+#[path = "common/postgres.rs"]
+mod database;
+
+use std::time::Duration;
+
+use a2a_rs::domain::{A2AError, ListTasksParams, Message, Task, TaskState};
 use a2a_rs::port::{AsyncTaskArtifacts, AsyncTaskLifecycle, AsyncTaskQuery, AsyncTaskVersioning};
+use chrono::{DateTime, SubsecRound, Utc};
 
 fn tid(s: &str) -> a2a_rs::domain::TaskId {
     s.parse().unwrap()
@@ -199,23 +206,108 @@ where
     );
 }
 
+/// When a task says its status was set.
+fn set_at(task: &Task) -> DateTime<Utc> {
+    task.status
+        .timestamp_utc()
+        .expect("a status says when it was set")
+}
+
+/// A status carries the time it was set, however long afterwards it is read and
+/// whatever else is written to the task in the meantime.
+///
+/// `SqlxTaskStorage` stamped every task it read with the time of the read, so a
+/// client polling a settled task saw its status time move forward on every
+/// call, and nothing could ask when a task had finished (#146).
+async fn a_status_keeps_the_time_it_was_set<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncTaskArtifacts + AsyncTaskQuery + AsyncTaskVersioning,
+{
+    for (name, how) in [
+        ("when-created", "create"),
+        ("when-updated", "update_status"),
+        ("when-checked", "update_status_checked"),
+        ("when-canceled", "cancel"),
+    ] {
+        let id = tid(name);
+        // To the millisecond, the coarsest clock of the three backends.
+        let before = Utc::now().trunc_subsecs(3);
+        let created = storage.create(&id, &cid(name)).await.unwrap();
+        let set = match how {
+            "create" => created,
+            "update_status" => storage
+                .update_status(&id, TaskState::Completed, Some(agent_says("done")))
+                .await
+                .unwrap(),
+            "update_status_checked" => {
+                let version = storage.version(&id).await.unwrap();
+                storage
+                    .update_status_checked(&id, version, TaskState::Working, None)
+                    .await
+                    .unwrap()
+                    .task
+            }
+            _ => storage.cancel(&id).await.unwrap(),
+        };
+        let after = Utc::now();
+        assert!(
+            (before..=after).contains(&set_at(&set)),
+            "[{label}] {how} set the status between {before} and {after}, not at {}",
+            set_at(&set)
+        );
+
+        // Long enough that the time of a read cannot pass for the time it was
+        // set. The artifact is a write that is not a status.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        storage.put_artifact(&id, said("a", "late")).await.unwrap();
+        let read = storage.get(&id, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let read_again = storage.get(&id, None).await.unwrap();
+        let listed = storage
+            .list(&ListTasksParams {
+                context_id: Some(name.to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        for (reader, task) in [
+            ("get", &read),
+            ("a second get", &read_again),
+            ("list", &listed.tasks[0]),
+        ] {
+            assert_eq!(
+                set_at(task),
+                set_at(&set),
+                "[{label}] {reader} after {how} must give the time the status was set"
+            );
+        }
+    }
+}
+
 /// Every backend runs every assertion above. A backend added later gets one
 /// call here and inherits the lot.
+///
+/// `$build` answers `None` for a backend this run cannot reach, and the suite
+/// skips it.
 macro_rules! parity_suite {
     ($name:ident, $label:expr, $build:expr) => {
         #[tokio::test]
         async fn $name() {
-            let storage = $build.await;
+            let Some(storage) = $build.await else {
+                return;
+            };
             a_completed_task_keeps_its_message(&storage, $label).await;
             a_status_with_no_message_clears_the_last(&storage, $label).await;
             a_canceled_task_says_why(&storage, $label).await;
             a_kept_artifact_is_read_back(&storage, $label).await;
+            a_status_keeps_the_time_it_was_set(&storage, $label).await;
         }
     };
 }
 
 parity_suite!(in_memory_storage_is_consistent, "inmemory", async {
-    a2a_rs::InMemoryTaskStorage::new()
+    Some(a2a_rs::InMemoryTaskStorage::new())
 });
 
 #[cfg(feature = "sqlx-storage")]
@@ -225,8 +317,21 @@ parity_suite!(sqlx_storage_is_consistent, "sqlx/sqlite", async {
         .url("sqlite::memory:".to_string())
         .max_connections(1)
         .build();
-    SqlxStorageBuilder::from_config(&config)
-        .connect()
-        .await
-        .expect("sqlite in-memory storage")
+    Some(
+        SqlxStorageBuilder::from_config(&config)
+            .connect()
+            .await
+            .expect("sqlite in-memory storage"),
+    )
+});
+
+#[cfg(feature = "postgres")]
+parity_suite!(postgres_storage_is_consistent, "sqlx/postgres", async {
+    use a2a_rs::adapter::storage::SqlxTaskStorage;
+    let url = database::fresh_database("a2a_parity").await?;
+    Some(
+        SqlxTaskStorage::new(&url)
+            .await
+            .expect("connect to the suite's database"),
+    )
 });

@@ -130,6 +130,36 @@ async fn a_task_round_trips_through_every_column() {
     );
 }
 
+/// A task 0.12.2 stored keeps the time it stored, whatever time zone the
+/// session reads it in: the time is rendered to text by the server, and a
+/// `timestamptz` renders in the session's zone unless it is told otherwise.
+#[tokio::test]
+async fn a_task_an_older_build_wrote_keeps_its_stored_time() {
+    let storage = storage_or_skip!();
+    let id = tid();
+
+    sqlx::any::install_default_drivers();
+    let raw = sqlx::AnyPool::connect(&postgres_url().unwrap())
+        .await
+        .expect("connect");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO tasks (id, context_id, status_state, artifacts) \
+         VALUES ('{id}', 'old', 'completed', '[]'); \
+         INSERT INTO task_history (task_id, context_id, status_state, timestamp) VALUES \
+         ('{id}', 'old', 'submitted', '2026-12-01 09:00:00.25+02'), \
+         ('{id}', 'old', 'completed', '2026-12-01 09:15:00.123456+02');"
+    )))
+    .execute(&raw)
+    .await
+    .expect("write the task the way 0.12.2 did");
+
+    let task = storage.get(&id, None).await.expect("get");
+    assert_eq!(
+        task.status.timestamp_utc().unwrap().to_rfc3339(),
+        "2026-12-01T07:15:00.123456+00:00"
+    );
+}
+
 /// `update_status_checked` is a conditional UPDATE whose row count decides the
 /// answer, and the version column is read back as a 64-bit integer — which is
 /// why the PostgreSQL schema declares it BIGINT.

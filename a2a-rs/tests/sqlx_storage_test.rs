@@ -885,6 +885,42 @@ mod sqlx_tests {
         Ok(())
     }
 
+    /// A task 0.12.2 stored keeps the time it stored. Its history rows hold what
+    /// `datetime('now')` wrote, which stops at the second, and a build that died
+    /// between writing the task and writing its first history row left none at
+    /// all; the task's own `updated_at` is the nearest thing to it.
+    #[tokio::test]
+    async fn a_task_an_older_build_wrote_keeps_its_stored_time()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let url = format!("sqlite:{}?mode=rwc", dir.path().join("a2a.db").display());
+        let storage = SqlxTaskStorage::new(&url).await?;
+
+        let raw = sqlx::AnyPool::connect(&url).await?;
+        sqlx::raw_sql(
+            "INSERT INTO tasks (id, context_id, status_state, artifacts, updated_at) VALUES \
+             ('settled', 'old', 'completed', '[]', '2026-12-01 09:30:00'), \
+             ('cut-short', 'old', 'submitted', '[]', '2026-12-01 09:45:00'); \
+             INSERT INTO task_history (task_id, context_id, status_state, timestamp) VALUES \
+             ('settled', 'old', 'submitted', '2026-12-01 09:00:00'), \
+             ('settled', 'old', 'completed', '2026-12-01 09:15:00');",
+        )
+        .execute(&raw)
+        .await?;
+
+        let settled = storage.get(&tid("settled"), None).await?;
+        assert_eq!(
+            settled.status.timestamp_utc().unwrap().to_rfc3339(),
+            "2026-12-01T09:15:00+00:00"
+        );
+        let cut_short = storage.get(&tid("cut-short"), None).await?;
+        assert_eq!(
+            cut_short.status.timestamp_utc().unwrap().to_rfc3339(),
+            "2026-12-01T09:45:00+00:00"
+        );
+        Ok(())
+    }
+
     // --- the state bag -------------------------------------------------------
 
     fn key(raw: &str) -> a2a_rs::domain::StateKey {

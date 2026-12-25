@@ -4,8 +4,8 @@
 //! [`SqlxTaskStorage`](super::SqlxTaskStorage) runs on sqlx's `Any` driver, so
 //! one set of queries reaches either backend — but `Any` passes SQL through
 //! verbatim, and the two dialects do not spell everything the same way. This
-//! module holds every difference: parameter placeholders, the two upserts, the
-//! timestamp comparison, and which migration files to run.
+//! module holds every difference: parameter placeholders, the two upserts, how
+//! a timestamp is written, read and compared, and which migration files to run.
 //!
 //! Anything not here is identical on both, which is the point. A second copy of
 //! the queries is how two backends drift apart.
@@ -85,6 +85,66 @@ impl Dialect {
             Self::Postgres => {
                 "INSERT INTO contexts (id, owner, claim) VALUES ($1, $2, $3) \
                  ON CONFLICT (id) DO NOTHING"
+            }
+        }
+    }
+
+    /// Append a status to a task's history, and hand back when it was set.
+    ///
+    /// The time is written out rather than left to the column's default, which
+    /// is not quite it on either backend. SQLite's `datetime('now')` stops at
+    /// the second; a row an older build wrote keeps its whole second, and the
+    /// two spellings still compare as text, since one is a prefix of the other.
+    /// PostgreSQL's `now()` is when the transaction opened, and one that then
+    /// waited for the task's row would record a time before the status it
+    /// replaced.
+    ///
+    /// `context_id` is denormalized from `tasks` at insert rather than joined at
+    /// read: a task's context never changes, and rebuilding a conversation for
+    /// the model is the hottest read there is.
+    pub(super) fn insert_status(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "INSERT INTO task_history \
+                 (task_id, context_id, status_state, message, \"timestamp\") \
+                 VALUES (?, (SELECT context_id FROM tasks WHERE id = ?), ?, ?, \
+                 strftime('%Y-%m-%d %H:%M:%f', 'now')) \
+                 RETURNING strftime('%Y-%m-%dT%H:%M:%fZ', \"timestamp\") AS status_at"
+            }
+            Self::Postgres => {
+                "INSERT INTO task_history \
+                 (task_id, context_id, status_state, message, \"timestamp\") \
+                 VALUES ($1, (SELECT context_id FROM tasks WHERE id = $2), $3, $4, \
+                 statement_timestamp()) \
+                 RETURNING to_char(\"timestamp\" AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS status_at"
+            }
+        }
+    }
+
+    /// When a task's current status was set, for a `SELECT … FROM tasks`: the
+    /// time on its newest `task_history` row, as RFC 3339 text.
+    ///
+    /// Not `tasks.updated_at`, which every write to the task moves — an artifact
+    /// kept on a task is not a new status. It is the fallback for a task with no
+    /// history row, which a build that wrote the two separately could leave
+    /// behind by stopping between them.
+    ///
+    /// Text because the `Any` driver cannot decode a `timestamptz`, and newest by
+    /// `id` because that is the order the rows were written in, where two of
+    /// them can carry the same time.
+    pub(super) fn status_at(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(\
+                 (SELECT \"timestamp\" FROM task_history WHERE task_id = tasks.id \
+                 ORDER BY task_history.id DESC LIMIT 1), tasks.updated_at)) AS status_at"
+            }
+            Self::Postgres => {
+                "to_char(COALESCE(\
+                 (SELECT \"timestamp\" FROM task_history WHERE task_id = tasks.id \
+                 ORDER BY task_history.id DESC LIMIT 1), tasks.updated_at) AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS status_at"
             }
         }
     }

@@ -87,12 +87,6 @@ use super::database_config::DatabaseType;
 #[cfg(feature = "sqlx-storage")]
 use super::dialect::Dialect;
 
-/// The task columns this store reads, spelled out rather than `SELECT *`.
-///
-/// Both tables carry timestamps the `Any` driver cannot decode — it handles
-/// text, integers, floats, booleans and bytes — and a row is converted whole, so
-/// selecting a column nobody reads fails the query on PostgreSQL.
-#[cfg(feature = "sqlx-storage")]
 /// The `status_state` spelling of a task state.
 ///
 /// One copy. It was written out at five sites — three that update a task, one
@@ -114,18 +108,32 @@ fn state_str(state: TaskState) -> &'static str {
     }
 }
 
-/// The `status_message` column value for a status carrying `message`.
+/// What the message columns hold for a status carrying `message`.
 ///
 /// `None` is an answer rather than an absence to skip: the message belongs to
 /// the *current* status, so a transition carrying none has to clear what the
 /// last one left. `Task::update_status` replaces the whole `TaskStatus`, and
 /// this is the storage-side half of that.
 #[cfg(feature = "sqlx-storage")]
-fn status_message_json(message: Option<&Message>) -> Option<String> {
-    message.map(|m| serde_json::to_string(m).unwrap_or_default())
+fn message_json(message: Option<&Message>) -> Result<Option<String>, A2AError> {
+    message
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| A2AError::DatabaseError(format!("Failed to serialize message: {e}")))
 }
 
-const TASK_COLUMNS: &str = "id, context_id, status_state, status_message, metadata, artifacts";
+/// Read a time the dialect rendered with [`Dialect::status_at`].
+#[cfg(feature = "sqlx-storage")]
+fn parse_status_at(text: &str) -> Result<::buffa_types::google::protobuf::Timestamp, A2AError> {
+    let at = chrono::DateTime::parse_from_rfc3339(text).map_err(|e| {
+        A2AError::DatabaseError(format!("Failed to parse status time {text:?}: {e}"))
+    })?;
+    Ok(::buffa_types::google::protobuf::Timestamp {
+        seconds: at.timestamp(),
+        nanos: at.timestamp_subsec_nanos() as i32,
+        ..Default::default()
+    })
+}
 
 /// How many events per task [`SqlxTaskStorage`] keeps for stream resumption.
 ///
@@ -810,10 +818,23 @@ impl SqlxTaskStorage {
     /// It is also where the SQL is asserted safe for sqlx 0.9, which refuses a
     /// string it cannot see is a literal. What makes that true is a rule of
     /// this file rather than of this function: a query is assembled only from
-    /// literals, [`TASK_COLUMNS`], the dialect's own fragments and integers,
-    /// and every value a caller supplies is bound, never formatted in.
+    /// literals, the dialect's own fragments and integers, and every value a
+    /// caller supplies is bound, never formatted in.
     fn sql(&self, sql: &str) -> SqlStr {
         AssertSqlSafe(self.dialect.bind_params(sql).into_owned()).into_sql_str()
+    }
+
+    /// The columns [`row_to_task`](Self::row_to_task) reads, spelled out rather
+    /// than `SELECT *`.
+    ///
+    /// The table carries timestamps the `Any` driver cannot decode — it handles
+    /// text, integers, floats, booleans and bytes — and a row is converted
+    /// whole, so selecting a column nobody reads fails the query on PostgreSQL.
+    fn task_columns(&self) -> String {
+        format!(
+            "id, context_id, status_state, status_message, metadata, artifacts, {}",
+            self.dialect.status_at()
+        )
     }
 
     /// Convert database row to Task
@@ -836,6 +857,9 @@ impl SqlxTaskStorage {
         let artifacts_json: Option<String> = row
             .try_get("artifacts")
             .map_err(|e| A2AError::DatabaseError(format!("Failed to get artifacts: {}", e)))?;
+        let status_at: Option<String> = row
+            .try_get("status_at")
+            .map_err(|e| A2AError::DatabaseError(format!("Failed to get status time: {}", e)))?;
 
         // Parse task state
         let state = match status_state.as_str() {
@@ -879,15 +903,14 @@ impl SqlxTaskStorage {
             None
         };
 
-        let now = chrono::Utc::now();
         let task_status = TaskStatus {
             state: ::buffa::EnumValue::from(state),
             message: status_message.into(),
-            timestamp: ::buffa::MessageField::some(::buffa_types::google::protobuf::Timestamp {
-                seconds: now.timestamp(),
-                nanos: now.timestamp_subsec_nanos() as i32,
-                ..Default::default()
-            }),
+            timestamp: status_at
+                .as_deref()
+                .map(parse_status_at)
+                .transpose()?
+                .into(),
             ..Default::default()
         };
 
@@ -958,40 +981,67 @@ impl SqlxTaskStorage {
         Ok(history)
     }
 
-    /// Add entry to task history
-    async fn add_to_history(
+    /// Set a task's status, and append it to the task's history.
+    ///
+    /// One transaction, because a status is in both: `tasks` says what it is and
+    /// the newest `task_history` row says when it was set. Written separately, a
+    /// reader between the two — and every reader afterwards, if the process
+    /// stopped there — would pair the new state with the last one's time, and
+    /// the conversation would be missing a message the task carries.
+    ///
+    /// `expected` makes the write conditional on the stored version. Answers
+    /// whether it applied; `false` is a task that is not there, or not at that
+    /// version.
+    async fn write_status(
         &self,
         task_id: &str,
+        expected: Option<u64>,
         state: TaskState,
-        message: Option<Message>,
-    ) -> Result<(), A2AError> {
-        let state_str = state_str(state);
+        message: Option<&Message>,
+    ) -> Result<bool, A2AError> {
+        let message = message_json(message)?;
+        let failed =
+            |e: sqlx::Error| A2AError::DatabaseError(format!("Failed to update task status: {e}"));
 
-        let message_json = if let Some(msg) = message {
-            Some(serde_json::to_string(&msg).map_err(|e| {
-                A2AError::DatabaseError(format!("Failed to serialize message: {}", e))
-            })?)
-        } else {
-            None
-        };
+        let mut tx = self.pool.begin().await.map_err(failed)?;
 
-        // `context_id` is denormalized from `tasks` at insert rather than joined
-        // at read: a task's context never changes, and rebuilding a conversation
-        // for the model is the hottest read there is.
-        let sql = self.sql(
-            "INSERT INTO task_history (task_id, context_id, status_state, message) \
-             VALUES (?, (SELECT context_id FROM tasks WHERE id = ?), ?, ?)",
-        );
-        sqlx::query(sql)
+        // `status_message` goes with the state: it used to be written only by
+        // `create` and never again, so a completed task read back from here had
+        // the state right and no message, while the in-memory store — and the
+        // domain's own `Task::update_status` — carried the agent's reply.
+        let sql = self.sql(match expected {
+            Some(_) => {
+                "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
+                 WHERE id = ? AND version = ?"
+            }
+            None => {
+                "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
+                 WHERE id = ?"
+            }
+        });
+        let mut update = sqlx::query(sql)
+            .bind(state_str(state))
+            .bind(message.as_deref())
+            .bind(task_id);
+        if let Some(expected) = expected {
+            update = update.bind(expected as i64);
+        }
+        let updated = update.execute(&mut *tx).await.map_err(failed)?;
+        if updated.rows_affected() == 0 {
+            return Ok(false);
+        }
+
+        sqlx::query(self.dialect.insert_status())
             .bind(task_id)
             .bind(task_id)
-            .bind(state_str)
-            .bind(message_json)
-            .execute(&self.pool)
+            .bind(state_str(state))
+            .bind(message.as_deref())
+            .execute(&mut *tx)
             .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to add task history: {}", e)))?;
+            .map_err(failed)?;
 
-        Ok(())
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
     }
 
     /// Claim `context_id` for `caller` if nobody holds it, then refuse a caller
@@ -1191,7 +1241,7 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
         }
 
         // Create new task
-        let task = Task::new(task_id.to_string(), context_id.to_string());
+        let mut task = Task::new(task_id.to_string(), context_id.to_string());
 
         // Convert metadata and artifacts to JSON strings
         let metadata_json = task
@@ -1199,32 +1249,44 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
             .as_option()
             .map(|m| serde_json::to_string(m).unwrap_or_default());
         let artifacts_json = serde_json::to_string(&task.artifacts).unwrap_or_default();
-        let status_message_str = task
-            .status
-            .as_option()
-            .and_then(|s| s.message.as_option())
-            .map(|m| serde_json::to_string(m).unwrap_or_default());
 
-        // Insert into database
+        // The task and its first history row together, for the reason
+        // `write_status` gives.
+        let failed =
+            |e: sqlx::Error| A2AError::DatabaseError(format!("Failed to create task: {e}"));
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+
         let insert_sql = self.sql(
-            "INSERT INTO tasks (id, context_id, status_state, status_message, metadata, artifacts) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, context_id, status_state, metadata, artifacts) \
+             VALUES (?, ?, ?, ?, ?)",
         );
         sqlx::query(insert_sql)
             .bind(&task.id)
             .bind(&task.context_id)
-            .bind("submitted")
-            .bind(status_message_str)
+            .bind(state_str(TaskState::Submitted))
             .bind(metadata_json)
             .bind(artifacts_json)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to create task: {}", e)))?;
+            .map_err(failed)?;
 
-        // Add initial history entry
-        self.add_to_history(task_id, TaskState::Submitted, None)
-            .await?;
+        let status_at: String = sqlx::query(self.dialect.insert_status())
+            .bind(task_id)
+            .bind(task_id)
+            .bind(state_str(TaskState::Submitted))
+            .bind(None::<String>)
+            .fetch_one(&mut *tx)
+            .await
+            .and_then(|row| row.try_get("status_at"))
+            .map_err(failed)?;
 
+        tx.commit().await.map_err(failed)?;
+
+        // The database's clock set the time, so it is the one the caller is
+        // told: a later read has to agree with it.
+        if let Some(status) = task.status.as_option_mut() {
+            status.timestamp = ::buffa::MessageField::some(parse_status_at(&status_at)?);
+        }
         Ok(task)
     }
 
@@ -1235,31 +1297,12 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
         message: Option<Message>,
     ) -> Result<Task, A2AError> {
         let task_id = id.as_str();
-        let state_str = state_str(state);
-
-        // Update task in database (bump the optimistic-concurrency version).
-        // `status_message` goes with the state: it used to be written only by
-        // `create` and never again, so a completed task read back from here had
-        // the state right and no message, while the in-memory store — and the
-        // domain's own `Task::update_status` — carried the agent's reply.
-        let sql = self.sql(
-            "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
-             WHERE id = ?",
-        );
-        let result = sqlx::query(sql)
-            .bind(state_str)
-            .bind(status_message_json(message.as_ref()))
-            .bind(task_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to update task status: {}", e)))?;
-
-        if result.rows_affected() == 0 {
+        if !self
+            .write_status(task_id, None, state, message.as_ref())
+            .await?
+        {
             return Err(A2AError::TaskNotFound(task_id.to_string()));
         }
-
-        // Add to history
-        self.add_to_history(task_id, state, message).await?;
 
         // Persistence only: announcing the change to streaming subscribers is
         // the orchestration layer's job (see `TaskStatusBroadcast`), not a side
@@ -1284,7 +1327,7 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
     async fn get(&self, id: &TaskId, history_length: Option<u32>) -> Result<Task, A2AError> {
         let task_id = id.as_str();
         // Get task from database
-        let query_str = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?");
+        let query_str = format!("SELECT {} FROM tasks WHERE id = ?", self.task_columns());
         let sql = self.sql(&query_str);
         let row = sqlx::query(sql)
             .bind(task_id)
@@ -1332,24 +1375,9 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
         cancel_message.task_id = task_id.to_string();
         cancel_message.context_id = task.context_id.clone();
 
-        // Update task status (bump the optimistic-concurrency version). The
-        // cancellation message is the status message, which is what the
-        // in-memory store does by handing it to `Task::update_status` — here it
-        // reached history only, so a canceled task could not say why.
-        let sql = self.sql(
-            "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
-             WHERE id = ?",
-        );
-        sqlx::query(sql)
-            .bind(state_str(TaskState::Canceled))
-            .bind(status_message_json(Some(&cancel_message)))
-            .bind(task_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to cancel task: {}", e)))?;
-
-        // Add to history with cancellation message
-        self.add_to_history(task_id, TaskState::Canceled, Some(cancel_message))
+        // The cancellation message is the status message, which is what the
+        // in-memory store does by handing it to `Task::update_status`.
+        self.write_status(task_id, None, TaskState::Canceled, Some(&cancel_message))
             .await?;
 
         // Persistence only: the orchestration layer announces the cancellation
@@ -1407,24 +1435,13 @@ impl AsyncTaskVersioning for SqlxTaskStorage {
         message: Option<Message>,
     ) -> Result<VersionedTask, A2AError> {
         let task_id = id.as_str();
-        let state_str = state_str(state);
 
         // Conditional update: both backends apply it atomically, so the row
         // count tells us whether the version matched without a separate lock.
-        let sql = self.sql(
-            "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
-             WHERE id = ? AND version = ?",
-        );
-        let result = sqlx::query(sql)
-            .bind(state_str)
-            .bind(status_message_json(message.as_ref()))
-            .bind(task_id)
-            .bind(expected as i64)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to update task status: {}", e)))?;
-
-        if result.rows_affected() == 0 {
+        if !self
+            .write_status(task_id, Some(expected), state, message.as_ref())
+            .await?
+        {
             // No row matched: either the task is gone or the version moved on.
             return match self.current_version(task_id).await? {
                 Some(actual) => Err(A2AError::VersionConflict {
@@ -1436,7 +1453,6 @@ impl AsyncTaskVersioning for SqlxTaskStorage {
             };
         }
 
-        self.add_to_history(task_id, state, message).await?;
         let task = self.get(id, None).await?;
         Ok(VersionedTask::new(task, expected + 1))
     }
@@ -1583,7 +1599,8 @@ impl AsyncTaskQuery for SqlxTaskStorage {
 
         // Build main query with LIMIT and OFFSET
         let main_sql = format!(
-            "SELECT {TASK_COLUMNS} FROM tasks{} ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+            "SELECT {} FROM tasks{} ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+            self.task_columns(),
             where_clause
         );
         let main_query = self.sql(&main_sql);

@@ -306,6 +306,26 @@ them are worth knowing before touching this again:
   connection — so a ten-connection pool would be ten empty databases and the
   second query would not see the first one's table. `pooled_url` pins one.
 
+**A status was set when its history row says it was.** (2026-12-25)
+
+`tasks` holds what a task's status is and nothing about when, and `row_to_task`
+filled the gap with the clock, so a finished task's status time moved on every
+read (#146). Three places could have held it:
+
+- `tasks.updated_at` moves on every write to the row, and keeping an artifact is
+  one. It is when the task was last touched, not when it reached this status.
+- A `status_timestamp` column would be right for the rows a current build writes
+  and wrong for any that 0.12.2 updates beside it. During a rolling deploy that
+  build would set the new state and leave the column holding the last one's time.
+- The newest `task_history` row is written for every status by every build there
+  has been, so old rows and a mixed fleet both read correctly. That is the one.
+
+It holds only while the two rows are written together, so `write_status` is a
+transaction and the one place either is written. The cost is one index lookup
+per task returned. On PostgreSQL the row takes `statement_timestamp()` rather
+than the column's `now()`: `now()` is when the transaction opened, and one that
+then waited for the task's row would record a time before the status it replaced.
+
 **A database belongs to one agent.** (2026-08-16)
 
 The schema has no agent column and no tenant column — tasks are keyed by a
