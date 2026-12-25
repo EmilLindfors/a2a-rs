@@ -259,6 +259,8 @@ they were written with. Released sections below are untouched.
 
 ### Fixed
 
+- **`sqlite:tasks.db` works before there is a file (`a2a-rs`)**: the guide and the example open a database that way, and the first start failed with "unable to open database file" because sqlx makes one only for `?mode=rwc`. `SqlxTaskStorage` asks for that now unless the URL names a mode, so `?mode=rw` still refuses a file that is not there.
+
 - **A new stream is not reported as one that lost events (`a2a-rs`)**: every message sent and every first subscription logged a warning, "event log no longer covers the requested resume point", though neither had asked to resume anything. Only a client that resumes and has missed something is logged now.
 
 - **The examples run (`a2a-rs`)**: `jsonrpc_client` ended in an error and `http_client_server` in "Client failed", because each followed or canceled a task that its echo agent had already finished. `jsonrpc_server` gave its adapter another streaming handler than its agent, so a subscriber would have heard nothing. The agent takes a second over its answer now, both are composed as in the README, and CI runs all of them.

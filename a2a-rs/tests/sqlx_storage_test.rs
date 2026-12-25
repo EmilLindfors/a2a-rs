@@ -848,6 +848,26 @@ mod sqlx_tests {
         Ok(())
     }
 
+    /// `sqlite:tasks.db` is what the guide has an agent start with, when there is
+    /// no such file yet.
+    #[tokio::test]
+    async fn a_new_file_is_made() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        for (file, parameters) in [("a.db", ""), ("mode=rw.db", "?cache=private")] {
+            let url = format!("sqlite:{}{parameters}", dir.path().join(file).display());
+            let storage = SqlxTaskStorage::new(&url).await?;
+            storage.create(&tid("kept"), &cid("ctx")).await?;
+            drop(storage);
+            let reopened = SqlxTaskStorage::new(&url).await?;
+            assert!(reopened.exists(&tid("kept")).await?, "{url}");
+        }
+
+        // Whoever wants the file to be there already can say so.
+        let missing = format!("sqlite:{}?mode=rw", dir.path().join("b.db").display());
+        assert!(SqlxTaskStorage::new(&missing).await.is_err());
+        Ok(())
+    }
+
     /// Migration 002 used to drop and recreate `push_notification_configs`, and
     /// the base migrations re-run on every construction — so every restart threw
     /// away the webhooks the agent had been told to call, silently. Reopening

@@ -510,8 +510,12 @@ impl SqlxTaskStorage {
         Ok(dialect)
     }
 
-    /// Give an in-memory SQLite URL a name the whole pool can share.
+    /// Say in a SQLite URL what the caller left out.
     ///
+    /// A file that is not there yet is made, which SQLite does by itself and sqlx
+    /// only for `mode=rwc`. A URL that names a mode keeps it.
+    ///
+    /// An in-memory database gets a name the whole pool can share.
     /// `sqlite::memory:` is an *anonymous* database, and sqlx names one by
     /// inventing `sqlx-in-memory-{n}` while parsing the URL. A typed
     /// `SqlitePool` parses once and every connection lands in the same one; the
@@ -519,12 +523,18 @@ impl SqlxTaskStorage {
     /// databases and the second query would not see the first one's table.
     /// Pinning one name here keeps `sqlite::memory:` meaning what it means
     /// everywhere else — one database, private to this store.
-    fn pooled_url(database_url: &str) -> std::borrow::Cow<'_, str> {
+    fn sqlite_url(database_url: &str) -> std::borrow::Cow<'_, str> {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-        let anonymous_memory = (database_url.contains(":memory:")
-            || database_url.contains("mode=memory"))
-            && !database_url.contains("cache=shared");
+        let (path, parameters) = database_url.split_once('?').unwrap_or((database_url, ""));
+        if !path.contains(":memory:") && !parameters.contains("mode=") {
+            let separator = if parameters.is_empty() { "?" } else { "&" };
+            let url = database_url.trim_end_matches('?');
+            return std::borrow::Cow::Owned(format!("{url}{separator}mode=rwc"));
+        }
+
+        let anonymous_memory = (path.contains(":memory:") || parameters.contains("mode=memory"))
+            && !parameters.contains("cache=shared");
         if !anonymous_memory {
             return std::borrow::Cow::Borrowed(database_url);
         }
@@ -574,7 +584,7 @@ impl SqlxTaskStorage {
         sqlx::any::install_default_drivers();
 
         let url = match dialect {
-            Dialect::Sqlite => Self::pooled_url(database_url),
+            Dialect::Sqlite => Self::sqlite_url(database_url),
             Dialect::Postgres => std::borrow::Cow::Borrowed(database_url),
         };
         let pool = Self::pool_options(dialect)
