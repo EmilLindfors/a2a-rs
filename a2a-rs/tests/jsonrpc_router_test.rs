@@ -366,6 +366,81 @@ async fn rest_list_tasks_via_query() {
 
 // --- JSON-RPC unary --------------------------------------------------------
 
+/// A parameter nobody can read is refused, on both bindings. `pageSize=lots`
+/// was left out of the request instead, and the client got an answer to a
+/// question it had not asked.
+#[tokio::test]
+async fn a_parameter_that_cannot_be_read_is_refused() {
+    let adapter = adapter();
+    rest_call(
+        &adapter,
+        post("/message:send", &send_message_body("readable")),
+    )
+    .await;
+
+    for query in [
+        "/tasks?pageSize=lots",
+        "/tasks?historyLength=-5",
+        "/tasks?historyLength=some",
+        "/tasks?includeArtifacts=maybe",
+        "/tasks?pageToken=50",
+        "/tasks?statusTimestampAfter=yesterday",
+        "/tasks?status=TASK_STATE_RUNNING",
+        "/tasks/readable?historyLength=-5",
+        "/tasks/readable?historyLength=all",
+    ] {
+        let (status, body) = rest_call(&adapter, get(query)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query} gave {body}");
+    }
+
+    for (method, params) in [
+        ("ListTasks", json!({ "historyLength": -5 })),
+        ("ListTasks", json!({ "pageToken": "50" })),
+        ("ListTasks", json!({ "statusTimestampAfter": "yesterday" })),
+        ("GetTask", json!({ "id": "readable", "historyLength": -5 })),
+        (
+            "SendMessage",
+            json!({
+                "message": send_message_body("unsent")["message"],
+                "configuration": { "historyLength": -5 },
+            }),
+        ),
+    ] {
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let (_, body) = jsonrpc_call(&adapter, &request).await;
+        assert_eq!(
+            body["error"]["code"], -32602,
+            "{method} {params} gave {body}"
+        );
+    }
+
+    // An empty parameter is the same as none, which is what a form sends for a
+    // field left blank.
+    let (status, body) = rest_call(&adapter, get("/tasks?pageSize=&historyLength=")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["totalSize"], 1,
+        "and the refused message started no task"
+    );
+}
+
+/// The four fields of a listing are REQUIRED, and ProtoJSON leaves out one that
+/// holds its default. A client reads the end of the list off an empty
+/// `nextPageToken`, so it has to be there to be read.
+#[tokio::test]
+async fn a_listing_always_has_its_required_fields() {
+    let adapter = adapter();
+    let empty = json!({ "tasks": [], "totalSize": 0, "pageSize": 50, "nextPageToken": "" });
+
+    let (status, body) = rest_call(&adapter, get("/tasks")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, empty);
+
+    let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "ListTasks", "params": {} });
+    let (_, body) = jsonrpc_call(&adapter, &request).await;
+    assert_eq!(body["result"], empty);
+}
+
 #[tokio::test]
 async fn jsonrpc_send_message_envelope() {
     let a = adapter();

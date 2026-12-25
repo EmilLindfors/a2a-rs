@@ -13,15 +13,15 @@ use tracing::{debug, instrument};
 
 use crate::{
     adapter::error::HttpClientError,
-    adapter::transport::codec::stream_response_to_item,
+    adapter::transport::codec::{list_tasks_request, stream_response_to_item},
     domain::{
         A2AError, AgentCard, ListTasksParams, ListTasksResult, Message, SendCompletion, Task,
         TaskPushNotificationConfig,
         generated::{
             A2aServiceClient, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
             GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
-            ListTaskPushNotificationConfigsRequest, ListTasksRequest, SendMessageConfiguration,
-            SendMessageRequest, SubscribeToTaskRequest, TaskState, send_message_response,
+            ListTaskPushNotificationConfigsRequest, SendMessageConfiguration, SendMessageRequest,
+            SubscribeToTaskRequest, send_message_response,
         },
     },
     port::{StreamEvent, Transport},
@@ -409,29 +409,7 @@ where
 
     #[cfg_attr(feature = "tracing", instrument(skip(self, params)))]
     async fn list_tasks(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError> {
-        let mut request = ListTasksRequest {
-            context_id: params.context_id.clone().unwrap_or_default(),
-            status: ::buffa::EnumValue::from(
-                params.status.unwrap_or(TaskState::TASK_STATE_UNSPECIFIED),
-            ),
-            page_size: params.page_size,
-            page_token: params.page_token.clone().unwrap_or_default(),
-            history_length: params.history_length,
-            include_artifacts: params.include_artifacts,
-            ..Default::default()
-        };
-        if let Some(ref t_str) = params.status_timestamp_after
-            && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t_str)
-        {
-            let utc_dt = dt.with_timezone(&chrono::Utc);
-            request.status_timestamp_after =
-                ::buffa::MessageField::some(::buffa_types::google::protobuf::Timestamp {
-                    seconds: utc_dt.timestamp(),
-                    nanos: utc_dt.timestamp_subsec_nanos() as i32,
-                    ..Default::default()
-                });
-        }
-
+        let request = list_tasks_request(params)?;
         let response = self
             .connect_client
             .list_tasks(request)

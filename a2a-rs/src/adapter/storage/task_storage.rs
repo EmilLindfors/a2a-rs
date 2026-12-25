@@ -18,11 +18,12 @@ use crate::adapter::business::push_notification::{
 use crate::adapter::business::push_notification::HttpPushNotificationSender;
 #[cfg(not(feature = "http-client"))]
 use crate::adapter::business::push_notification::NoopPushNotificationSender;
+use crate::adapter::storage::page::{PagePosition, unknown_page_token};
 use crate::domain::{
     A2AError, Access, Artifact, Caller, ContextClaim, ContextId, ContextState, Conversation,
-    Digest, Message, ReadRefresh, Remembered, RetentionPolicy, Seq, SequencedMessage, StateKey,
-    StateScope, Swept, Task, TaskId, TaskPushNotificationConfig, TaskState, TaskStateExt,
-    VersionedTask,
+    Digest, ListTasksParams, ListTasksResult, Message, ReadRefresh, Remembered, RetentionPolicy,
+    Seq, SequencedMessage, StateKey, StateScope, Swept, Task, TaskId, TaskPushNotificationConfig,
+    TaskState, TaskStateExt, VersionedTask,
 };
 use crate::port::{
     AsyncContextOwnership, AsyncContextStateStore, AsyncConversationStore,
@@ -725,101 +726,66 @@ impl AsyncTaskVersioning for InMemoryTaskStorage {
 
 #[async_trait]
 impl AsyncTaskQuery for InMemoryTaskStorage {
-    async fn list(
-        &self,
-        params: &crate::domain::ListTasksParams,
-    ) -> Result<crate::domain::ListTasksResult, A2AError> {
-        use crate::domain::ListTasksResult;
-
-        let tasks_guard = self.tasks.lock().await;
-
-        // Filter tasks based on parameters
-        let mut filtered_tasks: Vec<_> = tasks_guard
-            .values()
-            .filter(|task| {
-                // Filter by context_id if provided
-                if let Some(ref context_id) = params.context_id
-                    && &task.context_id != context_id
-                {
-                    return false;
-                }
-
-                // Filter by status if provided
-                if let Some(ref status) = params.status
-                    && &task.status.state != status
-                {
-                    return false;
-                }
-
-                // Filter by status_timestamp_after if provided
-                if let Some(status_timestamp_after) = &params.status_timestamp_after
-                    && let Ok(after_dt) =
-                        chrono::DateTime::parse_from_rfc3339(status_timestamp_after)
-                    && let Some(timestamp) = task.status.timestamp_utc()
-                    && timestamp <= after_dt.with_timezone(&chrono::Utc)
-                {
-                    return false;
-                }
-
-                true
+    async fn list(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError> {
+        let page_size = params.page_limit();
+        let history_limit = params.history_limit()?;
+        let since = params.status_since()?;
+        let after = PagePosition::requested(params)?
+            .map(|position| match position.at.parse::<DateTime<Utc>>() {
+                Ok(at) => Ok((at, position.id)),
+                Err(_) => Err(unknown_page_token()),
             })
-            .cloned()
+            .transpose()?;
+
+        let tasks = self.tasks.lock().await;
+        let mut listed: Vec<(DateTime<Utc>, &Task)> = tasks
+            .values()
+            // Every status this store writes has a time. One without would be
+            // the oldest there is, which is also where the epoch sorts.
+            .map(|task| (task.status.timestamp_utc().unwrap_or_default(), task))
+            .filter(|(at, task)| {
+                params
+                    .context_id
+                    .as_ref()
+                    .is_none_or(|context_id| task.context_id == *context_id)
+                    && params.status.is_none_or(|state| task.status.state == state)
+                    && since.is_none_or(|since| *at >= since)
+            })
+            .collect();
+        let total_size = listed.len();
+
+        // Newest first, and by descending id where two share a time.
+        listed.sort_unstable_by(|a, b| (b.0, &b.1.id).cmp(&(a.0, &a.1.id)));
+
+        let start = after.map_or(0, |(after, id)| {
+            listed.partition_point(|(at, task)| (*at, &task.id) >= (after, &id))
+        });
+        let rest = &listed[start..];
+        let page = &rest[..rest.len().min(page_size as usize)];
+
+        let next_page_token = match page.last() {
+            Some((at, task)) if page.len() < rest.len() => PagePosition {
+                at: at.to_rfc3339(),
+                id: task.id.clone(),
+            }
+            .to_token(),
+            _ => String::new(),
+        };
+        let tasks = page
+            .iter()
+            .map(|(_, task)| {
+                let mut task = task.with_limited_history(Some(history_limit));
+                if !params.include_artifacts.unwrap_or(false) {
+                    task.artifacts.clear();
+                }
+                task
+            })
             .collect();
 
-        // Sort by timestamp (most recent first)
-        filtered_tasks.sort_by(|a, b| {
-            let a_time = a
-                .status
-                .timestamp_utc()
-                .map(|t| t.timestamp_millis())
-                .unwrap_or(0);
-            let b_time = b
-                .status
-                .timestamp_utc()
-                .map(|t| t.timestamp_millis())
-                .unwrap_or(0);
-            b_time.cmp(&a_time)
-        });
-
-        let total_size = filtered_tasks.len() as i32;
-
-        // Handle pagination
-        let page_size = params.page_size.unwrap_or(50).clamp(1, 100) as usize;
-        let page_start = if let Some(ref token) = params.page_token {
-            // Parse page token as a number (simple implementation)
-            token.parse::<usize>().unwrap_or(0)
-        } else {
-            0
-        };
-
-        let page_end = (page_start + page_size).min(filtered_tasks.len());
-        let has_more = page_end < filtered_tasks.len();
-
-        // Get the page of tasks
-        let mut page_tasks: Vec<_> = filtered_tasks[page_start..page_end].to_vec();
-
-        // Apply history length limit
-        let history_length = params.history_length.unwrap_or(0);
-        for task in &mut page_tasks {
-            *task = task.with_limited_history(Some(history_length as u32));
-
-            // Remove artifacts if not requested
-            if !params.include_artifacts.unwrap_or(false) {
-                task.artifacts.clear();
-            }
-        }
-
-        // Generate next page token
-        let next_page_token = if has_more {
-            page_end.to_string()
-        } else {
-            String::new()
-        };
-
         Ok(ListTasksResult {
-            tasks: page_tasks,
-            total_size,
-            page_size: page_size as i32,
+            tasks,
+            total_size: total_size.try_into().unwrap_or(i32::MAX),
+            page_size,
             next_page_token,
         })
     }

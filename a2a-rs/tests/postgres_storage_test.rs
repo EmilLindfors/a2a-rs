@@ -160,6 +160,43 @@ async fn a_task_an_older_build_wrote_keeps_its_stored_time() {
     );
 }
 
+/// A build that stopped between writing a task and writing its first history
+/// row left none at all. A listing reads the history, so opening the store
+/// gives such a task a row there.
+#[tokio::test]
+async fn a_task_without_history_is_listed_after_a_restart() {
+    drop(storage_or_skip!());
+    let (id, context) = (tid(), ctx());
+
+    sqlx::any::install_default_drivers();
+    let raw = sqlx::AnyPool::connect(&postgres_url().unwrap())
+        .await
+        .expect("connect");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO tasks (id, context_id, status_state, status_message, updated_at) \
+         VALUES ('{id}', '{context}', 'submitted', NULL, '2026-12-01 09:45:00+02');"
+    )))
+    .execute(&raw)
+    .await
+    .expect("write the task the way 0.12.2 began to");
+
+    for _ in 0..2 {
+        let storage = storage_or_skip!();
+        let listed = storage
+            .list(&ListTasksParams {
+                context_id: Some(context.to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("list");
+        assert_eq!(listed.tasks.len(), 1);
+        assert_eq!(
+            listed.tasks[0].status.timestamp_utc().unwrap().to_rfc3339(),
+            "2026-12-01T07:45:00+00:00"
+        );
+    }
+}
+
 /// `update_status_checked` is a conditional UPDATE whose row count decides the
 /// answer, and the version column is read back as a 64-bit integer — which is
 /// why the PostgreSQL schema declares it BIGINT.

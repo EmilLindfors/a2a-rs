@@ -51,6 +51,7 @@ use crate::{
     application::{SendOptions, TaskService},
     domain::{
         A2AError, TaskId, TaskPushNotificationConfig,
+        core::task::history_limit,
         generated::{
             CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
             GetTaskPushNotificationConfigRequest, GetTaskRequest,
@@ -257,22 +258,33 @@ impl JsonRpcAdapter {
         let id: TaskId = req.id.parse()?;
         let task = self
             .service
-            .get(&id, req.history_length.map(|l| l as u32))
+            .get(&id, history_limit(req.history_length)?)
             .await?;
         to_value(&task)
     }
 
     async fn list_tasks(&self, params: Option<Value>) -> Result<Value, A2AError> {
         let req: ListTasksRequest = parse_params(params)?;
-        let result = self.service.list(&list_request_to_params(req)).await?;
-        let response = ListTasksResponse {
+        let result = self.service.list(&list_request_to_params(req)?).await?;
+        let mut response = to_value(&ListTasksResponse {
             tasks: result.tasks,
             next_page_token: result.next_page_token,
             page_size: result.page_size,
             total_size: result.total_size,
             ..Default::default()
-        };
-        to_value(&response)
+        })?;
+        // ProtoJSON leaves out a field that holds its default, and these are
+        // REQUIRED. The empty token is how a client knows the page is the last.
+        for (field, empty) in [
+            ("tasks", Value::Array(Vec::new())),
+            ("nextPageToken", "".into()),
+            ("totalSize", 0.into()),
+        ] {
+            if response.get(field).is_none() {
+                response[field] = empty;
+            }
+        }
+        Ok(response)
     }
 
     async fn cancel_task(&self, params: Option<Value>) -> Result<Value, A2AError> {
@@ -585,10 +597,14 @@ async fn rest_send_message(
 async fn rest_list_tasks(
     State(a): State<Arc<JsonRpcAdapter>>,
     Caller(caller): Caller,
-    Query(q): Query<std::collections::HashMap<String, String>>,
+    Query(q): Query<QueryParams>,
 ) -> Response {
+    let req = match query_to_list_request(&q) {
+        Ok(req) => req,
+        Err(e) => return a2a_to_http(&e),
+    };
     rest_result(
-        a.dispatch_intercepted(methods::LIST_TASKS, Some(query_to_list_request(&q)), caller)
+        a.dispatch_intercepted(methods::LIST_TASKS, Some(req), caller)
             .await,
     )
 }
@@ -610,7 +626,7 @@ async fn rest_task_get(
     headers: HeaderMap,
     caller: Caller,
     Path(id): Path<String>,
-    query: Query<std::collections::HashMap<String, String>>,
+    query: Query<QueryParams>,
 ) -> Response {
     match strip_verb(&id, "subscribe") {
         Some(task_id) => rest_subscribe(state, headers, caller, Path(task_id.to_string())).await,
@@ -637,11 +653,13 @@ async fn rest_get_task(
     State(a): State<Arc<JsonRpcAdapter>>,
     Caller(caller): Caller,
     Path(id): Path<String>,
-    Query(q): Query<std::collections::HashMap<String, String>>,
+    Query(q): Query<QueryParams>,
 ) -> Response {
     let mut req = serde_json::json!({ "id": id });
-    if let Some(h) = q.get("historyLength").and_then(|s| s.parse::<i64>().ok()) {
-        req["historyLength"] = h.into();
+    match query_param::<i32>(&q, "historyLength") {
+        Ok(None) => {}
+        Ok(Some(length)) => req["historyLength"] = length.into(),
+        Err(e) => return a2a_to_http(&e),
     }
     rest_result(
         a.dispatch_intercepted(methods::GET_TASK, Some(req), caller)
@@ -839,7 +857,7 @@ fn decode_send_message(
     let ctx = RequestContext::anonymous()
         .with_context(message.context_id.clone())
         .with_principal(caller);
-    let opts = decode_send_config(req.configuration.into_option());
+    let opts = decode_send_config(req.configuration.into_option())?;
     Ok((message, ctx, opts))
 }
 
@@ -864,31 +882,43 @@ fn chain_initial_task(
 
 /// Assemble a `ListTasksRequest`-shaped JSON object from REST query parameters,
 /// coercing numeric/boolean fields to their proto JSON types.
-fn query_to_list_request(q: &std::collections::HashMap<String, String>) -> Value {
+fn query_to_list_request(q: &QueryParams) -> Result<Value, A2AError> {
     let mut req = serde_json::Map::new();
-    if let Some(v) = q.get("contextId") {
-        req.insert("contextId".to_string(), v.clone().into());
+    for name in ["contextId", "status", "pageToken", "statusTimestampAfter"] {
+        if let Some(text) = query_param::<String>(q, name)? {
+            req.insert(name.to_string(), text.into());
+        }
     }
-    if let Some(v) = q.get("status") {
-        req.insert("status".to_string(), v.clone().into());
+    for name in ["pageSize", "historyLength"] {
+        if let Some(number) = query_param::<i32>(q, name)? {
+            req.insert(name.to_string(), number.into());
+        }
     }
-    if let Some(v) = q.get("pageToken") {
-        req.insert("pageToken".to_string(), v.clone().into());
+    if let Some(include) = query_param::<bool>(q, "includeArtifacts")? {
+        req.insert("includeArtifacts".to_string(), include.into());
     }
-    if let Some(v) = q.get("pageSize").and_then(|s| s.parse::<i64>().ok()) {
-        req.insert("pageSize".to_string(), v.into());
+    Ok(Value::Object(req))
+}
+
+type QueryParams = std::collections::HashMap<String, String>;
+
+/// Read one query parameter, an empty one being the same as none.
+///
+/// One that does not parse is refused. Ignoring it would answer a question the
+/// client did not ask.
+fn query_param<T>(q: &QueryParams, name: &str) -> Result<Option<T>, A2AError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let Some(value) = q.get(name).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    match value.parse() {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(e) => Err(A2AError::ValidationError {
+            field: name.to_string(),
+            message: format!("cannot be read from {value:?}: {e}"),
+        }),
     }
-    if let Some(v) = q.get("historyLength").and_then(|s| s.parse::<i64>().ok()) {
-        req.insert("historyLength".to_string(), v.into());
-    }
-    if let Some(v) = q
-        .get("includeArtifacts")
-        .and_then(|s| s.parse::<bool>().ok())
-    {
-        req.insert("includeArtifacts".to_string(), v.into());
-    }
-    if let Some(v) = q.get("statusTimestampAfter") {
-        req.insert("statusTimestampAfter".to_string(), v.clone().into());
-    }
-    Value::Object(req)
 }

@@ -12,6 +12,8 @@
 
 use std::borrow::Cow;
 
+use chrono::{DateTime, SubsecRound, Utc};
+
 use super::database_config::DatabaseType;
 
 /// Which SQL dialect this store is talking.
@@ -312,23 +314,77 @@ impl Dialect {
         }
     }
 
-    /// Filter tasks by when they were last updated.
+    /// How to join tasks to `task_history AS latest` for a listing that
+    /// `matching` tasks answer to.
     ///
-    /// SQLite keeps its timestamps as text and compares them as text.
-    /// PostgreSQL has a real timestamp column, and the driver binds every string
-    /// as text, so the parameter has to be cast before it can be compared. Pair
-    /// with [`format_timestamp`](Self::format_timestamp), which writes the
-    /// spelling each side expects.
-    pub(super) fn updated_since_predicate(self) -> &'static str {
+    /// Left to itself, SQLite reads every task a filter on context or state
+    /// matches and sorts them, because with no statistics it takes an equality
+    /// on an indexed column to leave few. That is right for one context and
+    /// wrong for `completed`, which in a store that has run for a while is
+    /// nearly all of them. `CROSS JOIN` has it read the history from the newest
+    /// row instead and stop when the page is full. PostgreSQL keeps statistics
+    /// and is left to choose.
+    pub(super) fn listing_join(self, matching: i64) -> &'static str {
         match self {
-            Self::Sqlite => "updated_at >= ?",
-            Self::Postgres => "updated_at >= ?::timestamptz",
+            Self::Sqlite if matching > 2_000 => "CROSS JOIN",
+            Self::Sqlite | Self::Postgres => "JOIN",
         }
     }
 
-    /// Render a timestamp the way [`updated_since_predicate`](Self::updated_since_predicate)
-    /// expects to receive it.
-    pub(super) fn format_timestamp(self, at: chrono::DateTime<chrono::Utc>) -> String {
+    /// When a listed task's status was set, spelled so that it can be bound to
+    /// [`listed_after`](Self::listed_after) and be the same time.
+    ///
+    /// SQLite's is the text it stored. The rows an older build wrote stop at the
+    /// second and the rest carry milliseconds, so one time can be two texts:
+    /// `…:05` and `…:05.000`.
+    pub(super) fn listed_at(self) -> &'static str {
+        match self {
+            Self::Sqlite => "latest.\"timestamp\" || '' AS listed_at",
+            Self::Postgres => {
+                "to_char(latest.\"timestamp\" AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD HH24:MI:SS.US') AS listed_at"
+            }
+        }
+    }
+
+    /// The tasks that come after the bound time and id in a listing.
+    pub(super) fn listed_after(self) -> &'static str {
+        match self {
+            Self::Sqlite => "(latest.\"timestamp\", latest.task_id) < (?, ?)",
+            Self::Postgres => {
+                "(latest.\"timestamp\", latest.task_id) < (?::timestamp AT TIME ZONE 'UTC', ?)"
+            }
+        }
+    }
+
+    /// The tasks whose status was set at the bound time or later. Pair with
+    /// [`format_status_since`](Self::format_status_since).
+    pub(super) fn status_since(self) -> &'static str {
+        match self {
+            Self::Sqlite => "latest.\"timestamp\" >= ?",
+            Self::Postgres => "latest.\"timestamp\" >= ?::timestamp AT TIME ZONE 'UTC'",
+        }
+    }
+
+    /// Render a time for [`status_since`](Self::status_since), to the precision
+    /// the column has.
+    ///
+    /// A whole second goes without a fraction. SQLite compares text, where
+    /// `…:05` sorts before `…:05.000`, so this is the one spelling that both of
+    /// the ones it stores are at or after.
+    pub(super) fn format_status_since(self, at: DateTime<Utc>) -> String {
+        let digits = match self {
+            Self::Sqlite => 3,
+            Self::Postgres => 6,
+        };
+        at.trunc_subsecs(digits)
+            .format("%Y-%m-%d %H:%M:%S%.f")
+            .to_string()
+    }
+
+    /// Render the cutoff of a retention query the way the column it is compared
+    /// with is written.
+    pub(super) fn format_timestamp(self, at: DateTime<Utc>) -> String {
         match self {
             // What `datetime('now')` writes, which is what the stored values are
             // compared against character by character.
@@ -610,8 +666,8 @@ mod tests {
     #[test]
     fn a_cast_survives_the_rewrite() {
         assert_eq!(
-            Dialect::Postgres.bind_params(Dialect::Postgres.updated_since_predicate()),
-            "updated_at >= $1::timestamptz"
+            Dialect::Postgres.bind_params(Dialect::Postgres.status_since()),
+            "latest.\"timestamp\" >= $1::timestamp AT TIME ZONE 'UTC'"
         );
     }
 

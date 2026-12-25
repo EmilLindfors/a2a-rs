@@ -36,9 +36,9 @@ use crate::adapter::business::push_notification::NoopPushNotificationSender;
 #[cfg(feature = "sqlx-storage")]
 use crate::domain::{
     A2AError, Access, Artifact, Caller, ContextClaim, ContextId, ContextState, Conversation,
-    Digest, Message, ReadRefresh, Remembered, RetentionPolicy, Seq, SequencedMessage, StateKey,
-    StateScope, Swept, Task, TaskId, TaskPushNotificationConfig, TaskState, TaskStateExt,
-    TaskStatus, VersionedTask,
+    Digest, ListTasksParams, ListTasksResult, Message, ReadRefresh, Remembered, RetentionPolicy,
+    Seq, SequencedMessage, StateKey, StateScope, Swept, Task, TaskId, TaskPushNotificationConfig,
+    TaskState, TaskStateExt, TaskStatus, VersionedTask,
 };
 #[cfg(feature = "sqlx-storage")]
 use crate::port::{
@@ -86,6 +86,8 @@ pub struct SqlxTaskStorage {
 use super::database_config::DatabaseType;
 #[cfg(feature = "sqlx-storage")]
 use super::dialect::Dialect;
+#[cfg(feature = "sqlx-storage")]
+use super::page::{PagePosition, unknown_page_token};
 
 /// The `status_state` spelling of a task state.
 ///
@@ -696,6 +698,19 @@ impl SqlxTaskStorage {
         .await
         .map_err(|e| A2AError::DatabaseError(format!("Migration 004 backfill failed: {e}")))?;
 
+        // A status is a row in `task_history`, and a build that wrote a task and
+        // its first row in two statements could stop between them. Such a task
+        // would be missing from every listing. `updated_at` is the closest thing
+        // to a time its status was set.
+        sqlx::raw_sql(
+            "INSERT INTO task_history (task_id, context_id, status_state, message, \"timestamp\") \
+             SELECT id, context_id, status_state, status_message, updated_at FROM tasks \
+             WHERE NOT EXISTS (SELECT 1 FROM task_history WHERE task_history.task_id = tasks.id)",
+        )
+        .execute(&pool)
+        .await
+        .map_err(|e| A2AError::DatabaseError(format!("Task history repair failed: {e}")))?;
+
         Self::drop_dead_context_state_column(pool.clone(), dialect).await;
 
         Ok(())
@@ -832,7 +847,8 @@ impl SqlxTaskStorage {
     /// whole, so selecting a column nobody reads fails the query on PostgreSQL.
     fn task_columns(&self) -> String {
         format!(
-            "id, context_id, status_state, status_message, metadata, artifacts, version, {}",
+            "tasks.id, tasks.context_id, tasks.status_state, tasks.status_message, \
+             tasks.metadata, tasks.version, {}",
             self.dialect.status_at()
         )
     }
@@ -872,7 +888,8 @@ impl SqlxTaskStorage {
         Ok(VersionedTask::new(Self::row_to_task(row)?, version as u64))
     }
 
-    /// Convert database row to Task
+    /// A task as its own row holds it, which is without its artifacts and its
+    /// history. [`fill_task`](Self::fill_task) adds those.
     fn row_to_task(row: &sqlx::any::AnyRow) -> Result<Task, A2AError> {
         let task_id: String = row
             .try_get("id")
@@ -889,9 +906,6 @@ impl SqlxTaskStorage {
         let metadata_json: Option<String> = row
             .try_get("metadata")
             .map_err(|e| A2AError::DatabaseError(format!("Failed to get metadata: {}", e)))?;
-        let artifacts_json: Option<String> = row
-            .try_get("artifacts")
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to get artifacts: {}", e)))?;
         let status_at: Option<String> = row
             .try_get("status_at")
             .map_err(|e| A2AError::DatabaseError(format!("Failed to get status time: {}", e)))?;
@@ -910,33 +924,18 @@ impl SqlxTaskStorage {
             _ => TaskState::Unknown,
         };
 
-        // Parse status message
-        let status_message = if let Some(msg_str) = status_message_json {
-            Some(serde_json::from_str(&msg_str).map_err(|e| {
-                A2AError::DatabaseError(format!("Failed to parse status message: {}", e))
-            })?)
-        } else {
-            None
+        // Named, because a listing reads many and fails on the first of these.
+        let unreadable = |what: &str, e: serde_json::Error| {
+            A2AError::DatabaseError(format!("Failed to parse the {what} of task {task_id}: {e}"))
         };
-
-        // Parse metadata
-        let metadata =
-            if let Some(meta_str) = metadata_json {
-                Some(serde_json::from_str(&meta_str).map_err(|e| {
-                    A2AError::DatabaseError(format!("Failed to parse metadata: {}", e))
-                })?)
-            } else {
-                None
-            };
-
-        // Parse artifacts
-        let artifacts = if let Some(artifacts_str) = artifacts_json {
-            Some(serde_json::from_str(&artifacts_str).map_err(|e| {
-                A2AError::DatabaseError(format!("Failed to parse artifacts: {}", e))
-            })?)
-        } else {
-            None
-        };
+        let status_message: Option<Message> = status_message_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| unreadable("status message", e))?;
+        let metadata: Option<::buffa_types::google::protobuf::Struct> = metadata_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| unreadable("metadata", e))?;
 
         let task_status = TaskStatus {
             state: ::buffa::EnumValue::from(state),
@@ -949,17 +948,13 @@ impl SqlxTaskStorage {
             ..Default::default()
         };
 
-        let task = Task {
-            id: task_id.clone(),
+        Ok(Task {
+            id: task_id,
             context_id,
             status: ::buffa::MessageField::some(task_status),
-            history: Vec::new(),
             metadata: metadata.into(),
-            artifacts: artifacts.unwrap_or_default(),
             ..Default::default()
-        };
-
-        Ok(task)
+        })
     }
 
     /// Load task history from database
@@ -1542,156 +1537,116 @@ impl SqlxTaskStorage {
 #[cfg(feature = "sqlx-storage")]
 #[async_trait]
 impl AsyncTaskQuery for SqlxTaskStorage {
-    async fn list(
-        &self,
-        params: &crate::domain::ListTasksParams,
-    ) -> Result<crate::domain::ListTasksResult, A2AError> {
-        use crate::domain::ListTasksResult;
+    async fn list(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError> {
+        let failed = |e: sqlx::Error| A2AError::DatabaseError(format!("Failed to list tasks: {e}"));
 
-        // Build WHERE clause conditions
-        let mut where_conditions = Vec::new();
-
-        // Filter by context_id
-        if params.context_id.is_some() {
-            where_conditions.push("context_id = ?".to_string());
+        let page_size = params.page_limit();
+        let history_limit = params.history_limit()?;
+        // A zero time is how some clients say "from the start". No status was
+        // set before 1970, so it filters nothing out and is not worth the count.
+        let since = params
+            .status_since()?
+            .filter(|since| *since > chrono::DateTime::UNIX_EPOCH);
+        let after = PagePosition::requested(params)?;
+        // The time goes into the query as text, and PostgreSQL fails the whole
+        // statement over one it cannot read.
+        if let Some(position) = &after
+            && chrono::NaiveDateTime::parse_from_str(&position.at, "%Y-%m-%d %H:%M:%S%.f").is_err()
+        {
+            return Err(unknown_page_token());
         }
 
-        // Filter by status
-        if params.status.is_some() {
-            where_conditions.push("status_state = ?".to_string());
+        let mut filters = String::from("WHERE 1 = 1");
+        let mut values: Vec<String> = Vec::new();
+        if let Some(context_id) = &params.context_id {
+            filters += " AND tasks.context_id = ?";
+            values.push(context_id.clone());
         }
-
-        // Filter by status_timestamp_after. Both the predicate and the value
-        // are the dialect's, since one backend keeps its timestamps as text and
-        // the other as a timestamp the parameter has to be cast to.
-        let timestamp_str = if let Some(status_timestamp_after) = &params.status_timestamp_after {
-            // Parse ISO 8601 string
-            let timestamp =
-                chrono::DateTime::parse_from_rfc3339(status_timestamp_after).map_err(|e| {
-                    A2AError::DatabaseError(format!(
-                        "Invalid timestamp value: {} ({})",
-                        status_timestamp_after, e
-                    ))
-                })?;
-            where_conditions.push(self.dialect.updated_since_predicate().to_string());
-            Some(
-                self.dialect
-                    .format_timestamp(timestamp.with_timezone(&chrono::Utc)),
+        if let Some(state) = params.status {
+            filters += " AND tasks.status_state = ?";
+            values.push(state_str(state).to_string());
+        }
+        if let Some(since) = since {
+            filters += " AND ";
+            filters += self.dialect.status_since();
+            values.push(self.dialect.format_status_since(since));
+        }
+        // A status is a row in `task_history`, and the one a task has now is the
+        // newest of its rows.
+        let at_newest = |join: &str| {
+            format!(
+                "task_history AS latest {join} tasks ON tasks.id = latest.task_id \
+                 AND NOT EXISTS (SELECT 1 FROM task_history AS later \
+                 WHERE later.task_id = latest.task_id AND later.id > latest.id)"
             )
-        } else {
-            None
         };
 
-        // Build WHERE clause
-        let where_clause = if where_conditions.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", where_conditions.join(" AND "))
-        };
-
-        // First, get total count with same filters
-        let count_sql = format!("SELECT COUNT(*) as count FROM tasks{}", where_clause);
-        let count_query = self.sql(&count_sql);
-        let mut count_q = sqlx::query(count_query);
-
-        // Bind parameters for count query
-        if let Some(ref context_id) = params.context_id {
-            count_q = count_q.bind(context_id);
+        // Counted from `tasks` alone unless the filter is on the time: finding
+        // the newest row of every task is work the count would do for nothing.
+        let counted = since.map_or("tasks".to_string(), |_| at_newest("JOIN"));
+        let count = format!("SELECT COUNT(*) AS count FROM {counted} {filters}");
+        let mut count = sqlx::query(self.sql(&count));
+        for value in &values {
+            count = count.bind(value);
         }
-        if let Some(ref status) = params.status {
-            let state_str = state_str(*status);
-            count_q = count_q.bind(state_str);
-        }
-        if let Some(ref ts) = timestamp_str {
-            count_q = count_q.bind(ts);
-        }
-
-        let count_row = count_q
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to count tasks: {}", e)))?;
-
         // Read as 64-bit: `COUNT(*)` is a bigint on PostgreSQL and an integer
         // wide enough to be one on SQLite, and the driver will not narrow it.
-        let total_size: i32 = count_row
-            .try_get::<i64, _>("count")
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to get count: {}", e)))?
-            .try_into()
-            .unwrap_or(i32::MAX);
+        let total: i64 = count
+            .fetch_one(&self.pool)
+            .await
+            .and_then(|row| row.try_get("count"))
+            .map_err(failed)?;
 
-        // Handle pagination
-        let page_size = params.page_size.unwrap_or(50).clamp(1, 100);
-        let offset = if let Some(ref token) = params.page_token {
-            token.parse::<i32>().unwrap_or(0)
-        } else {
-            0
+        if let Some(position) = after {
+            filters += " AND ";
+            filters += self.dialect.listed_after();
+            values.extend([position.at, position.id]);
+        }
+        // One row more than the page holds says whether there is another page.
+        let page = format!(
+            "SELECT {}, {} FROM {} {filters} \
+             ORDER BY latest.\"timestamp\" DESC, latest.task_id DESC LIMIT {}",
+            self.task_columns(),
+            self.dialect.listed_at(),
+            at_newest(self.dialect.listing_join(total)),
+            page_size + 1,
+        );
+        let mut page = sqlx::query(self.sql(&page));
+        for value in &values {
+            page = page.bind(value);
+        }
+        let mut rows = page.fetch_all(&self.pool).await.map_err(failed)?;
+
+        let more = rows.len() > page_size as usize;
+        rows.truncate(page_size as usize);
+        let mut tasks = rows
+            .iter()
+            .map(Self::row_to_task)
+            .collect::<Result<Vec<Task>, _>>()?;
+        let next_page_token = match (rows.last(), tasks.last()) {
+            (Some(row), Some(task)) if more => PagePosition {
+                at: row.try_get("listed_at").map_err(failed)?,
+                id: task.id.clone(),
+            }
+            .to_token(),
+            _ => String::new(),
         };
 
-        // Build main query with LIMIT and OFFSET
-        let main_sql = format!(
-            "SELECT {} FROM tasks{} ORDER BY updated_at DESC LIMIT ? OFFSET ?",
-            self.task_columns(),
-            where_clause
-        );
-        let main_query = self.sql(&main_sql);
-
-        let mut main_q = sqlx::query(main_query);
-
-        // Bind parameters for main query
-        if let Some(ref context_id) = params.context_id {
-            main_q = main_q.bind(context_id);
-        }
-        if let Some(ref status) = params.status {
-            let state_str = state_str(*status);
-            main_q = main_q.bind(state_str);
-        }
-        if let Some(ref ts) = timestamp_str {
-            main_q = main_q.bind(ts);
-        }
-
-        // Bind LIMIT and OFFSET
-        main_q = main_q.bind(page_size).bind(offset);
-
-        let rows = main_q
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to list tasks: {}", e)))?;
-
-        // Convert rows to tasks
-        let mut tasks: Vec<Task> = rows
-            .iter()
-            .filter_map(|row| Self::row_to_task(row).ok())
-            .collect();
-
-        // Load history for each task if requested
-        let history_length = params.history_length.unwrap_or(0);
         for task in &mut tasks {
-            if history_length > 0 {
-                let history = self
-                    .load_task_history(&task.id, Some(history_length as u32))
+            if history_limit > 0 {
+                task.history = self
+                    .load_task_history(&task.id, Some(history_limit))
                     .await?;
-                task.history = history;
-            } else {
-                task.history.clear();
             }
-
             task.artifacts = match params.include_artifacts.unwrap_or(false) {
                 true => self.load_artifacts(&task.id).await?,
                 false => Vec::new(),
             };
         }
 
-        // Generate next page token
-        let has_more = offset + page_size < total_size;
-        let next_page_token = if has_more {
-            (offset + page_size).to_string()
-        } else {
-            String::new()
-        };
-
         Ok(ListTasksResult {
             tasks,
-            total_size,
+            total_size: total.try_into().unwrap_or(i32::MAX),
             page_size,
             next_page_token,
         })

@@ -20,9 +20,9 @@ mod database;
 
 use std::time::Duration;
 
-use a2a_rs::domain::{A2AError, ListTasksParams, Message, Task, TaskState};
+use a2a_rs::domain::{A2AError, ListTasksParams, ListTasksResult, Message, Task, TaskState};
 use a2a_rs::port::{AsyncTaskArtifacts, AsyncTaskLifecycle, AsyncTaskQuery, AsyncTaskVersioning};
-use chrono::{DateTime, SubsecRound, Utc};
+use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 
 fn tid(s: &str) -> a2a_rs::domain::TaskId {
     s.parse().unwrap()
@@ -386,56 +386,303 @@ async fn a_write_answers_with_the_status_it_wrote(storage: &impl AsyncTaskLifecy
     }
 }
 
-/// Every backend runs every assertion above. A backend added later gets one
-/// call here and inherits the lot.
+/// Long enough for the next status to carry a later time than the last one on
+/// every backend. SQLite's clock, the coarsest, counts milliseconds.
+async fn a_moment() {
+    tokio::time::sleep(Duration::from_millis(3)).await;
+}
+
+fn in_context(context: &str) -> ListTasksParams {
+    ListTasksParams {
+        context_id: Some(context.to_string()),
+        ..Default::default()
+    }
+}
+
+fn ids(listed: &ListTasksResult) -> Vec<&str> {
+    listed.tasks.iter().map(|task| task.id.as_str()).collect()
+}
+
+/// A listing puts the most recently set status first, and that is what moves a
+/// task: a new status does, an artifact kept on it does not.
+async fn a_listing_is_newest_status_first<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncTaskQuery + AsyncTaskArtifacts,
+{
+    let context = "ctx-order";
+    for id in ["order-a", "order-b", "order-c"] {
+        storage.create(&tid(id), &cid(context)).await.unwrap();
+        a_moment().await;
+    }
+    storage
+        .update_status(&tid("order-a"), TaskState::Working, None)
+        .await
+        .unwrap();
+    a_moment().await;
+    storage
+        .put_artifact(&tid("order-b"), said("report", "body"))
+        .await
+        .unwrap();
+
+    let listed = storage.list(&in_context(context)).await.unwrap();
+    assert_eq!(ids(&listed), ["order-a", "order-c", "order-b"], "[{label}]");
+    assert_eq!(listed.total_size, 3, "[{label}]");
+}
+
+/// Paging returns every task that stays put exactly once, in order, while other
+/// tasks are created and updated between the pages.
 ///
-/// `$build` answers `None` for a backend this run cannot reach, and the suite
-/// skips it.
-macro_rules! parity_suite {
-    ($name:ident, $label:expr, $build:expr) => {
-        #[tokio::test]
-        async fn $name() {
-            let Some(storage) = $build.await else {
-                return;
-            };
-            a_completed_task_keeps_its_message(&storage, $label).await;
-            a_status_with_no_message_clears_the_last(&storage, $label).await;
-            a_canceled_task_says_why(&storage, $label).await;
-            a_kept_artifact_is_read_back(&storage, $label).await;
-            a_status_keeps_the_time_it_was_set(&storage, $label).await;
-            a_versioned_write_loses_no_update(&storage, $label).await;
-            a_cancel_does_not_undo_a_task_that_finished(&storage, $label).await;
-            a_write_answers_with_the_status_it_wrote(&storage, $label).await;
+/// Both stores counted an offset from the front of the list. A task created
+/// between two pages pushed the last one seen onto the next page again, and one
+/// that moved to the front dropped another out of both.
+async fn paging_returns_every_task_once<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncTaskQuery,
+{
+    let context = "ctx-paging";
+    let mut created = Vec::new();
+    for n in 0..23 {
+        let id = format!("paged-{n:02}");
+        storage.create(&tid(&id), &cid(context)).await.unwrap();
+        created.push(id);
+    }
+    // The order the store lists them in, whatever it does with equal times.
+    let expected: Vec<String> = ids(&storage.list(&in_context(context)).await.unwrap())
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(expected.len(), created.len(), "[{label}]");
+    a_moment().await;
+
+    let mut params = ListTasksParams {
+        page_size: Some(5),
+        ..in_context(context)
+    };
+    let mut seen: Vec<String> = Vec::new();
+    let mut round = 0;
+    loop {
+        let page = storage.list(&params).await.unwrap();
+        assert!(page.tasks.len() <= 5, "[{label}]");
+        seen.extend(ids(&page).into_iter().map(str::to_string));
+        if page.next_page_token.is_empty() {
+            break;
         }
+        params.page_token = Some(page.next_page_token);
+
+        // A task that is new, and one already seen that moves to the front.
+        storage
+            .create(&tid(&format!("between-{round}")), &cid(context))
+            .await
+            .unwrap();
+        storage
+            .update_status(&tid(&seen[round]), TaskState::Working, None)
+            .await
+            .unwrap();
+        round += 1;
+        assert!(round < 20, "[{label}] paging has to end");
+    }
+    assert_eq!(seen, expected, "[{label}]");
+}
+
+/// `status_timestamp_after` includes the time it names, as `a2a.proto` says: a
+/// client that asks again from the newest status it saw is not to miss another
+/// one set at the same moment.
+async fn a_time_filter_includes_its_own_time<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncTaskQuery,
+{
+    let context = "ctx-since";
+    let mut times = Vec::new();
+    for id in ["since-a", "since-b", "since-c"] {
+        let task = storage.create(&tid(id), &cid(context)).await.unwrap();
+        times.push(set_at(&task));
+        a_moment().await;
+    }
+
+    let since = |at: DateTime<Utc>| ListTasksParams {
+        status_timestamp_after: Some(at.to_rfc3339()),
+        ..in_context(context)
+    };
+    let listed = storage.list(&since(times[1])).await.unwrap();
+    assert_eq!(ids(&listed), ["since-c", "since-b"], "[{label}]");
+    assert_eq!(listed.total_size, 2, "[{label}]");
+
+    let later = times[2] + TimeDelta::milliseconds(1);
+    let listed = storage.list(&since(later)).await.unwrap();
+    assert!(listed.tasks.is_empty(), "[{label}]");
+    assert_eq!(listed.total_size, 0, "[{label}]");
+
+    // What clients in languages with a zero time send for "from the start".
+    let zero = "0001-01-01T00:00:00Z".parse().unwrap();
+    let listed = storage.list(&since(zero)).await.unwrap();
+    assert_eq!(listed.total_size, 3, "[{label}]");
+}
+
+/// A parameter that means nothing is refused rather than ignored. An ignored
+/// filter answers a different question, and an ignored page token starts the
+/// client over from the first page.
+async fn a_listing_refuses_what_it_cannot_read<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncTaskQuery,
+{
+    let id = tid("unreadable");
+    storage.create(&id, &cid("ctx-unreadable")).await.unwrap();
+
+    let page_token = |token: &str| ListTasksParams {
+        page_token: Some(token.to_string()),
+        ..Default::default()
+    };
+    let refused = [
+        // Offsets, which is what a token was before 0.13.
+        page_token("0"),
+        page_token("50"),
+        page_token("500"),
+        page_token("-1"),
+        page_token("2147483647"),
+        page_token("nonsense"),
+        // Well-formed base64 of something else.
+        page_token("eWVzdGVyZGF5fHQtMQ"),
+        ListTasksParams {
+            status_timestamp_after: Some("yesterday".to_string()),
+            ..Default::default()
+        },
+        ListTasksParams {
+            history_length: Some(-1),
+            ..Default::default()
+        },
+    ];
+    for params in refused {
+        let answer = storage.list(&params).await;
+        assert!(
+            matches!(answer, Err(A2AError::ValidationError { .. })),
+            "[{label}] {params:?} gave {answer:?}"
+        );
+    }
+
+    // proto3 has no difference between an empty token and none.
+    let first = storage.list(&page_token("")).await.unwrap();
+    assert!(!first.tasks.is_empty(), "[{label}]");
+}
+
+/// A listing carries a task's history and artifacts only when asked for them.
+async fn a_listing_is_brief_unless_asked<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncTaskQuery + AsyncTaskArtifacts,
+{
+    let context = "ctx-brief";
+    let id = tid("brief");
+    storage.create(&id, &cid(context)).await.unwrap();
+    for step in ["one", "two", "three"] {
+        storage
+            .update_status(&id, TaskState::Working, Some(agent_says(step)))
+            .await
+            .unwrap();
+    }
+    storage
+        .put_artifact(&id, said("report", "body"))
+        .await
+        .unwrap();
+
+    let brief = storage.list(&in_context(context)).await.unwrap();
+    assert!(brief.tasks[0].history.is_empty(), "[{label}]");
+    assert!(brief.tasks[0].artifacts.is_empty(), "[{label}]");
+    assert_eq!(
+        status_text(&brief.tasks[0]),
+        Some("three".to_string()),
+        "[{label}] the status is part of the task either way"
+    );
+
+    let full = storage
+        .list(&ListTasksParams {
+            history_length: Some(2),
+            include_artifacts: Some(true),
+            ..in_context(context)
+        })
+        .await
+        .unwrap();
+    let texts: Vec<_> = full.tasks[0]
+        .history
+        .iter()
+        .filter_map(|message| message.parts[0].get_text())
+        .collect();
+    assert_eq!(
+        texts,
+        ["two", "three"],
+        "[{label}] the latest, oldest first"
+    );
+    assert_eq!(full.tasks[0].artifacts.len(), 1, "[{label}]");
+}
+
+/// Every case, against one backend, each with a store of its own. A backend
+/// added later gets one call here and inherits the lot.
+///
+/// `$fresh` takes the case's name, and answers `None` when there is no such
+/// backend to test, which is PostgreSQL without a server to run on.
+macro_rules! parity_suite {
+    ($backend:ident, $fresh:path) => {
+        mod $backend {
+            use super::*;
+
+            parity_suite!(@cases $backend, $fresh:
+                a_completed_task_keeps_its_message,
+                a_status_with_no_message_clears_the_last,
+                a_canceled_task_says_why,
+                a_kept_artifact_is_read_back,
+                a_status_keeps_the_time_it_was_set,
+                a_versioned_write_loses_no_update,
+                a_cancel_does_not_undo_a_task_that_finished,
+                a_write_answers_with_the_status_it_wrote,
+                a_listing_is_newest_status_first,
+                paging_returns_every_task_once,
+                a_time_filter_includes_its_own_time,
+                a_listing_refuses_what_it_cannot_read,
+                a_listing_is_brief_unless_asked,
+            );
+        }
+    };
+    (@cases $backend:ident, $fresh:path: $($case:ident),+ $(,)?) => {
+        $(
+            #[tokio::test]
+            async fn $case() {
+                if let Some(storage) = $fresh(stringify!($case)).await {
+                    super::$case(&storage, stringify!($backend)).await;
+                }
+            }
+        )+
     };
 }
 
-parity_suite!(in_memory_storage_is_consistent, "inmemory", async {
+async fn in_memory(_case: &str) -> Option<a2a_rs::InMemoryTaskStorage> {
     Some(a2a_rs::InMemoryTaskStorage::new())
-});
+}
+
+parity_suite!(in_memory_store, in_memory);
 
 #[cfg(feature = "sqlx-storage")]
-parity_suite!(sqlx_storage_is_consistent, "sqlx/sqlite", async {
-    use a2a_rs::adapter::storage::{DatabaseConfig, SqlxStorageBuilder};
-    let config = DatabaseConfig::builder()
-        .url("sqlite::memory:".to_string())
-        .max_connections(1)
-        .build();
+async fn sqlite(_case: &str) -> Option<a2a_rs::adapter::storage::SqlxTaskStorage> {
     Some(
-        SqlxStorageBuilder::from_config(&config)
+        a2a_rs::adapter::storage::SqlxTaskStorage::new("sqlite::memory:")
+            .await
+            .unwrap(),
+    )
+}
+
+#[cfg(feature = "sqlx-storage")]
+parity_suite!(sqlite_store, sqlite);
+
+/// Skipped unless `A2A_TEST_POSTGRES_URL` names a server. A database per case,
+/// since several of these list everything there is.
+#[cfg(feature = "postgres")]
+async fn postgres(case: &str) -> Option<a2a_rs::adapter::storage::SqlxTaskStorage> {
+    let url = database::fresh_database(&format!("a2a_parity_{case}")).await?;
+    Some(
+        a2a_rs::adapter::storage::SqlxTaskStorage::builder(url)
+            .max_connections(4)
             .connect()
             .await
-            .expect("sqlite in-memory storage"),
+            .unwrap(),
     )
-});
+}
 
 #[cfg(feature = "postgres")]
-parity_suite!(postgres_storage_is_consistent, "sqlx/postgres", async {
-    use a2a_rs::adapter::storage::SqlxTaskStorage;
-    let url = database::fresh_database("a2a_parity").await?;
-    Some(
-        SqlxTaskStorage::new(&url)
-            .await
-            .expect("connect to the suite's database"),
-    )
-});
+parity_suite!(postgres_store, postgres);

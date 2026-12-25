@@ -193,41 +193,32 @@ async fn test_list_tasks_v3_filter_by_last_updated_after() {
         .get(&tid(&task_ids[2]), None)
         .await
         .expect("Failed to get task");
-    let middle_timestamp = middle_task
+    let middle_time = middle_task
         .status
-        .as_option()
-        .and_then(|s| s.timestamp_utc())
-        .expect("Task should have timestamp")
-        .timestamp_millis();
-    let middle_rfc = middle_task
-        .status
-        .as_option()
-        .and_then(|s| s.timestamp_utc())
-        .expect("Task should have timestamp")
-        .to_rfc3339();
+        .timestamp_utc()
+        .expect("Task should have timestamp");
 
-    // Filter by tasks updated after the middle task
+    // Filter by tasks updated from the middle task on
     let params = ListTasksParams {
-        status_timestamp_after: Some(middle_rfc),
+        status_timestamp_after: Some(middle_time.to_rfc3339()),
         ..Default::default()
     };
     let result = storage.list(&params).await.expect("Failed to list tasks");
 
-    // Should get tasks 3 and 4 (created after task 2)
+    // The field is named "after", and `a2a.proto` says "greater than or equal
+    // to this value": the middle task and the two created after it.
     assert_eq!(
-        result.total_size, 2,
-        "Should have 2 tasks updated after timestamp"
+        result.total_size, 3,
+        "Should have 3 tasks updated at the timestamp or later"
     );
     for task in &result.tasks {
         let task_time = task
             .status
-            .as_option()
-            .and_then(|s| s.timestamp_utc())
-            .expect("Task should have timestamp")
-            .timestamp_millis();
+            .timestamp_utc()
+            .expect("Task should have timestamp");
         assert!(
-            task_time > middle_timestamp,
-            "Task timestamp should be after filter timestamp"
+            task_time >= middle_time,
+            "Task timestamp should not be before the filter timestamp"
         );
     }
 }

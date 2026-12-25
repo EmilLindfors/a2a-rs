@@ -46,7 +46,16 @@ pub trait AsyncTaskLifecycle: Send + Sync {
 /// mutates individual tasks is not forced to implement cross-task search.
 #[async_trait]
 pub trait AsyncTaskQuery: Send + Sync {
-    /// List tasks with filtering and pagination (A2A v1.0.0 `tasks/list`).
+    /// List tasks a page at a time (A2A v1.0.0 `ListTasks`), the one whose
+    /// status was set last first.
+    ///
+    /// A page token marks a place in that order rather than a number of tasks to
+    /// skip, so a client that pages through sees every task whose status does
+    /// not change meanwhile exactly once. The last page has an empty one.
+    ///
+    /// A parameter that cannot be read is refused with
+    /// [`A2AError::ValidationError`], a page token this store did not write
+    /// among them: ignoring it would answer a question nobody asked.
     async fn list(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError>;
 }
 

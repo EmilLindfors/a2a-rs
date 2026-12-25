@@ -326,6 +326,31 @@ per task returned. On PostgreSQL the row takes `statement_timestamp()` rather
 than the column's `now()`: `now()` is when the transaction opened, and one that
 then waited for the task's row would record a time before the status it replaced.
 
+**A listing reads the status history backwards.** (2026-12-25)
+
+`ListTasks` has to sort by status time and page by cursor, and since the entry
+above the status time is on the newest `task_history` row. So the listing starts
+there: `task_history` from the newest row down its `timestamp` index, keeping a
+row when no later one belongs to the same task, stopping when the page is full.
+No migration, and at 100,000 tasks with four statuses each a page takes 0.3 ms
+on SQLite and 1 ms on PostgreSQL, however deep. Sorting the tasks took 128 and
+20.
+
+Three things that look like they could be simpler:
+
+- **The token holds the time as the store wrote it.** SQLite compares text, and
+  a file two builds have written to spells one moment two ways, `…:05` and
+  `…:05.000`. A token made from the parsed time returns every task that shares
+  the older spelling's second again, on every page after it.
+- **SQLite is told which table to read first** once a filter matches more than a
+  couple of thousand tasks. It keeps no statistics, takes `status_state = ?` to
+  match few rows because the column is indexed, and sorts all of them, which for
+  `completed` is most of the store: 530 ms against 0.3. The count the response
+  needs anyway is what decides.
+- **A task with no history row is given one at startup**, next to the 004
+  backfill. The listing would not see it otherwise, and an older build could
+  leave one by stopping between its two writes.
+
 **A database belongs to one agent.** (2026-08-16)
 
 The schema has no agent column and no tenant column — tasks are keyed by a

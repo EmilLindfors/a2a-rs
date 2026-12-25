@@ -12,13 +12,15 @@
 
 use async_trait::async_trait;
 use buffa::Enumeration;
+use chrono::DateTime;
 use std::pin::Pin;
 
 use crate::{
     application::{SendOptions, TaskService},
     domain::{
-        A2AError, AgentCard, SendCompletion, Task, TaskArtifactUpdateEvent, TaskId,
-        TaskPushNotificationConfig, TaskStatusUpdateEvent,
+        A2AError, AgentCard, ListTasksParams, SendCompletion, Task, TaskArtifactUpdateEvent,
+        TaskId, TaskPushNotificationConfig, TaskStatusUpdateEvent,
+        core::task::history_limit,
         generated::{
             A2aService, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
             GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
@@ -240,10 +242,11 @@ impl A2aService for ConnectRpcAdapter {
         let config = req.configuration.into_option();
 
         let request_ctx = request_context(&ctx, &message.context_id);
+        let opts = decode_send_config(config).map_err(map_err)?;
 
         let task = self
             .service
-            .send_message(message, &request_ctx, decode_send_config(config))
+            .send_message(message, &request_ctx, opts)
             .await
             .map_err(map_err)?;
 
@@ -277,7 +280,7 @@ impl A2aService for ConnectRpcAdapter {
         // on a streaming call the stream itself is the wait, so blocking the
         // initial response would only delay the snapshot the client needs to
         // start reading.
-        let opts = decode_send_config(config);
+        let opts = decode_send_config(config).map_err(map_err)?;
 
         let (task, update_stream) = self
             .service
@@ -306,7 +309,7 @@ impl A2aService for ConnectRpcAdapter {
         request: ::connectrpc::ServiceRequest<'_, GetTaskRequest>,
     ) -> ::connectrpc::ServiceResult<Task> {
         let req = request.to_owned_message();
-        let history_length = req.history_length.map(|l| l as u32);
+        let history_length = history_limit(req.history_length).map_err(map_err)?;
         let id: TaskId = req.id.parse().map_err(map_err)?;
         let task = self
             .service
@@ -322,7 +325,7 @@ impl A2aService for ConnectRpcAdapter {
         request: ::connectrpc::ServiceRequest<'_, ListTasksRequest>,
     ) -> ::connectrpc::ServiceResult<ListTasksResponse> {
         let req = request.to_owned_message();
-        let params = list_request_to_params(req);
+        let params = list_request_to_params(req).map_err(map_err)?;
 
         let result = self.service.list(&params).await.map_err(map_err)?;
 
@@ -467,32 +470,32 @@ impl A2aService for ConnectRpcAdapter {
 
 /// Map a generated `ListTasksRequest` (proto wire message) onto the domain
 /// [`ListTasksParams`]. Shared with the JSON-RPC adapter.
-pub(super) fn list_request_to_params(req: ListTasksRequest) -> crate::domain::ListTasksParams {
-    crate::domain::ListTasksParams {
-        context_id: if req.context_id.is_empty() {
-            None
-        } else {
-            Some(req.context_id)
+pub(super) fn list_request_to_params(req: ListTasksRequest) -> Result<ListTasksParams, A2AError> {
+    let status_timestamp_after = match req.status_timestamp_after.as_option() {
+        None => None,
+        Some(since) => match DateTime::from_timestamp(since.seconds, since.nanos as u32) {
+            Some(since) => Some(since.to_rfc3339()),
+            None => {
+                return Err(A2AError::ValidationError {
+                    field: "status_timestamp_after".to_string(),
+                    message: format!("is out of range: {}s {}ns", since.seconds, since.nanos),
+                });
+            }
         },
+    };
+    Ok(ListTasksParams {
+        context_id: Some(req.context_id).filter(|id| !id.is_empty()),
         status: match req.status.to_i32() {
             0 => None,
             val => Some(TaskState::from_i32(val).unwrap_or(TaskState::TASK_STATE_UNSPECIFIED)),
         },
         page_size: req.page_size,
-        page_token: if req.page_token.is_empty() {
-            None
-        } else {
-            Some(req.page_token)
-        },
+        page_token: Some(req.page_token).filter(|token| !token.is_empty()),
         history_length: req.history_length,
         include_artifacts: req.include_artifacts,
-        status_timestamp_after: req.status_timestamp_after.as_option().map(|t| {
-            let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(t.seconds, t.nanos as u32)
-                .unwrap_or_default();
-            dt.to_rfc3339()
-        }),
+        status_timestamp_after,
         metadata: None,
-    }
+    })
 }
 
 /// Decode the optional `SendMessageConfiguration` view into the [`SendOptions`]
@@ -508,19 +511,19 @@ pub(super) fn list_request_to_params(req: ListTasksRequest) -> crate::domain::Li
 /// that.
 pub(super) fn decode_send_config(
     config: Option<crate::domain::generated::SendMessageConfiguration>,
-) -> SendOptions {
+) -> Result<SendOptions, A2AError> {
     let Some(c) = config else {
-        return SendOptions::default();
+        return Ok(SendOptions::default());
     };
-    SendOptions {
+    Ok(SendOptions {
         push_config: c.task_push_notification_config.into_option(),
-        history_limit: c.history_length.map(|limit| limit as u32),
+        history_limit: history_limit(c.history_length)?,
         completion: if c.return_immediately {
             SendCompletion::WhenCreated
         } else {
             SendCompletion::WhenSettled
         },
-    }
+    })
 }
 
 /// A no-op [`AsyncStreamingHandler`] used as the adapter's default streaming port
