@@ -132,12 +132,15 @@ gitignored for exactly this.
 | our `a2acli` → upstream `helloworld-server` | JSONRPC, `--transport jsonrpc` | `send`, `list` pass |
 | either direction | GRPC | not crossed — upstream serves gRPC on `:50051`, we do not speak it |
 
-Run on 2026-12-25 against the official Python SDK 1.4.1 (`a2a-sdk` on PyPI), an
-agent of a few lines on its `DefaultRequestHandler`:
+Run on 2026-12-25 against the official Python SDK 1.4.1 (`a2a-sdk` on PyPI). Its
+agent is a few lines on `DefaultRequestHandler`; ours is `jsonrpc_router` over
+in-memory storage, with a handler that takes a second over its work:
 
 | Direction | Transport | Result |
 |---|---|---|
 | our `a2acli` → stock Python agent | JSONRPC, negotiated and forced | `card`, `send` (settled, `--no-wait`, a question, an answer that is a message), `get`, `list`, `cancel`, `stream` with and without `--resilient` pass |
+| official Python client → our agent | JSONRPC | every operation passes: send, stream, subscribe, get, list, cancel, the four on webhooks, the extended card. Each refusal is raised as its own exception, such as `TaskNotCancelableError` |
+| official Python client → our agent | HTTP+JSON | same set passes |
 
 `subscribe` and `cancel` are absent from the first table because neither echo agent
 leaves a task in a state where they apply: both answer synchronously, so a task
