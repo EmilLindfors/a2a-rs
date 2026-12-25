@@ -56,7 +56,7 @@ use a2a_rs::adapter::storage::SqlxTaskStorage;
 let storage = SqlxTaskStorage::builder("postgres://user:pass@localhost/a2a")
     .max_connections(20)
     .acquire_timeout(Duration::from_secs(10))
-    .push_sender(HttpPushNotificationSender::public_only()?)
+    .push_sender(HttpPushNotificationSender::any_address()?)
     .migrations(["CREATE TABLE IF NOT EXISTS my_agent (id TEXT PRIMARY KEY)"])
     .connect()
     .await?;
@@ -69,7 +69,7 @@ let storage = SqlxTaskStorage::builder("postgres://user:pass@localhost/a2a")
 | `max_connections` | 10 | The size of the pool. PostgreSQL shares its limit among all agents on the server |
 | `acquire_timeout` | 30 s | How long a query waits for a free connection |
 | `log_statements` | off | Logs every statement at `DEBUG` |
-| `push_sender` | HTTP, with `http-client` | What calls webhooks. `public_only` is for an agent that is open to others |
+| `push_sender` | HTTP, with `http-client` | What calls webhooks. The default calls public addresses only, `any_address` also `localhost` and private ones |
 | `migrations` | none | Your own SQL, run after the store's, in the dialect of the URL |
 | `event_log_capacity` | 1024 per task | How many events a stream can resume over |
 | `claim_cache` | 5 s | How long the owner of a context is remembered without asking the database |

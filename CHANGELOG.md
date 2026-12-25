@@ -11,6 +11,19 @@ The declarative-agent platform moved to
 touching a protocol crate as well are in both, and keep the `a2a-agents` tag
 they were written with. Released sections below are untouched.
 
+### Security
+
+- **BREAKING — a signed-in caller reaches only its own tasks (`a2a-rs`)**: `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, the push-config operations and a message sent to an existing task now check that the caller owns the task's context, on every transport. Until now any valid credential reached every user's tasks. A task that is not the caller's is reported as `TaskNotFound`. Reported by Ugur Celik.
+  - **Existing tasks may disappear from their owners' view.** A task whose context has no recorded owner is hidden from every principal. That is every task made before this release, unless its handler used the conversation or state store. Give one an owner with `AsyncContextOwnership::claim_context`. A server without authentication is unaffected.
+  - `AsyncTaskLifecycle` gains `authorize_context` and `enter_context`, and `AsyncTaskQuery::list` takes a `Caller`. A store that wraps another forwards all three.
+  - `TaskService`'s `get`, `list`, `cancel`, `subscribe` and push-config methods take a `Caller`. Code acting for the agent passes `Caller::Agent`; a transport passes whoever it authenticated.
+- **BREAKING — a webhook leads to a public address (`a2a-rs`)**: whoever may talk to an agent may name it a webhook, and it is the agent that makes the call. `HttpPushNotificationSender::new`, and with it `InMemoryTaskStorage::new` and `SqlxTaskStorage`, took `http://localhost` and any `https` address, so a caller could have the agent `POST` to what listens on its own machine or in its network. They now call public addresses only, as the specification asks (§13.2).
+  - **For development, and for agents that share a machine or a network**, `HttpPushNotificationSender::any_address` calls every address as before. It goes to `InMemoryTaskStorage::with_push_sender` or `SqlxStorageBuilder::push_sender`.
+  - The calls are made directly and not through a proxy that the environment names, because a proxy looks names up by itself. An agent that only gets out through a proxy needs `any_address`.
+  - A webhook set before is checked when it is called, so one that leads to a private address stops being called.
+  - `PushNotificationSender::check` is new. A sender of your own can refuse a webhook with it, and takes every one if it does not implement it.
+- **BREAKING — a finished task takes no more messages (`a2a-rs`)**: a message to a task that is completed, failed, canceled or rejected is `UnsupportedOperation`, as the specification says (§3.1.1). It used to set the task back to work, and the new answer took the place of the one already given. What follows on from a finished task is a new one: send the same `contextId` and no `taskId`.
+
 ### Added
 
 - **gRPC, the specification's third binding, as server and client (`a2a-rs`, `a2acli`)**: `HttpServer` answers gRPC and gRPC-Web at the address where it answers ConnectRPC, and `HttpClient::grpc` speaks gRPC. Both were run against the official Python SDK, every operation and every refusal.
@@ -18,10 +31,6 @@ they were written with. Released sections below are untouched.
   - `HttpClient::grpc` takes a URL or the bare `host:port` that a card's gRPC interface often gives. Without a scheme it is `https`, except on this machine.
   - `connect` and `auto_connect` choose gRPC for an agent that offers neither ConnectRPC nor JSON-RPC, and `a2acli --transport grpc` asks for it.
   - An error carries its `google.rpc.ErrorInfo` or `BadRequest` in `status.details` as the specification says (§10.6), over ConnectRPC too, and our client reads the error from it when an agent sends nothing else.
-
-- **An agent that is open to others can refuse webhooks that lead behind it (`a2a-rs`)**: whoever may talk to an agent may name it a webhook, and it is the agent that makes the call. `HttpPushNotificationSender::public_only` calls public addresses only, so nobody gets at what listens on the agent's own machine or in its network that way. It goes to `InMemoryTaskStorage::with_push_sender` or `SqlxStorageBuilder::push_sender`. A URL that names such an address is refused when the webhook is set, and a name that leads to one when it is called.
-  - Without it `http://localhost` is taken as before, for development and for agents that share a machine.
-  - `PushNotificationSender::check` is new. A sender of your own can refuse a webhook with it, and takes every one if it does not implement it.
 
 - **An introspected token's other claims reach the principal (`a2a-rs`)**:
   `OAuth2Authenticator::with_introspection` keeps every member of the

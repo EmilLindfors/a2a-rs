@@ -339,8 +339,13 @@ async fn a_supplied_context_id_survives_an_omitted_task_id() {
 
 #[tokio::test]
 async fn omitted_context_id_is_inferred_from_the_task() {
-    let a = adapter();
+    let (a, handler) = adapter_with_handler();
     send_ok(&a, send_message_params_ids(Some("t-ctx"), Some("ctx-1"))).await;
+    let id = "t-ctx".parse().unwrap();
+    handler
+        .update_status(&id, TaskState::InputRequired, None)
+        .await
+        .unwrap();
 
     // Second turn names only the task. The spec has the server infer the
     // context from it rather than inventing a new one.

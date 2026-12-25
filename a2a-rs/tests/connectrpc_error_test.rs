@@ -26,7 +26,7 @@ use a2a_rs::domain::{
     A2AError, DeleteTaskPushNotificationConfigParams, GetTaskPushNotificationConfigParams,
     ListTaskPushNotificationConfigsParams, Message, SendCompletion, TaskPushNotificationConfig,
 };
-use a2a_rs::port::AsyncNotificationManager;
+use a2a_rs::port::{AsyncNotificationManager, AsyncTaskLifecycle};
 
 /// An agent that does not do push, the way korps' `[features]
 /// push_notifications = false` does not.
@@ -74,6 +74,17 @@ async fn serve(adapter: ConnectRpcAdapter) -> HttpClient {
     HttpClient::new(base)
 }
 
+/// A handler that has `task-1`. Without it the answer to every question about
+/// the task is that there is none, whatever else the server cannot do.
+async fn handler_with_a_task() -> TestBusinessHandler {
+    let handler = TestBusinessHandler::new();
+    handler
+        .create(&"task-1".parse().unwrap(), &"ctx-1".parse().unwrap())
+        .await
+        .unwrap();
+    handler
+}
+
 /// The first thing a subscription says, or what it refuses to say.
 async fn first(
     client: &HttpClient,
@@ -90,7 +101,7 @@ async fn first(
 /// the truth is "the peer said no".
 #[tokio::test]
 async fn a_server_with_no_streaming_backend_refuses_visibly() {
-    let handler = TestBusinessHandler::new();
+    let handler = handler_with_a_task().await;
     let agent_info = SimpleAgentInfo::new("noop".to_string(), "http://localhost".to_string());
     let client = serve(ConnectRpcAdapter::with_handler(handler, agent_info)).await;
 
@@ -145,7 +156,7 @@ async fn a_subscribe_on_a_settled_task_refuses_visibly() {
 /// not an error per poll.
 #[tokio::test]
 async fn a_refused_subscription_ends_after_saying_so() {
-    let handler = TestBusinessHandler::new();
+    let handler = handler_with_a_task().await;
     let agent_info = SimpleAgentInfo::new("noop".to_string(), "http://localhost".to_string());
     let client = serve(ConnectRpcAdapter::with_handler(handler, agent_info)).await;
 
@@ -168,7 +179,7 @@ async fn a_refused_subscription_ends_after_saying_so() {
 /// sent as `Internal`; the A2A code now travels in the error detail.
 #[tokio::test]
 async fn a_push_refusal_is_the_refusal_the_server_made() {
-    let handler = TestBusinessHandler::new();
+    let handler = handler_with_a_task().await;
     let agent_info = SimpleAgentInfo::new("no-push".to_string(), "http://localhost".to_string());
     let adapter = ConnectRpcAdapter::new(handler.clone(), handler, RefusesPush, agent_info);
     let client = serve(adapter).await;

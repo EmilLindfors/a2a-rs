@@ -99,6 +99,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_streaming_handler(streaming)
         .with_push_notifier(storage.push_notifier());
 
+    // Open to whoever can reach it, which is this machine only. `with_auth` takes an
+    // authenticator, and an agent that listens on a network needs one.
     HttpServer::new(processor, card, "127.0.0.1:8080".to_string())
         .start()
         .await?;
@@ -123,11 +125,10 @@ Axum routers `jsonrpc_router` and `rest_router`, as in
   task. `HttpServer::with_auth` takes a `BearerTokenAuthenticator` or `ApiKeyAuthenticator`, and with
   the `auth` feature a `JwtAuthenticator`, `OAuth2Authenticator` or `OpenIdConnectAuthenticator`.
   `with_auth` in `a2a_rs::adapter` puts any of them in front of the JSON-RPC and REST routers.
-- **Let in only those who may see each other's tasks.** Every caller can read, continue and cancel
-  any task it knows of, and list them all. Only what the agent remembers of a context, the
-  conversation and its state, is kept for the caller who started it.
-- **Refuse webhooks into your network.** A client may name any address for its webhooks, and it is
-  the agent that calls it. Give the storage `HttpPushNotificationSender::public_only`.
+  Each caller then has its own tasks, and is told of another's that there is no such task.
+- **Leave the webhooks as they are.** A client names the address of its webhooks, and it is the agent
+  that calls it. Only public addresses are called. `HttpPushNotificationSender::any_address` lifts
+  that, for development against `localhost` and for agents that share a network.
 
 ## Storage
 

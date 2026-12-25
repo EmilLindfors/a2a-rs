@@ -62,8 +62,9 @@ pub struct InMemoryTaskStorage {
     /// The lock order is `tasks` → `versions` → `conversations` → `digests` →
     /// `context_owners` → `context_state` → `context_touched` →
     /// `principal_touched`. Whatever sets a status holds the first while it takes
-    /// each of the others it needs, and [`sweep`](AsyncRetention::sweep) takes all
-    /// of them; every other caller takes one at a time.
+    /// each of the others it needs, `list` takes `tasks` and `context_owners`, and
+    /// [`sweep`](AsyncRetention::sweep) takes all of them; every other caller
+    /// takes one at a time.
     pub(crate) conversations: Arc<Mutex<HashMap<String, Vec<SequencedMessage>>>>,
     /// Appended digests, keyed by context id. Newest wins on load, by watermark
     /// rather than by position, since two concurrent compactions can append out
@@ -135,8 +136,8 @@ impl InMemoryTaskStorage {
 
     /// Create a new task storage with a custom push notification sender.
     ///
-    /// `HttpPushNotificationSender::public_only` is the one for an agent that is
-    /// open to others.
+    /// `HttpPushNotificationSender::any_address` is the one for webhooks on this
+    /// machine or in its network, which the default refuses.
     pub fn with_push_sender(push_sender: impl PushNotificationSender + 'static) -> Self {
         let push_registry = PushNotificationRegistry::new(push_sender);
 
@@ -592,6 +593,48 @@ impl AsyncTaskLifecycle for InMemoryTaskStorage {
         Ok(tasks_guard.contains_key(task_id))
     }
 
+    async fn authorize_context(
+        &self,
+        context_id: &ContextId,
+        caller: Caller<'_>,
+    ) -> Result<(), A2AError> {
+        let owners = self.context_owners.lock().await;
+        if ContextClaim::admits(owners.get(context_id.as_str()), caller) {
+            return Ok(());
+        }
+        Err(A2AError::ContextAccessDenied {
+            context_id: context_id.to_string(),
+        })
+    }
+
+    async fn enter_context(
+        &self,
+        context_id: &ContextId,
+        caller: Caller<'_>,
+    ) -> Result<(), A2AError> {
+        let recorded = {
+            let owners = self.context_owners.lock().await;
+            let claim = owners.get(context_id.as_str());
+            if ContextClaim::admits(claim, caller) {
+                return Ok(());
+            }
+            claim.is_some()
+        };
+        let holds_tasks = !recorded && {
+            let tasks = self.tasks.lock().await;
+            tasks
+                .values()
+                .any(|task| task.context_id == context_id.as_str())
+        };
+        if holds_tasks {
+            return Err(A2AError::ContextAccessDenied {
+                context_id: context_id.to_string(),
+            });
+        }
+        self.claim_or_check_context(context_id.as_str(), caller)
+            .await
+    }
+
     async fn get(&self, id: &TaskId, history_length: Option<u32>) -> Result<Task, A2AError> {
         let task_id = id.as_str();
         // Get the task
@@ -723,7 +766,11 @@ impl AsyncTaskVersioning for InMemoryTaskStorage {
 
 #[async_trait]
 impl AsyncTaskQuery for InMemoryTaskStorage {
-    async fn list(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError> {
+    async fn list(
+        &self,
+        params: &ListTasksParams,
+        caller: Caller<'_>,
+    ) -> Result<ListTasksResult, A2AError> {
         let page_size = params.page_limit();
         let history_limit = params.history_limit()?;
         let since = params.status_since()?;
@@ -735,6 +782,7 @@ impl AsyncTaskQuery for InMemoryTaskStorage {
             .transpose()?;
 
         let tasks = self.tasks.lock().await;
+        let owners = self.context_owners.lock().await;
         let mut listed: Vec<(DateTime<Utc>, &Task)> = tasks
             .values()
             // Every status this store writes has a time. One without would be
@@ -747,8 +795,10 @@ impl AsyncTaskQuery for InMemoryTaskStorage {
                     .is_none_or(|context_id| task.context_id == *context_id)
                     && params.status.is_none_or(|state| task.status.state == state)
                     && since.is_none_or(|since| *at >= since)
+                    && ContextClaim::admits(owners.get(&task.context_id), caller)
             })
             .collect();
+        drop(owners);
         let total_size = listed.len();
 
         // Newest first, and by descending id where two share a time.

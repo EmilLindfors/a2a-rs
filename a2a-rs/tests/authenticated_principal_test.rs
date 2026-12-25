@@ -180,10 +180,13 @@ async fn two_callers_are_told_apart() {
         ]),
     );
 
-    for token in ["alice-token", "bob-token"] {
+    // A context each: one user may not send into the other's.
+    for (token, context) in [("alice-token", "ctx-1"), ("bob-token", "ctx-2")] {
+        let mut body = send_message_body();
+        body["params"]["message"]["contextId"] = json!(context);
         let response = app
             .clone()
-            .oneshot(post(send_message_body(), Some(token)))
+            .oneshot(post(body, Some(token)))
             .await
             .expect("router responds");
         assert_eq!(response.status(), StatusCode::OK);

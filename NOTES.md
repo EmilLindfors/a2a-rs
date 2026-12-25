@@ -379,18 +379,23 @@ not know, and a webhook deleted through it would have stayed, without a word.
 Setting one fails there instead, and says so. SQLite's `INSERT OR REPLACE` names
 no key and works on either.
 
-**A webhook on this machine is fine until strangers can name one.** (2026-12-25)
+**A webhook leads to a public address unless the operator says otherwise.**
+(2026-12-25)
 
 The specification asks an agent to refuse webhooks on local and private addresses
-(§13.2). Refusing them for everyone would end development against `localhost` and
-break a fleet that shares a machine or a network. So it is a sender to choose,
-`HttpPushNotificationSender::public_only`, where strangers can send a message.
+(§13.2). For a day that was a sender to choose, because refusing them ends
+development against `localhost` and breaks a fleet that shares a machine or a
+network. But those who need the refusal are the ones who do not know to ask for
+it, and the others find out on the first webhook they set. So the default refuses,
+and `HttpPushNotificationSender::any_address` is the one to choose. The port still
+takes `http://localhost`, since which addresses may be called is the sender's to
+say.
 
 It checks the address in the client's resolver, which hands out the one that is
 connected to. A check of the name when the webhook is set is worth little by
 itself, since the name's owner can point it somewhere else a minute later. There
 are two ways around a resolver. A redirect can name an address outright, and no
-sender follows one. A proxy looks names up by itself, and this sender uses none.
+sender follows one. A proxy looks names up by itself, and the default uses none.
 
 **Passing against one foreign SDK says little about the next.** (2026-12-25)
 
@@ -821,6 +826,45 @@ and the shape changed with them:
   neither of those is ever cached.
 - *An unknown marker read as open.* It is now an error for every caller, and
   never idle, until a build that knows it reads the row.
+
+**A task belongs to whoever owns its context, and `TaskService` checks.**
+(2026-12-23)
+
+`contexts.owner` was enforced where a conversation is read and nowhere else. The
+transports passed the principal to `SendMessage` and dropped it for every other
+operation, so any signed-in caller listed, read, canceled and subscribed to
+everybody's tasks and rewrote their webhooks. Reported privately by Ugur Celik.
+
+- *The check is in the service.* Most of these calls never reach a message
+  handler, so a handler cannot make it, and every transport would have to.
+  It comes before anything is written: the inline push config was stored first,
+  so a handler that refused the caller had already lost the owner their webhook.
+- *Refused reads as absent.* `ContextAccessDenied` on somebody's task confirms
+  that a guessed id exists, so the service answers `TaskNotFound` in the same
+  words. The tests compare the two answers. A caller who names a *context* is
+  still told it belongs to another: without the refusal the id would have been
+  accepted as new, so there is nothing left to hide.
+- *Reading does not claim.* `ContextClaim::admits` is `access` for a call that
+  must not make the caller an owner, or the first to guess an id would own it.
+- *No owner means hidden, not free.* Tasks from before this have no `contexts`
+  row unless their handler used the conversation store, and nothing says whose
+  they are. No principal sees them, or gets them by sending to their context;
+  `claim_context` is how an operator hands them out. A server that
+  authenticates nobody still sees them, and is otherwise unchanged.
+- *The port methods have no default.* A store that wraps another and does not
+  forward them would either admit everyone or refuse everyone, and only at
+  runtime. That makes this a breaking release, which a caret requirement does
+  not pick up by itself; the advisory has to say so.
+
+**A finished task is refused in the service, and again in the stock handler.**
+(2026-12-25)
+
+A2A 1.0 has a finished task take no more messages (§3.1.1). The service says so
+for every handler. The stock one checks for itself too, because it can be called
+without the service, and because a task can finish between the two. Nothing in the
+stores keeps a task finished: an agent that sets a state itself may still do so.
+The refusal comes after the check of the caller, or it would tell a stranger that
+the task is there.
 
 **A credential names a principal; it is not the principal's id.** (2026-12-19)
 

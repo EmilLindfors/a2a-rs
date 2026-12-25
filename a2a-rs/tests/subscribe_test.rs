@@ -17,8 +17,8 @@ use a2a_rs::adapter::streaming::InMemoryStreamingHandler;
 use a2a_rs::adapter::{InMemoryTaskStorage, SimpleAgentInfo};
 use a2a_rs::application::{TaskService, UpdateStream};
 use a2a_rs::domain::{
-    A2AError, ContextId, ListTasksParams, ListTasksResult, Message, Task, TaskId, TaskState,
-    TaskStatus, TaskStatusUpdateEvent,
+    A2AError, Caller, ContextId, ListTasksParams, ListTasksResult, Message, Task, TaskId,
+    TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_rs::port::{AsyncStreamingHandler, AsyncTaskLifecycle, AsyncTaskQuery};
 
@@ -116,12 +116,32 @@ impl AsyncTaskLifecycle for Agent {
     async fn exists(&self, id: &TaskId) -> Result<bool, A2AError> {
         self.storage.exists(id).await
     }
+
+    async fn authorize_context(
+        &self,
+        context_id: &ContextId,
+        caller: Caller<'_>,
+    ) -> Result<(), A2AError> {
+        self.storage.authorize_context(context_id, caller).await
+    }
+
+    async fn enter_context(
+        &self,
+        context_id: &ContextId,
+        caller: Caller<'_>,
+    ) -> Result<(), A2AError> {
+        self.storage.enter_context(context_id, caller).await
+    }
 }
 
 #[async_trait]
 impl AsyncTaskQuery for Agent {
-    async fn list(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError> {
-        self.storage.list(params).await
+    async fn list(
+        &self,
+        params: &ListTasksParams,
+        caller: Caller<'_>,
+    ) -> Result<ListTasksResult, A2AError> {
+        self.storage.list(params, caller).await
     }
 }
 
@@ -139,7 +159,10 @@ async fn to_the_end(updates: UpdateStream) -> Vec<u64> {
 #[tokio::test]
 async fn an_unknown_task_is_not_found() {
     for from in [None, Some(3)] {
-        let result = Agent::new().service().subscribe("nobody", from).await;
+        let result = Agent::new()
+            .service()
+            .subscribe("nobody", from, Caller::Anonymous)
+            .await;
         assert!(
             matches!(result, Err(A2AError::TaskNotFound(_))),
             "resuming from {from:?} gave {:?}",
@@ -159,7 +182,11 @@ async fn resuming_on_a_finished_task_replays_and_ends() {
     agent.set(&id, TaskState::Completed).await;
     agent.announce(&id, TaskState::Completed).await;
 
-    let (_, updates) = agent.service().subscribe("t1", Some(1)).await.unwrap();
+    let (_, updates) = agent
+        .service()
+        .subscribe("t1", Some(1), Caller::Anonymous)
+        .await
+        .unwrap();
     assert_eq!(to_the_end(updates).await, [2]);
 }
 
@@ -173,7 +200,11 @@ async fn resuming_on_a_finished_task_without_a_log_ends() {
         .set(&"t1".parse().unwrap(), TaskState::Completed)
         .await;
 
-    let (_, updates) = agent.service().subscribe("t1", Some(7)).await.unwrap();
+    let (_, updates) = agent
+        .service()
+        .subscribe("t1", Some(7), Caller::Anonymous)
+        .await
+        .unwrap();
     assert!(to_the_end(updates).await.is_empty());
 }
 
@@ -186,6 +217,10 @@ async fn a_task_that_finishes_while_the_subscription_opens_ends_it() {
     agent.working_task("t1").await;
     agent.finishes_on_read = true;
 
-    let (_, updates) = agent.service().subscribe("t1", None).await.unwrap();
+    let (_, updates) = agent
+        .service()
+        .subscribe("t1", None, Caller::Anonymous)
+        .await
+        .unwrap();
     assert_eq!(to_the_end(updates).await.len(), 1);
 }

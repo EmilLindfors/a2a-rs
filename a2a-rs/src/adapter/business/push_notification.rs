@@ -118,7 +118,19 @@ impl Default for HttpPushNotificationSender {
 
 #[cfg(feature = "http-client")]
 impl HttpPushNotificationSender {
-    /// Create a new push notification sender.
+    /// Create a push notification sender. It calls webhooks on public addresses
+    /// only.
+    ///
+    /// A client names the URL, and the call comes from this machine. A webhook on
+    /// `localhost` reaches what listens there for local callers, and one on a
+    /// private address reaches the network around. The specification asks an agent
+    /// to refuse both (§13.2). [`any_address`](Self::any_address) is the sender
+    /// for development, and for agents that share a network and trust each other.
+    ///
+    /// A URL that says so itself is refused when the webhook is set. A name is
+    /// looked up when it is called, and only its public addresses are connected
+    /// to. For that to hold the calls are made directly, and not through a proxy
+    /// that the environment names.
     ///
     /// # Panics
     ///
@@ -133,46 +145,38 @@ impl HttpPushNotificationSender {
     /// Create a push notification sender, reporting an HTTP client that will
     /// not build rather than panicking.
     pub fn try_new() -> Result<Self, A2AError> {
-        Self::over(Client::builder())
+        let client = Client::builder().no_proxy().dns_resolver(PublicAddresses);
+        Self::over(client, true)
     }
 
-    /// Create a push notification sender for an agent that is open to others. It
-    /// calls webhooks on public addresses only.
+    /// Create a push notification sender that calls any address, this machine and
+    /// its private network included.
     ///
-    /// A client names the URL, and the call comes from this machine. A webhook on
-    /// `localhost`, which a store takes for the sake of development, reaches what
-    /// listens there for local callers, and one on a private address reaches the
-    /// network around. The specification asks an agent to refuse both (§13.2).
-    ///
-    /// A URL that says so itself is refused when the webhook is set. A name is
-    /// looked up when it is called, and only its public addresses are connected
-    /// to. For that to hold the calls are made directly, and not through a proxy
-    /// that the environment names.
+    /// Whoever may send the agent a message can then have it make a `POST` to
+    /// whatever it can reach. That is for development against `localhost`, and
+    /// where every client is trusted with the network. It uses the proxy that the
+    /// environment names.
     ///
     /// ```no_run
     /// use a2a_rs::adapter::{HttpPushNotificationSender, InMemoryTaskStorage};
     ///
     /// # fn main() -> Result<(), a2a_rs::A2AError> {
-    /// let sender = HttpPushNotificationSender::public_only()?;
+    /// let sender = HttpPushNotificationSender::any_address()?;
     /// let storage = InMemoryTaskStorage::with_push_sender(sender);
     /// # Ok(())
     /// # }
     /// ```
-    pub fn public_only() -> Result<Self, A2AError> {
-        let client = Client::builder().no_proxy().dns_resolver(PublicAddresses);
-        Ok(Self {
-            public_only: true,
-            ..Self::over(client)?
-        })
+    pub fn any_address() -> Result<Self, A2AError> {
+        Self::over(Client::builder(), false)
     }
 
-    fn over(client: ClientBuilder) -> Result<Self, A2AError> {
+    fn over(client: ClientBuilder, public_only: bool) -> Result<Self, A2AError> {
         // A redirect leads to an address that nobody has checked, and would be
         // given the token. Most of them also make a GET without a body of a POST.
         let client = client.redirect(redirect::Policy::none()).build();
         Ok(Self {
             client: client.map_err(HttpClientError::Reqwest)?,
-            public_only: false,
+            public_only,
             timeout: 30,      // Default timeout in seconds
             max_retries: 3,   // Default max retries
             backoff_ms: 1000, // Default backoff in milliseconds (1 second)
@@ -512,7 +516,7 @@ mod tests {
             // `check` knows `localhost` by its name, and nothing would be looked up.
             public_only: false,
             max_retries: 0,
-            ..HttpPushNotificationSender::public_only().unwrap()
+            ..HttpPushNotificationSender::new()
         };
         let config = TaskPushNotificationConfig {
             url: "http://localhost:9/hook".to_string(),

@@ -19,7 +19,7 @@ use a2a_rs::adapter::{
     InMemoryStreamingHandler, InMemoryTaskStorage, NoopStreamingHandler, SimpleAgentInfo,
 };
 use a2a_rs::application::{SendOptions, TaskService};
-use a2a_rs::domain::{A2AError, Message, SendCompletion, Task, TaskState};
+use a2a_rs::domain::{A2AError, Caller, Message, SendCompletion, Task, TaskState};
 use a2a_rs::port::{AsyncStreamingHandler, AsyncTaskLifecycle, RequestContext, UpdateEvent};
 
 #[derive(Clone, Copy)]
@@ -209,6 +209,13 @@ async fn an_answer_is_never_older_than_the_message() {
         let asked = task.history.iter().filter(|said| said.message_id == "ask");
         assert_eq!(asked.count(), sent);
         sleep(Duration::from_secs(11)).await;
+        // As if the agent had asked for more: a finished task takes no more.
+        let id = "dive".parse().unwrap();
+        server
+            .storage
+            .update_status(&id, TaskState::InputRequired, None)
+            .await
+            .unwrap();
     }
 }
 
@@ -263,7 +270,10 @@ async fn a_cancelled_task_stays_cancelled() {
         let server = server(20, Ends::WithAnAnswer, heard);
         let cancel = async {
             sleep(Duration::from_secs(5)).await;
-            server.service.cancel(&"dive".parse().unwrap()).await
+            server
+                .service
+                .cancel(&"dive".parse().unwrap(), Caller::Anonymous)
+                .await
         };
         let start = Instant::now();
         let (sent, cancelled) = tokio::join!(server.send(SendCompletion::WhenSettled), cancel);

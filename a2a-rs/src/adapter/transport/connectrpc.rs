@@ -18,7 +18,7 @@ use std::pin::Pin;
 use crate::{
     application::{SendOptions, TaskService},
     domain::{
-        A2AError, AgentCard, ListTasksParams, Message, SendCompletion, Task,
+        A2AError, AgentCard, Caller, ListTasksParams, Message, SendCompletion, Task,
         TaskArtifactUpdateEvent, TaskId, TaskPushNotificationConfig, TaskStatusUpdateEvent,
         core::task::history_limit,
         generated::{
@@ -184,6 +184,16 @@ fn caller(ctx: &::connectrpc::RequestContext) -> Option<AuthPrincipal> {
     ctx.extensions().get::<AuthPrincipal>().cloned()
 }
 
+/// Who the service acts for: the [`caller`], or an anonymous one on a server that
+/// authenticates nobody.
+fn acting_for(ctx: &::connectrpc::RequestContext) -> Caller<'_> {
+    Caller::from(
+        ctx.extensions()
+            .get::<AuthPrincipal>()
+            .map(|principal| principal.id.as_str()),
+    )
+}
+
 /// Map a domain error onto the wire. See `connect_wire` for why the A2A code
 /// travels as a detail rather than through the Connect code.
 fn map_err(e: A2AError) -> ::connectrpc::ConnectError {
@@ -251,7 +261,7 @@ impl A2aService for ConnectRpcAdapter {
 
     async fn get_task(
         &self,
-        _ctx: ::connectrpc::RequestContext,
+        ctx: ::connectrpc::RequestContext,
         request: ::connectrpc::ServiceRequest<'_, GetTaskRequest>,
     ) -> ::connectrpc::ServiceResult<Task> {
         let req = request.to_owned_message();
@@ -259,7 +269,7 @@ impl A2aService for ConnectRpcAdapter {
         let id: TaskId = req.id.parse().map_err(map_err)?;
         let task = self
             .service
-            .get(&id, history_length)
+            .get(&id, history_length, acting_for(&ctx))
             .await
             .map_err(map_err)?;
         ::connectrpc::Response::ok(task)
@@ -267,13 +277,17 @@ impl A2aService for ConnectRpcAdapter {
 
     async fn list_tasks(
         &self,
-        _ctx: ::connectrpc::RequestContext,
+        ctx: ::connectrpc::RequestContext,
         request: ::connectrpc::ServiceRequest<'_, ListTasksRequest>,
     ) -> ::connectrpc::ServiceResult<ListTasksResponse> {
         let req = request.to_owned_message();
         let params = list_request_to_params(req).map_err(map_err)?;
 
-        let result = self.service.list(&params).await.map_err(map_err)?;
+        let result = self
+            .service
+            .list(&params, acting_for(&ctx))
+            .await
+            .map_err(map_err)?;
 
         let response = ListTasksResponse {
             tasks: result.tasks,
@@ -288,12 +302,16 @@ impl A2aService for ConnectRpcAdapter {
 
     async fn cancel_task(
         &self,
-        _ctx: ::connectrpc::RequestContext,
+        ctx: ::connectrpc::RequestContext,
         request: ::connectrpc::ServiceRequest<'_, CancelTaskRequest>,
     ) -> ::connectrpc::ServiceResult<Task> {
         let req = request.to_owned_message();
         let id: TaskId = req.id.parse().map_err(map_err)?;
-        let task = self.service.cancel(&id).await.map_err(map_err)?;
+        let task = self
+            .service
+            .cancel(&id, acting_for(&ctx))
+            .await
+            .map_err(map_err)?;
         ::connectrpc::Response::ok(task)
     }
 
@@ -305,19 +323,22 @@ impl A2aService for ConnectRpcAdapter {
     ) -> ::connectrpc::ServiceResult<::connectrpc::ServiceStream<StreamResponse>> {
         let req = request.to_owned_message();
         let from_event_id = resume::parse_last_event_id(ctx.headers());
-        let opened = self.service.subscribe(&req.id, from_event_id).await;
+        let opened = self
+            .service
+            .subscribe(&req.id, from_event_id, acting_for(&ctx))
+            .await;
         answer_stream(opened, resume::wants_event_ids(ctx.headers()))
     }
 
     async fn create_task_push_notification_config(
         &self,
-        _ctx: ::connectrpc::RequestContext,
+        ctx: ::connectrpc::RequestContext,
         request: ::connectrpc::ServiceRequest<'_, TaskPushNotificationConfig>,
     ) -> ::connectrpc::ServiceResult<TaskPushNotificationConfig> {
         let config = request.to_owned_message();
         let created_config = self
             .service
-            .set_push_config(&config)
+            .set_push_config(&config, acting_for(&ctx))
             .await
             .map_err(map_err)?;
         ::connectrpc::Response::ok(created_config)
@@ -325,7 +346,7 @@ impl A2aService for ConnectRpcAdapter {
 
     async fn get_task_push_notification_config(
         &self,
-        _ctx: ::connectrpc::RequestContext,
+        ctx: ::connectrpc::RequestContext,
         request: ::connectrpc::ServiceRequest<'_, GetTaskPushNotificationConfigRequest>,
     ) -> ::connectrpc::ServiceResult<TaskPushNotificationConfig> {
         let req = request.to_owned_message();
@@ -336,7 +357,7 @@ impl A2aService for ConnectRpcAdapter {
         };
         let config = self
             .service
-            .get_push_config(&params)
+            .get_push_config(&params, acting_for(&ctx))
             .await
             .map_err(map_err)?;
         ::connectrpc::Response::ok(config)
@@ -344,7 +365,7 @@ impl A2aService for ConnectRpcAdapter {
 
     async fn list_task_push_notification_configs(
         &self,
-        _ctx: ::connectrpc::RequestContext,
+        ctx: ::connectrpc::RequestContext,
         request: ::connectrpc::ServiceRequest<'_, ListTaskPushNotificationConfigsRequest>,
     ) -> ::connectrpc::ServiceResult<ListTaskPushNotificationConfigsResponse> {
         let req = request.to_owned_message();
@@ -354,7 +375,7 @@ impl A2aService for ConnectRpcAdapter {
         };
         let configs = self
             .service
-            .list_push_configs(&params)
+            .list_push_configs(&params, acting_for(&ctx))
             .await
             .map_err(map_err)?;
         let response = ListTaskPushNotificationConfigsResponse {
@@ -376,7 +397,7 @@ impl A2aService for ConnectRpcAdapter {
 
     async fn delete_task_push_notification_config(
         &self,
-        _ctx: ::connectrpc::RequestContext,
+        ctx: ::connectrpc::RequestContext,
         request: ::connectrpc::ServiceRequest<'_, DeleteTaskPushNotificationConfigRequest>,
     ) -> ::connectrpc::ServiceResult<::buffa_types::google::protobuf::Empty> {
         let req = request.to_owned_message();
@@ -386,7 +407,7 @@ impl A2aService for ConnectRpcAdapter {
             metadata: None,
         };
         self.service
-            .delete_push_config(&params)
+            .delete_push_config(&params, acting_for(&ctx))
             .await
             .map_err(map_err)?;
         ::connectrpc::Response::ok(::buffa_types::google::protobuf::Empty::default())

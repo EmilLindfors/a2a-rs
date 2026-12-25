@@ -196,13 +196,13 @@ where
         include_artifacts: Some(include),
         ..Default::default()
     };
-    let with = storage.list(&listed(true)).await.unwrap();
+    let with = storage.list(&listed(true), Caller::Agent).await.unwrap();
     assert_eq!(
         artifacts_of(&with.tasks[0]),
         expected,
         "[{label}] list with"
     );
-    let without = storage.list(&listed(false)).await.unwrap();
+    let without = storage.list(&listed(false), Caller::Agent).await.unwrap();
     assert!(
         without.tasks[0].artifacts.is_empty(),
         "[{label}] list without"
@@ -275,10 +275,13 @@ where
         tokio::time::sleep(Duration::from_millis(20)).await;
         let read_again = storage.get(&id, None).await.unwrap();
         let listed = storage
-            .list(&ListTasksParams {
-                context_id: Some(name.to_string()),
-                ..Default::default()
-            })
+            .list(
+                &ListTasksParams {
+                    context_id: Some(name.to_string()),
+                    ..Default::default()
+                },
+                Caller::Agent,
+            )
             .await
             .unwrap();
 
@@ -477,7 +480,10 @@ where
         .await
         .unwrap();
 
-    let listed = storage.list(&in_context(context)).await.unwrap();
+    let listed = storage
+        .list(&in_context(context), Caller::Agent)
+        .await
+        .unwrap();
     assert_eq!(ids(&listed), ["order-a", "order-c", "order-b"], "[{label}]");
     assert_eq!(listed.total_size, 3, "[{label}]");
 }
@@ -500,10 +506,13 @@ where
         created.push(id);
     }
     // The order the store lists them in, whatever it does with equal times.
-    let expected: Vec<String> = ids(&storage.list(&in_context(context)).await.unwrap())
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let expected: Vec<String> = ids(&storage
+        .list(&in_context(context), Caller::Agent)
+        .await
+        .unwrap())
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     assert_eq!(expected.len(), created.len(), "[{label}]");
     a_moment().await;
 
@@ -514,7 +523,7 @@ where
     let mut seen: Vec<String> = Vec::new();
     let mut round = 0;
     loop {
-        let page = storage.list(&params).await.unwrap();
+        let page = storage.list(&params, Caller::Agent).await.unwrap();
         assert!(page.tasks.len() <= 5, "[{label}]");
         seen.extend(ids(&page).into_iter().map(str::to_string));
         if page.next_page_token.is_empty() {
@@ -556,18 +565,18 @@ where
         status_timestamp_after: Some(at.to_rfc3339()),
         ..in_context(context)
     };
-    let listed = storage.list(&since(times[1])).await.unwrap();
+    let listed = storage.list(&since(times[1]), Caller::Agent).await.unwrap();
     assert_eq!(ids(&listed), ["since-c", "since-b"], "[{label}]");
     assert_eq!(listed.total_size, 2, "[{label}]");
 
     let later = times[2] + TimeDelta::milliseconds(1);
-    let listed = storage.list(&since(later)).await.unwrap();
+    let listed = storage.list(&since(later), Caller::Agent).await.unwrap();
     assert!(listed.tasks.is_empty(), "[{label}]");
     assert_eq!(listed.total_size, 0, "[{label}]");
 
     // What clients in languages with a zero time send for "from the start".
     let zero = "0001-01-01T00:00:00Z".parse().unwrap();
-    let listed = storage.list(&since(zero)).await.unwrap();
+    let listed = storage.list(&since(zero), Caller::Agent).await.unwrap();
     assert_eq!(listed.total_size, 3, "[{label}]");
 }
 
@@ -605,7 +614,7 @@ where
         },
     ];
     for params in refused {
-        let answer = storage.list(&params).await;
+        let answer = storage.list(&params, Caller::Agent).await;
         assert!(
             matches!(answer, Err(A2AError::ValidationError { .. })),
             "[{label}] {params:?} gave {answer:?}"
@@ -613,7 +622,7 @@ where
     }
 
     // proto3 has no difference between an empty token and none.
-    let first = storage.list(&page_token("")).await.unwrap();
+    let first = storage.list(&page_token(""), Caller::Agent).await.unwrap();
     assert!(!first.tasks.is_empty(), "[{label}]");
 }
 
@@ -636,7 +645,10 @@ where
         .await
         .unwrap();
 
-    let brief = storage.list(&in_context(context)).await.unwrap();
+    let brief = storage
+        .list(&in_context(context), Caller::Agent)
+        .await
+        .unwrap();
     assert!(brief.tasks[0].history.is_empty(), "[{label}]");
     assert!(brief.tasks[0].artifacts.is_empty(), "[{label}]");
     assert_eq!(
@@ -646,11 +658,14 @@ where
     );
 
     let full = storage
-        .list(&ListTasksParams {
-            history_length: Some(2),
-            include_artifacts: Some(true),
-            ..in_context(context)
-        })
+        .list(
+            &ListTasksParams {
+                history_length: Some(2),
+                include_artifacts: Some(true),
+                ..in_context(context)
+            },
+            Caller::Agent,
+        )
         .await
         .unwrap();
     let texts: Vec<_> = full.tasks[0]

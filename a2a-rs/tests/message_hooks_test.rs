@@ -8,7 +8,7 @@ use a2a_rs::adapter::streaming::InMemoryStreamingHandler;
 use a2a_rs::adapter::{InMemoryTaskStorage, SimpleAgentInfo};
 use a2a_rs::application::{SendOptions, TaskService};
 use a2a_rs::domain::{
-    A2AError, ListTasksParams, Message, Part, Task, TaskPushNotificationConfig, TaskState,
+    A2AError, Caller, ListTasksParams, Message, Part, Task, TaskPushNotificationConfig, TaskState,
 };
 use a2a_rs::port::{
     AsyncMessageHandler, AsyncTaskLifecycle, AsyncTaskQuery, NoopPushNotifier, RequestContext,
@@ -102,7 +102,10 @@ async fn a_message_the_handler_refuses_leaves_nothing_behind() {
         .await;
     assert!(matches!(streamed, Err(A2AError::InvalidParams(why)) if why == "too long"));
 
-    let listed = storage.list(&ListTasksParams::default()).await.unwrap();
+    let listed = storage
+        .list(&ListTasksParams::default(), Caller::Agent)
+        .await
+        .unwrap();
     assert_eq!(listed.total_size, 0, "{:?}", listed.tasks);
 }
 

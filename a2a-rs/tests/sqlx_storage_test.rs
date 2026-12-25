@@ -820,7 +820,7 @@ mod sqlx_tests {
 
         // List all tasks
         let params = ListTasksParams::default();
-        let result = storage.list(&params).await?;
+        let result = storage.list(&params, Caller::Agent).await?;
 
         assert_eq!(result.total_size, 5, "Should have 5 tasks");
         assert_eq!(result.tasks.len(), 5, "Should return 5 tasks");
@@ -850,7 +850,7 @@ mod sqlx_tests {
             context_id: Some("context-a".to_string()),
             ..Default::default()
         };
-        let result = storage.list(&params).await?;
+        let result = storage.list(&params, Caller::Agent).await?;
         assert_eq!(result.total_size, 2, "Should have 2 tasks in context-a");
 
         // Filter by status
@@ -858,7 +858,7 @@ mod sqlx_tests {
             status: Some(TaskState::Working),
             ..Default::default()
         };
-        let result = storage.list(&params).await?;
+        let result = storage.list(&params, Caller::Agent).await?;
         assert_eq!(result.total_size, 1, "Should have 1 working task");
 
         Ok(())
@@ -880,7 +880,7 @@ mod sqlx_tests {
             page_size: Some(3),
             ..Default::default()
         };
-        let page1 = storage.list(&params).await?;
+        let page1 = storage.list(&params, Caller::Agent).await?;
         assert_eq!(page1.tasks.len(), 3, "Should return 3 tasks");
         assert!(
             !page1.next_page_token.is_empty(),
@@ -893,7 +893,7 @@ mod sqlx_tests {
             page_token: Some(page1.next_page_token.clone()),
             ..Default::default()
         };
-        let page2 = storage.list(&params).await?;
+        let page2 = storage.list(&params, Caller::Agent).await?;
         assert_eq!(page2.tasks.len(), 3, "Should return 3 tasks");
 
         Ok(())
@@ -994,7 +994,7 @@ mod sqlx_tests {
         // none a row there: one, however often it is opened.
         SqlxTaskStorage::new(&url).await?;
         let storage = SqlxTaskStorage::new(&url).await?;
-        let listed = storage.list(&Default::default()).await?;
+        let listed = storage.list(&Default::default(), Caller::Agent).await?;
         let times: Vec<_> = listed
             .tasks
             .iter()
@@ -1021,7 +1021,7 @@ mod sqlx_tests {
         let mut params = params;
         let mut seen = Vec::new();
         loop {
-            let page = storage.list(&params).await?;
+            let page = storage.list(&params, Caller::Agent).await?;
             seen.extend(page.tasks.into_iter().map(|task| task.id));
             if page.next_page_token.is_empty() {
                 return Ok(seen);
@@ -1079,10 +1079,13 @@ mod sqlx_tests {
 
         // The filter takes both spellings of the second it names.
         let since = storage
-            .list(&ListTasksParams {
-                status_timestamp_after: Some("2026-12-01T09:00:00Z".to_string()),
-                ..Default::default()
-            })
+            .list(
+                &ListTasksParams {
+                    status_timestamp_after: Some("2026-12-01T09:00:00Z".to_string()),
+                    ..Default::default()
+                },
+                Caller::Agent,
+            )
             .await?;
         assert_eq!(since.total_size, 18, "all but the 08:59:59.999 ones");
         Ok(())
@@ -1115,10 +1118,10 @@ mod sqlx_tests {
             page_size: Some(3),
             ..Default::default()
         };
-        let first = storage.list(&params).await?;
+        let first = storage.list(&params, Caller::Agent).await?;
         assert_eq!(first.total_size, 2475);
         params.page_token = Some(first.next_page_token);
-        let second = storage.list(&params).await?;
+        let second = storage.list(&params, Caller::Agent).await?;
         let ids: Vec<_> = first.tasks.iter().chain(&second.tasks).collect();
         let ids: Vec<_> = ids.iter().map(|task| task.id.as_str()).collect();
         assert_eq!(
