@@ -374,6 +374,10 @@ they were written with. Released sections below are untouched.
 
 - **The in-memory store keeps the whole conversation (`a2a-rs`)**: a message set with `update_status_checked`, and the one a cancellation leaves, were on the task and missing from `AsyncConversationStore::load`. A versioned update did not count as a use of its context either, so a sweep could delete one that was in use. SQL storage did both.
 
+- **A JWT has to name the issuer and the audience it is required to (`a2a-rs`)**: `JwtAuthenticator::with_issuer` and `with_audience` compared the claim with what a token said, and let a token through that said nothing. A token the same key had signed for no one in particular was accepted. It is refused now, and so is a token before its `nbf`, which nothing looked at.
+  - Tokens that are in order are no longer refused: one with a list for its `aud`, one without an `iat`, and one whose times have a fraction. The `audience` attribute of a token for several audiences is a JSON array.
+  - An empty `sub` is refused, here and in an OpenID Connect ID token. In an introspection response it counts as absent. Everyone whose token had one was the same caller.
+
 - **A credential is read from where the agent card says it is (`a2a-rs`)**: the server looked for an API key in headers only, and for every HTTP scheme it looked for a bearer token. `ApiKeyAuthenticator::cookie` and `ApiKeyAuthenticator::query` refused every request, and so did an authenticator of your own for HTTP Basic. `NoopAuthenticator`, which allows everyone, refused a request without a bearer token.
   - A key in a URL ends up in access logs, as the documentation of `query` says now. An OAuth2 token in a URL is still not read.
 

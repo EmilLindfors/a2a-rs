@@ -556,6 +556,19 @@ there. An HTTP scheme is read by its name, so an embedder's authenticator for
 Basic can be reached, and `none`, which `NoopAuthenticator` declares, asks for
 nothing.
 
+**A claim that is required has to be there.** (2026-12-25)
+
+`jsonwebtoken` compares a token's `iss` and `aud` with the values it is given, if
+the token has them. A token without them passes unless `required_spec_claims`
+names them as well, and `nbf` is ignored unless `validate_nbf` is set.
+`JwtAuthenticator::with_issuer` and `with_audience` did one half, and no test
+called either. A key that signs for several services signs tokens that name no
+audience, and each of those was good here.
+
+`authenticate` reads the claims as a map. `Claims` asks for an `iat` and for one
+`aud`, neither of which RFC 7519 does, so a token in order was refused as
+malformed. The struct is public, and stays as it is for signing.
+
 **The log says why a caller was refused, the answer what to present.** (2026-12-25)
 
 A 401 is the same for a wrong token and for an authorization server that is down.

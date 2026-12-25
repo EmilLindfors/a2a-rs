@@ -79,7 +79,8 @@ pub struct AuthPrincipal {
     /// `serde_json::to_string`, so a string claim is quoted and an array or
     /// object keeps its JSON shape. Attributes an authenticator names itself,
     /// such as `scope`, `client_id`, `exp`, `issuer`, `audience`, `iat`,
-    /// `email` and `preferred_username`, hold plain values instead.
+    /// `email` and `preferred_username`, hold plain values instead. An
+    /// `audience` of more than one is a JSON array.
     pub attributes: HashMap<String, String>,
 }
 
