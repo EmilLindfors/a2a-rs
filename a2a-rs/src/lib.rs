@@ -1,81 +1,82 @@
-//! A Rust implementation of the Agent-to-Agent (A2A) Protocol
+//! The [Agent2Agent (A2A) protocol](https://a2a-protocol.org/) 1.0: its types, a
+//! client, a server, and the storage behind them.
 //!
-//! This library provides a type-safe, idiomatic Rust implementation of the A2A protocol,
-//! with support for both client and server roles. The implementation follows a hexagonal
-//! architecture with clear separation between domains, ports, and adapters.
+//! # Talk to an agent
 //!
-//! # Features
+//! With the features `http-client` and `jsonrpc-client`, `auto_connect` reads the
+//! agent's card and gives back a [`Transport`] for what the agent speaks.
 //!
-//! - Complete implementation of the A2A protocol
-//! - Support for HTTP and WebSocket transport
-//! - Support for streaming updates
-//! - Async and sync interfaces
-//! - Feature flags for optional dependencies
-//!
-//! # Examples
-//!
-//! ## Creating a client
-//!
-//! ```rust,no_run
-//! # #[cfg(feature = "http-client")]
-//! # {
-//! use a2a_rs::{HttpClient, Message};
+#![cfg_attr(feature = "http-client", doc = "```rust,no_run")]
+#![cfg_attr(not(feature = "http-client"), doc = "```rust,ignore")]
 //! use a2a_rs::domain::SendCompletion;
-//! use a2a_rs::Transport;
+//! use a2a_rs::{Message, auto_connect};
 //!
-//! #[tokio::main]
-//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Create a client
-//!     let client = HttpClient::new("https://example.com/api".to_string());
+//! # async fn talk() -> Result<(), a2a_rs::A2AError> {
+//! let agent = auto_connect("http://127.0.0.1:8080").await?;
 //!
-//!     // Send a task message
-//!     let message = Message::user_text("Hello, world!".to_string(), "msg-123".to_string());
-//!     // `SendCompletion::WhenSettled` is the A2A default: the server holds the
-//!     // response until the task finishes, so `task` carries the agent's reply.
-//!     // `None` for the task id starts a new task the server names; pass
-//!     // `Some(id)` to continue one the caller already holds.
-//!     let task = client
-//!         .send_task_message(None, &message, None, None, SendCompletion::WhenSettled)
-//!         .await?;
-//!
-//!     println!("Task: {:?}", task);
-//!     Ok(())
-//! }
+//! // Without a task id the agent makes a new task. `WhenSettled` waits until it
+//! // has finished the task or needs something for it.
+//! let message = Message::user_text("hello, agent".to_string(), "message-1".to_string());
+//! let task = agent
+//!     .send_task_message(None, &message, None, None, SendCompletion::WhenSettled)
+//!     .await?;
+//! println!("task {} is {:?}", task.id, task.status.state);
+//! # Ok(())
 //! # }
 //! ```
 //!
-//! ## Creating a server
+//! # Build an agent
 //!
-//! ```rust,ignore
-//! use a2a_rs::{HttpServer, SimpleAgentInfo, ConnectRpcAdapter};
-//! use my_app::{MyMessageHandler, MyTaskManager, MyNotificationManager};
+//! An agent's own logic can be one [`Responder`]: given a message and its task, it
+//! returns a reply and the state the task ends in. [`ResponderMessageHandler`]
+//! keeps the task around it, and `HttpServer`, with the feature `http-server`,
+//! serves it.
 //!
-//! #[tokio::main]
-//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Create custom handlers that implement the required traits
-//!     let message_handler = MyMessageHandler::new();
-//!     let task_manager = MyTaskManager::new();
-//!     let notification_manager = MyNotificationManager::new();
-//!     let agent_info = SimpleAgentInfo::new("my-agent".to_string(), "https://api.example.com".to_string());
+#![cfg_attr(feature = "http-server", doc = "```rust,no_run")]
+#![cfg_attr(not(feature = "http-server"), doc = "```rust,ignore")]
+//! use a2a_rs::adapter::business::{EchoResponder, ResponderMessageHandler};
+//! use a2a_rs::adapter::{
+//!     ConnectRpcAdapter, HttpServer, InMemoryStreamingHandler, InMemoryTaskStorage,
+//!     SimpleAgentInfo,
+//! };
 //!
-//!     // Wrap your handlers in the ConnectRPC transport adapter
-//!     let adapter = ConnectRpcAdapter::new(
-//!         message_handler,
-//!         task_manager,
-//!         notification_manager,
-//!         agent_info.clone(),
-//!     );
+//! # async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+//! let storage = InMemoryTaskStorage::new();
+//! let streaming = InMemoryStreamingHandler::new();
+//! let handler = ResponderMessageHandler::new(
+//!     storage.clone(),
+//!     streaming.clone(),
+//!     storage.push_notifier(),
+//!     EchoResponder, // your own `Responder` here
+//! );
 //!
-//!     // Create and start the server
-//!     let server = HttpServer::new(
-//!         adapter,
-//!         agent_info,
-//!         "127.0.0.1:8080".to_string(),
-//!     );
-//!     server.start().await?;
-//!     Ok(())
-//! }
+//! let card = SimpleAgentInfo::new("echo".to_string(), "http://127.0.0.1:8080".to_string())
+//!     .with_streaming();
+//! let service = ConnectRpcAdapter::new(handler, storage.clone(), storage.clone(), card.clone())
+//!     .with_streaming_handler(streaming)
+//!     .with_push_notifier(storage.push_notifier());
+//!
+//! HttpServer::new(service, card, "127.0.0.1:8080".to_string())
+//!     .start()
+//!     .await?;
+//! # Ok(())
+//! # }
 //! ```
+//!
+//! [`Responder`]: adapter::business::Responder
+//! [`ResponderMessageHandler`]: adapter::business::ResponderMessageHandler
+//!
+//! # Where things are
+//!
+//! - [`domain`]: the protocol's types and rules
+//! - [`port`]: the traits an agent, its storage and its surroundings meet at
+//! - [`application`]: what the server does for each call, whatever carries it
+//! - [`adapter`]: the transports, storage, streaming and authentication
+//!
+//! The [README] has the feature flags, what to do before strangers can reach an
+//! agent, and where this crate differs from the specification.
+//!
+//! [README]: https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-rs/README.md
 
 // Re-export key modules and types
 pub mod adapter;
@@ -148,3 +149,13 @@ pub use port::Authenticator;
 
 #[cfg(feature = "tracing")]
 pub use adapter::LoggingInterceptor;
+
+/// Compiles the examples of the README with the documentation tests.
+#[cfg(all(doctest, feature = "http-client", feature = "http-server"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
+/// The same for the guide to SQL storage.
+#[cfg(all(doctest, feature = "sqlite", feature = "http-client"))]
+#[doc = include_str!("../docs/SQLx_Storage.md")]
+struct StorageGuide;

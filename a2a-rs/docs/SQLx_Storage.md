@@ -1,250 +1,153 @@
-# SQLx Storage Implementation
+# SQLx storage
 
-`SqlxTaskStorage` persists tasks, history, push configs and conversations to
-**SQLite or PostgreSQL**. The backend follows from the URL scheme at runtime, so
-one binary serves either.
-
-## Features
-
-- **Persistent task storage** - Tasks survive application restarts
-- **Multi-process support** - Multiple processes can share the same database
-- **ACID transactions** - Ensures data consistency
-- **Automatic migrations** - Database schema is set up automatically, and the
-  migrations re-run safely on every start (on PostgreSQL under an advisory lock,
-  so several agents starting at once is fine)
-- **Push notification persistence** - Notification configurations are stored in the database
+`SqlxTaskStorage` keeps an agent's tasks, their history and artifacts, webhooks, stream events and
+conversations in SQLite or PostgreSQL. It implements the same ports as `InMemoryTaskStorage` and
+takes its place without another change to the agent.
 
 ## Setup
 
-### Dependencies
-
-Add the backend you need to your `Cargo.toml`:
-
-```toml
-[dependencies]
-a2a-rs = { version = "0.6", features = ["sqlite"] }               # SQLite
-a2a-rs = { version = "0.6", features = ["postgres"] }             # PostgreSQL
-a2a-rs = { version = "0.6", features = ["sqlite", "postgres"] }   # decided by the URL
+```bash
+cargo add a2a-rs --features sqlite            # SQLite
+cargo add a2a-rs --features postgres          # PostgreSQL
+cargo add a2a-rs --features sqlite,postgres   # the URL decides, at runtime
 ```
-
-MySQL is not supported. A `mysql:` URL is recognized so the error can say so
-rather than failing on an unknown scheme; there was a `mysql` cargo feature until
-0.6, and all it did was compile a driver nothing used.
-
-### Which backend the URL picks
 
 | URL | Backend |
 |---|---|
 | `sqlite::memory:` | SQLite, one database per store, gone when it is dropped |
-| `sqlite:tasks.db` | SQLite file |
+| `sqlite:tasks.db` | SQLite file, made if it is not there. `?mode=rw` wants it to be |
 | `postgres://user:pass@host/db` | PostgreSQL |
 
-The schema is written twice, once per dialect, under `migrations/sqlite/` and
-`migrations/postgres/` — identity columns, timestamp defaults and the
-`updated_at` triggers cannot be spelled the same way. The *queries* are written
-once and the differences (parameter placeholders, the two upserts, the timestamp
-comparison) live in one internal `Dialect` type, so the two backends cannot
-drift apart the way two copies of a store would.
+MySQL is not supported. Its URLs are recognized only so that the error can say so.
 
-JSON payloads are stored as text on both, including PostgreSQL. The store reads
-and writes them as serialized strings and never queries into them, and one query
-path across both backends is worth more than `jsonb` operators nothing uses.
-
-### Database Configuration
-
-Use the `DatabaseConfig` builder to configure your database connection:
-
-```rust
-use a2a_rs::adapter::storage::{DatabaseConfig, SqlxTaskStorage};
-
-// SQLite in-memory (for testing)
-let config = DatabaseConfig::default();
-
-// SQLite file
-let config = DatabaseConfig::builder()
-    .url("sqlite:tasks.db".to_string())
-    .max_connections(5)
-    .build();
-
-// PostgreSQL
-let config = DatabaseConfig::builder()
-    .url("postgres://user:password@localhost/myapp".to_string())
-    .max_connections(20)
-    .timeout_seconds(10)
-    .build();
-
-// From environment variables
-let config = DatabaseConfig::from_env()?;
-```
-
-`SqlxTaskStorage::new` takes a URL and everything else at its default. To size
-the pool, turn statement logging on, swap the push sender, or run your own
-migrations, open the store through its builder:
-
-```rust
-use a2a_rs::adapter::storage::{SqlxStorageBuilder, SqlxTaskStorage};
-use std::time::Duration;
-
-let storage = SqlxTaskStorage::builder("postgres://user:pass@localhost/a2a")
-    .max_connections(20)
-    .acquire_timeout(Duration::from_secs(10))
-    .log_statements(true)
-    .migrations([include_str!("../migrations/001_my_agent.sql")])
-    .connect()
-    .await?;
-
-// Or take the pool settings from a `DatabaseConfig`:
-let storage = SqlxStorageBuilder::from_config(&config).connect().await?;
-```
-
-Unset, the pool is sized as sqlx sizes it: 10 connections, a 30-second acquire
-timeout. Statement logging is off unless asked for — sqlx logs every statement
-at `DEBUG` by default, and this crate makes that a choice.
-
-### Environment Variables
-
-Set these environment variables for automatic configuration:
-
-- `DATABASE_URL` - Required, the database connection URL
-- `DATABASE_MAX_CONNECTIONS` - Optional, defaults to 10
-- `DATABASE_TIMEOUT_SECONDS` - Optional, defaults to 30
-- `DATABASE_ENABLE_LOGGING` - Optional, defaults to false
-
-## Usage
-
-### Basic Usage
-
-```rust
+```rust,no_run
 use a2a_rs::adapter::storage::SqlxTaskStorage;
-use a2a_rs::port::AsyncTaskManager;
+use a2a_rs::domain::TaskState;
+use a2a_rs::port::AsyncTaskLifecycle;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create storage instance
-    let storage = SqlxTaskStorage::new("sqlite::memory:").await?;
-    
-    // Create a task
-    let task = storage.create_task("my-task-1", "my-context").await?;
-    
-    // Update task status
-    storage.update_task_status("my-task-1", TaskState::Working).await?;
-    
-    // Retrieve task with history
-    let task_with_history = storage.get_task("my-task-1", Some(10)).await?;
-    
+    let storage = SqlxTaskStorage::new("sqlite:tasks.db").await?;
+
+    // An agent leaves this to its message handler. The ports can be used directly
+    // as well.
+    let (task, context) = ("task-1".parse()?, "context-1".parse()?);
+    storage.create(&task, &context).await?;
+    storage.update_status(&task, TaskState::Working, None).await?;
+
+    // The task, with its ten most recent messages.
+    let stored = storage.get(&task, Some(10)).await?;
+    println!("{:?} since {:?}", stored.status.state, stored.status.timestamp);
     Ok(())
 }
 ```
 
-### Replacing InMemoryTaskStorage
+## Options
 
-The SQLx storage implements the same traits as the in-memory storage, making it a drop-in replacement:
+`SqlxTaskStorage::new` takes a URL and leaves the rest at its default. The builder has the rest:
 
-```rust
-// Before (in-memory)
-let storage = InMemoryTaskStorage::new();
+```rust,no_run
+use std::time::Duration;
 
-// After (persistent)
-let storage = SqlxTaskStorage::new("sqlite:tasks.db").await?;
+use a2a_rs::adapter::HttpPushNotificationSender;
+use a2a_rs::adapter::storage::SqlxTaskStorage;
+
+# async fn open() -> Result<(), a2a_rs::A2AError> {
+let storage = SqlxTaskStorage::builder("postgres://user:pass@localhost/a2a")
+    .max_connections(20)
+    .acquire_timeout(Duration::from_secs(10))
+    .push_sender(HttpPushNotificationSender::public_only()?)
+    .migrations(["CREATE TABLE IF NOT EXISTS my_agent (id TEXT PRIMARY KEY)"])
+    .connect()
+    .await?;
+# Ok(())
+# }
 ```
 
-## Database Schema
+| Method | Default | What it sets |
+|---|---|---|
+| `max_connections` | 10 | The size of the pool. PostgreSQL shares its limit among all agents on the server |
+| `acquire_timeout` | 30 s | How long a query waits for a free connection |
+| `log_statements` | off | Logs every statement at `DEBUG` |
+| `push_sender` | HTTP, with `http-client` | What calls webhooks. `public_only` is for an agent that is open to others |
+| `migrations` | none | Your own SQL, run after the store's, in the dialect of the URL |
+| `event_log_capacity` | 1024 per task | How many events a stream can resume over |
+| `claim_cache` | 5 s | How long the owner of a context is remembered without asking the database |
+| `read_refresh` | off | Has reading a caller's state count as using it, for retention |
 
-The SQLx storage automatically creates the following tables:
+`DatabaseConfig::from_env` reads the pool's settings from the environment, and
+`SqlxStorageBuilder::from_config` starts a builder from them:
 
-### `tasks` table
-- `id` (TEXT, PRIMARY KEY) - Task identifier
-- `context_id` (TEXT) - Task context
-- `status_state` (TEXT) - Current task state
-- `status_message` (TEXT) - Optional status message
-- `created_at` (TIMESTAMP) - Creation timestamp
-- `updated_at` (TIMESTAMP) - Last update timestamp
-- `metadata` (JSON) - Task metadata
-- `artifacts` (JSON) - Task artifacts
+| Variable | Default |
+|---|---|
+| `DATABASE_URL` | required |
+| `DATABASE_MAX_CONNECTIONS` | 10 |
+| `DATABASE_TIMEOUT_SECONDS` | 30 |
+| `DATABASE_ENABLE_LOGGING` | `false` |
 
-### `task_history` table
-- `id` (INTEGER, PRIMARY KEY) - History entry ID
-- `task_id` (TEXT) - References tasks.id
-- `timestamp` (TIMESTAMP) - History entry timestamp
-- `status_state` (TEXT) - Task state at this point
-- `message` (JSON) - Message associated with this history entry
+## Schema
 
-### `push_notification_configs` table
-- `task_id` (TEXT, PRIMARY KEY with `id`) - References tasks.id
-- `id` (TEXT, PRIMARY KEY with `task_id`) - The config's id, its own within its task
-- `url` (TEXT) - Push notification webhook URL
-- `token` (TEXT) - Token the client recognises the task by
-- `authentication` (JSON) - Scheme and credentials the webhook is called with
-- `created_at` (TIMESTAMP) - Configuration creation timestamp
-- `updated_at` (TIMESTAMP) - Last update timestamp
+The store brings its schema up to date when it connects. Each migration checks what is there, so
+they run on every start, on PostgreSQL under an advisory lock so that several agents can start at
+once. An agent of an earlier version may go on using the database while others are replaced, except
+where the changelog says otherwise.
 
-## Examples
+| Table | What it holds |
+|---|---|
+| `tasks` | One row per task with its state, and a version that every write counts up |
+| `task_history` | The messages of a task and the states it went through, in order |
+| `task_artifacts` | Its artifacts |
+| `task_events` | Its latest stream events, for a client that resumes |
+| `push_notification_configs` | The webhooks of a task, with the credentials they are called with |
+| `contexts` | Who a conversation belongs to |
+| `context_digests` | Summaries of its older messages |
+| `context_state` | What the agent remembers of a conversation or a caller |
 
-### Run the SQLx Storage Demo
+The schema is written twice, in `migrations/sqlite/` and `migrations/postgres/`, because identity
+columns, timestamp defaults and triggers differ. The queries are written once, and an internal
+`Dialect` holds the few differences. JSON is stored as text on both: the store never queries into it.
+
+## Retention
+
+Nothing is deleted unless you say so. `AsyncRetention::sweep` deletes what has been idle for as long
+as a policy says, and it is the agent that calls it, once a day for example:
+
+```rust,no_run
+use std::time::Duration;
+
+use a2a_rs::adapter::storage::SqlxTaskStorage;
+use a2a_rs::domain::RetentionPolicy;
+use a2a_rs::port::AsyncRetention;
+
+# async fn sweep(storage: SqlxTaskStorage) -> Result<(), a2a_rs::A2AError> {
+const MONTH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+let policy = RetentionPolicy::keep_everything().delete_contexts_idle_for(MONTH);
+storage.sweep(&policy, chrono::Utc::now()).await?;
+# Ok(())
+# }
+```
+
+A context goes with its tasks, messages and state. One with a task that is still being worked on
+stays.
+
+## In production
+
+- **Several processes** can share a database. A live stream carries only what its own process
+  announces, though, so send the clients of a task to the process that works on it.
+- **SQLite** has one writer at a time. For more than one busy agent, use PostgreSQL.
+- **Webhook credentials** are stored as the client gave them. Guard the database accordingly.
+
+## Examples and tests
 
 ```bash
-# SQLite in-memory
-cargo run --example sqlx_storage_demo --features sqlite
-
-# SQLite file
-DATABASE_URL=sqlite:tasks.db cargo run --example sqlx_storage_demo --features sqlite
-
-# PostgreSQL (requires running PostgreSQL server)
-DATABASE_URL=postgres://user:password@localhost/a2a_test cargo run --example sqlx_storage_demo --features postgres
+cargo run -p a2a-rs --example sqlx_storage_demo --features sqlite
+DATABASE_URL=sqlite:tasks.db cargo run -p a2a-rs --example sqlx_storage_demo --features sqlite
+cargo run -p a2a-rs --example storage_comparison --features sqlite
 ```
 
-### Compare Storage Implementations
-
-```bash
-cargo run --example storage_comparison --features sqlite
-```
-
-## Performance Characteristics
-
-Based on benchmarks:
-
-- **InMemory Storage**: ~0.6ms for 100 operations
-- **SQLx Storage**: ~480ms for 100 operations (800x slower)
-
-The SQLx storage is optimized for data persistence and consistency rather than raw performance. For high-throughput scenarios where persistence isn't required, consider using the in-memory storage.
-
-## Production Considerations
-
-1. **Connection Pooling**: Configure appropriate `max_connections` based on your workload
-2. **Database Maintenance**: Regular vacuuming/optimization for SQLite, standard maintenance for PostgreSQL
-3. **Monitoring**: Enable query logging during development with `enable_logging: true`
-4. **Backup Strategy**: Implement regular database backups for production deployments
-5. **Migration Strategy**: The current implementation runs migrations on startup - consider external migration tools for production
-
-## Limitations
-
-1. **Schema Evolution**: No migration strategy for schema changes beyond the initial setup
-2. **Concurrent Access**: While ACID-compliant, high-concurrency scenarios may need additional optimization
-
-## Testing
-
-The SQLite tests need nothing:
-
-```bash
-cargo test -p a2a-rs --test sqlx_storage_test --features sqlite
-```
-
-The PostgreSQL tests need a server, and skip without one:
+The SQLite tests need nothing. The PostgreSQL ones need a server, and skip themselves without:
 
 ```bash
 docker run --rm -e POSTGRES_PASSWORD=a2a -e POSTGRES_DB=a2a -p 5432:5432 postgres:17
-A2A_TEST_POSTGRES_URL=postgres://postgres:a2a@localhost/a2a \
-  cargo test -p a2a-rs --features full --test postgres_storage_test
+A2A_TEST_POSTGRES_URL=postgres://postgres:a2a@localhost/a2a cargo test -p a2a-rs --features full
 ```
-
-They cover what can only differ by backend — the schema, the two upserts, the
-placeholder rewrite, the timestamp comparison, and every column the driver has
-to decode. The rest of the storage behaviour is the same code and is tested on
-SQLite. CI runs both.
-
-The tests cover:
-- Task lifecycle operations
-- Concurrent access patterns
-- Push notification persistence
-- Database migrations
-- Error handling scenarios

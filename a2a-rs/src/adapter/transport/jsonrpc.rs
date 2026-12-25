@@ -533,7 +533,7 @@ fn jsonrpc_sse(
 /// router cannot express: `{id}` already claims the whole segment, so the
 /// literal form conflicts with `/tasks/{id}`. The verb therefore arrives inside
 /// the captured id and is split off by the `/tasks/{id}` handlers (see
-/// [`strip_verb`]). Slash-form aliases (`/tasks/{id}/cancel`) are served too.
+/// `strip_verb`). Slash-form aliases (`/tasks/{id}/cancel`) are served too.
 ///
 /// Registering only the aliases was not enough, and failed in the two ways this
 /// shape fails. The official `a2acli` sends the canonical path: `POST

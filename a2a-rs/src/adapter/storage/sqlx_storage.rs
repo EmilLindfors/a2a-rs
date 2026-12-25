@@ -3,7 +3,7 @@
 //! Persists tasks, history, push configs and conversations to SQLite or
 //! PostgreSQL. The backend is chosen from the URL scheme at runtime, over sqlx's
 //! `Any` driver, so both are served by one set of queries; the differences live
-//! in [`Dialect`](super::dialect::Dialect).
+//! in one internal type, `Dialect`.
 
 #[cfg(feature = "sqlx-storage")]
 use async_trait::async_trait;
@@ -284,7 +284,7 @@ pub struct SqlxStorageBuilder {
 
 #[cfg(feature = "sqlx-storage")]
 impl SqlxStorageBuilder {
-    /// Take the URL and the pool settings from a [`DatabaseConfig`].
+    /// Take the URL and the pool settings from a [`DatabaseConfig`](super::DatabaseConfig).
     pub fn from_config(config: &super::database_config::DatabaseConfig) -> Self {
         SqlxTaskStorage::builder(&config.url)
             .max_connections(config.max_connections)

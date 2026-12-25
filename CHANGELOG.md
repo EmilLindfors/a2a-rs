@@ -263,6 +263,8 @@ they were written with. Released sections below are untouched.
 
 - **A new stream is not reported as one that lost events (`a2a-rs`)**: every message sent and every first subscription logged a warning, "event log no longer covers the requested resume point", though neither had asked to resume anything. Only a client that resumes and has missed something is logged now.
 
+- **The README, the front page on docs.rs and the storage guide describe the crate as it is (`a2a-rs`)**: they showed version 0.1.0, traits that are gone, a WebSocket transport that never was, and "Spec compliance" left out where the crate differs. Their code is compiled with the documentation tests, and CI refuses a link in the documentation that leads nowhere.
+
 - **The examples run (`a2a-rs`)**: `jsonrpc_client` ended in an error and `http_client_server` in "Client failed", because each followed or canceled a task that its echo agent had already finished. `jsonrpc_server` gave its adapter another streaming handler than its agent, so a subscriber would have heard nothing. The agent takes a second over its answer now, both are composed as in the README, and CI runs all of them.
 
 - **An error reads the same on both sides (`a2a-rs`)**: the message on the wire starts with what the error is, and the client put the same in front of it again, so a refused cancel read "Task not cancelable: Task not cancelable: …". `A2AError::TaskNotCancelable` and the others now hold the text they held in the agent. Another SDK's message is left as it came.

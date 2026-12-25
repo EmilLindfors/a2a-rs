@@ -468,11 +468,11 @@ impl TaskService {
     /// items. That is as soon as there is an update, for an agent whose work goes
     /// on without the call, and when the call returns for any other.
     ///
-    /// The stream ends once the task settles (see [`until_settled`]), so a
+    /// The stream ends once the task settles (see `until_settled`), so a
     /// caller that reads to completion is not left holding an open connection
     /// to a finished task. A handler that settles the task before returning
     /// never broadcasts such an event, so that case drains what is queued and
-    /// ends instead (see [`ready_queued`]).
+    /// ends instead (see `ready_queued`).
     pub async fn send_streaming_message(
         &self,
         message: Message,
@@ -561,9 +561,9 @@ impl TaskService {
     /// set, the handler replays buffered events with a greater id before
     /// streaming live updates.
     ///
-    /// The stream ends once the task settles (see [`until_settled`]). A task
+    /// The stream ends once the task settles (see `until_settled`). A task
     /// that is already terminal gets the replay it was resumed for and ends
-    /// there (see [`ready_queued`]), since nothing further is coming.
+    /// there (see `ready_queued`), since nothing further is coming.
     ///
     /// Subscribing to a task that does not exist is an
     /// [`A2AError::TaskNotFound`].

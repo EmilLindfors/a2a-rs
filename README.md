@@ -177,9 +177,11 @@ The A2A v1.0.0 surface, wire-compatible with the spec:
 - `SendMessage` and `SendStreamingMessage`, blocking or returning immediately
 - `GetTask`, `ListTasks` (filtered and paged), `CancelTask`, `SubscribeToTask`
 - Push notification config: create, get, list, delete, with webhook delivery
-- `GetExtendedAgentCard`, agent card signatures, and the public card readable
-  without credentials on a guarded server
-- Security schemes: HTTP bearer, API key, OAuth2, OpenID Connect, mTLS
+- `GetExtendedAgentCard`, and the public card readable without credentials on a
+  guarded server
+- Authentication by HTTP bearer token, API key, OAuth2 and OpenID Connect. A
+  card can also describe mTLS and carry signatures, but checking a client's
+  certificate or a signature is up to you
 - Every task state, including `input-required` and `auth-required`, and
   artifacts that stay on the task
 

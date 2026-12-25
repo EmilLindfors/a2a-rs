@@ -555,7 +555,7 @@ impl Task {
 /// passes that version back on a conditional update
 /// ([`AsyncTaskVersioning::update_status_checked`](crate::port::AsyncTaskVersioning::update_status_checked));
 /// if another writer advanced the task in between, the update fails with
-/// [`A2AError::VersionConflict`](crate::domain::A2AError::VersionConflict) instead
+/// [`A2AError::VersionConflict`] instead
 /// of silently clobbering it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VersionedTask {

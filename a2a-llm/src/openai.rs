@@ -84,7 +84,7 @@ pub enum ReasoningDialect {
     OpenRouter,
     /// OpenAI's `reasoning_effort` string, which is what the compatible servers
     /// copied. Whether a *model* accepts it is only known from the 400 it
-    /// answers with, which is what [`ReasoningSupport`] is for.
+    /// answers with, which is what `ReasoningSupport` is for.
     #[default]
     OpenAi,
 }

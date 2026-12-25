@@ -199,6 +199,9 @@ jobs:
   docs:
     name: Doc Check
     runs-on: ubuntu-latest
+    env:
+      # A link that leads nowhere is only a warning.
+      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
 
