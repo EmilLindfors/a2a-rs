@@ -34,7 +34,8 @@ pub enum HttpClientError {
 /// the builder, and since reqwest 0.13 the builder fails on a machine with no
 /// CA bundle ("No CA certificates were loaded from the system") — a
 /// deployment fault, which is an error to report, not a panic to hit in a
-/// constructor. Every reqwest client in this crate comes through here.
+/// constructor. Every reqwest client in this crate that needs nothing else set
+/// comes through here.
 #[cfg(any(feature = "http-client", feature = "jsonrpc-client"))]
 pub(crate) fn http_client() -> Result<reqwest::Client, A2AError> {
     reqwest::Client::builder()

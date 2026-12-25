@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{HeaderMap, Request, StatusCode, header::CONTENT_TYPE};
+use axum::http::header::{CONTENT_TYPE, LOCATION};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::{Json, Router, extract::State, routing::post};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -258,6 +259,41 @@ async fn a_webhook_in_trouble_is_tried_again() {
                 "{why}"
             );
         }
+    }
+}
+
+/// A webhook that sends the call on has not taken it. A 301 made a GET without a
+/// body of the call, which some page answered with a 200, and a 307 took the
+/// client's token to an address that nobody had checked.
+#[tokio::test]
+async fn a_webhook_that_has_moved_is_not_followed() {
+    let called = Arc::new(Mutex::new(Vec::new()));
+    let calls = called.clone();
+    let server = Router::new().fallback(async move |request: Request<Body>| {
+        let path = request.uri().path().to_string();
+        calls
+            .lock()
+            .unwrap()
+            .push(format!("{} {path}", request.method()));
+        let status = path[1..].parse().unwrap_or(StatusCode::OK);
+        (status, [(LOCATION, "/elsewhere")])
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, server).await });
+
+    for status in ["301", "307"] {
+        let config = TaskPushNotificationConfig {
+            task_id: "t".to_string(),
+            url: format!("http://{address}/{status}"),
+            token: "mine".to_string(),
+            ..Default::default()
+        };
+        let sent = sender().send_status_update(&config, &working()).await;
+        let called = std::mem::take(&mut *called.lock().unwrap());
+        assert_eq!(called, [format!("POST /{status}")]);
+        let why = sent.unwrap_err().to_string();
+        assert!(why.contains(status) && why.contains("redirect"), "{why}");
     }
 }
 

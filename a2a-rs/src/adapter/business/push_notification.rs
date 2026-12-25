@@ -11,11 +11,12 @@ use futures::StreamExt;
 use reqwest::{
     Client,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
+    redirect,
 };
 use tokio::sync::Mutex;
 
 #[cfg(feature = "http-client")]
-use crate::adapter::error::describe_error;
+use crate::adapter::error::{HttpClientError, describe_error};
 #[cfg(feature = "http-client")]
 use crate::domain::generated::StreamResponse;
 use crate::domain::{
@@ -119,8 +120,11 @@ impl HttpPushNotificationSender {
     /// Create a push notification sender, reporting an HTTP client that will
     /// not build rather than panicking.
     pub fn try_new() -> Result<Self, A2AError> {
+        // A redirect leads to an address that nobody has checked, and would be
+        // given the token. Most of them also make a GET without a body of a POST.
+        let client = Client::builder().redirect(redirect::Policy::none()).build();
         Ok(Self {
-            client: crate::adapter::error::http_client()?,
+            client: client.map_err(HttpClientError::Reqwest)?,
             timeout: 30,      // Default timeout in seconds
             max_retries: 3,   // Default max retries
             backoff_ms: 1000, // Default backoff in milliseconds (1 second)
@@ -148,7 +152,8 @@ impl HttpPushNotificationSender {
     /// POST an update as the [`StreamResponse`] a stream of the task carries.
     ///
     /// A webhook that cannot be reached, or answers that something is wrong on
-    /// its side, is tried again. One that refuses the request is not.
+    /// its side, is tried again. One that refuses the request or sends it
+    /// elsewhere is not.
     async fn post(
         &self,
         config: &TaskPushNotificationConfig,
@@ -173,10 +178,14 @@ impl HttpPushNotificationSender {
                 }
                 Ok(answer) => {
                     let status = answer.status();
-                    let said = excerpt(answer).await;
+                    let (said, refused) = if status.is_redirection() {
+                        ("a redirect is not followed".to_string(), true)
+                    } else {
+                        (excerpt(answer).await, status.is_client_error())
+                    };
                     (
                         format!("Push notification failed with status {status}: {said}"),
-                        status.is_client_error(),
+                        refused,
                     )
                 }
                 Err(e) => (
