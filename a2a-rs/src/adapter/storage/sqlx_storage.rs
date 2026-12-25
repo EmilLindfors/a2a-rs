@@ -2206,22 +2206,25 @@ impl AsyncContextStateStore for SqlxTaskStorage {
             return Ok(Remembered::NotStored);
         };
 
-        // Read and write in one transaction. Without it a concurrent write
-        // landing between the two makes `previous` name a value this call never
-        // overwrote — a report about somebody else's write, wearing ours.
+        // Read and write in one transaction, holding the lock from the read on.
+        // Without it a concurrent write landing between the two makes `previous`
+        // name a value this call never overwrote — a report about somebody
+        // else's write, wearing ours.
         //
         // Two statements rather than one because neither dialect will hand back
         // the old row: PostgreSQL 17's `RETURNING OLD.value` is too new to
         // require, and the `WITH prev AS (…) … RETURNING (SELECT …)` form it
         // would take on PostgreSQL has no SQLite spelling — `RETURNING` there
         // can only name the row that was modified.
-        let mut tx = self.pool.begin().await.map_err(|e| {
-            A2AError::DatabaseError(format!("Failed to open a state transaction: {}", e))
-        })?;
+        let mut tx = self
+            .pool
+            .begin_with(self.dialect.begin_read_then_write())
+            .await
+            .map_err(|e| {
+                A2AError::DatabaseError(format!("Failed to open a state transaction: {}", e))
+            })?;
 
-        let read = self
-            .sql("SELECT value FROM context_state WHERE scope = ? AND scope_key = ? AND name = ?");
-        let previous: Option<String> = sqlx::query(read)
+        let previous: Option<String> = sqlx::query(self.dialect.read_context_state())
             .bind(scope)
             .bind(scope_key)
             .bind(key.name())

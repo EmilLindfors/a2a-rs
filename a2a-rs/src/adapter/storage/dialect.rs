@@ -167,6 +167,40 @@ impl Dialect {
         }
     }
 
+    /// Open a transaction that reads what it is about to write.
+    ///
+    /// SQLite's plain `BEGIN` takes the write lock at the first write. Two
+    /// transactions that have both read by then hold each other off, so one is
+    /// refused on the spot rather than made to wait. Taking the lock at the
+    /// start makes the second one wait its turn. PostgreSQL locks rows rather
+    /// than the database, which [`read_context_state`](Self::read_context_state)
+    /// does.
+    pub(super) fn begin_read_then_write(self) -> &'static str {
+        match self {
+            Self::Sqlite => "BEGIN IMMEDIATE",
+            Self::Postgres => "BEGIN",
+        }
+    }
+
+    /// Read the value a key holds, in a transaction that will replace it.
+    ///
+    /// `FOR UPDATE` on PostgreSQL, so the value read is the one replaced: under
+    /// its default isolation another transaction could otherwise commit between
+    /// the two statements. It locks a row that exists. Two first writes of one
+    /// key at the same instant find none, and both report storing it.
+    pub(super) fn read_context_state(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "SELECT value FROM context_state \
+                 WHERE scope = ? AND scope_key = ? AND name = ?"
+            }
+            Self::Postgres => {
+                "SELECT value FROM context_state \
+                 WHERE scope = $1 AND scope_key = $2 AND name = $3 FOR UPDATE"
+            }
+        }
+    }
+
     /// Write one remembered value, replacing what the key held.
     ///
     /// A row per key, so two turns of one conversation writing different keys

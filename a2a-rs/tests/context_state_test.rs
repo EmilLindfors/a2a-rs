@@ -20,6 +20,10 @@
 
 #![cfg(feature = "server")]
 
+#[cfg(feature = "postgres")]
+#[path = "common/postgres.rs"]
+mod database;
+
 use std::time::Duration;
 
 use a2a_rs::adapter::storage::InMemoryTaskStorage;
@@ -159,6 +163,61 @@ async fn a_user_key_reports_across_contexts(store: &dyn Store) {
     );
 }
 
+/// Turns that remember something at the same moment all succeed, and each is
+/// told the value it replaced rather than one another turn had already
+/// overwritten.
+///
+/// On SQLite most of them failed with "database is deadlocked": the write read
+/// first and took the write lock after, and two that had both read could
+/// neither go first.
+async fn writes_at_once_all_land(store: &dyn Store) {
+    const TURNS: usize = 20;
+    let context = cid("ctx-at-once");
+    let shared = key(StateScope::Context, "shared");
+    store
+        .remember(&context, Caller::Principal("alice"), &shared, "start")
+        .await
+        .unwrap();
+
+    let turns = (0..TURNS).map(|turn| {
+        let (context, shared) = (&context, &shared);
+        async move {
+            let own = key(StateScope::Context, &format!("own-{turn}"));
+            let stored = store
+                .remember(context, Caller::Principal("alice"), &own, "mine")
+                .await
+                .unwrap();
+            assert_eq!(stored, Remembered::Stored);
+
+            let replaced = store
+                .remember(
+                    context,
+                    Caller::Principal("alice"),
+                    shared,
+                    &format!("turn {turn}"),
+                )
+                .await
+                .unwrap();
+            replaced.replaced_value().unwrap().to_string()
+        }
+    });
+    let mut values = futures::future::join_all(turns).await;
+
+    let bag = store
+        .load_state(&context, Caller::Principal("alice"))
+        .await
+        .unwrap();
+    assert_eq!(bag.len(), TURNS + 1, "one key per turn, and the shared one");
+
+    // Every value was replaced once, by one write, except the one that stands.
+    values.push(bag.get(&shared).unwrap().to_string());
+    values.sort();
+    let mut expected: Vec<_> = (0..TURNS).map(|turn| format!("turn {turn}")).collect();
+    expected.push("start".to_string());
+    expected.sort();
+    assert_eq!(values, expected);
+}
+
 // --------------------------------------------------------------- `ReadRefresh`
 
 /// The default, pinned: reads record nothing, so a bag that is only ever read
@@ -230,6 +289,7 @@ macro_rules! for_each_case {
                 a_write_says_what_the_key_held,
                 a_temp_key_reports_that_it_was_not_stored,
                 a_user_key_reports_across_contexts,
+                writes_at_once_all_land,
                 without_a_refresh_a_read_bag_still_expires,
             );
             for_each_case!(@refreshing $fresh:
@@ -268,6 +328,8 @@ async fn in_memory(_case: &str, refresh: ReadRefresh) -> Option<InMemoryTaskStor
 
 for_each_case!(in_memory_store, in_memory);
 
+/// With the default pool. One connection would put every statement in a queue,
+/// and a store that cannot take two turns at once would pass.
 #[cfg(feature = "sqlx-storage")]
 async fn sqlite(
     _case: &str,
@@ -275,7 +337,6 @@ async fn sqlite(
 ) -> Option<a2a_rs::adapter::storage::SqlxTaskStorage> {
     Some(
         a2a_rs::adapter::storage::SqlxTaskStorage::builder("sqlite::memory:")
-            .max_connections(1)
             .read_refresh(refresh)
             .connect()
             .await
@@ -288,7 +349,7 @@ for_each_case!(sqlite_store, sqlite);
 
 /// The same cases against a real PostgreSQL server, skipped unless
 /// `A2A_TEST_POSTGRES_URL` names one. A database per case, for the reason
-/// `retention_test.rs` documents at length: a sweep is global.
+/// `retention_test.rs` gives: a sweep is global.
 ///
 /// Both halves this file covers are written twice. `remember`'s read-back runs
 /// inside a transaction the two backends open differently, and the refresh
@@ -299,39 +360,10 @@ async fn postgres(
     case: &str,
     refresh: ReadRefresh,
 ) -> Option<a2a_rs::adapter::storage::SqlxTaskStorage> {
-    let base = std::env::var("A2A_TEST_POSTGRES_URL")
-        .ok()
-        .filter(|url| !url.is_empty())?;
-
-    let admin = sqlx::postgres::PgPool::connect(&base)
-        .await
-        .expect("A2A_TEST_POSTGRES_URL is set but unusable");
-
-    let database = format!("a2a_state_{case}");
-    // `raw_sql` rather than `query`: CREATE DATABASE cannot run in a
-    // transaction block, and the extended protocol wraps prepared statements in
-    // one. `WITH (FORCE)` needs PostgreSQL 13 or newer.
-    for statement in [
-        format!("DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)"),
-        format!("CREATE DATABASE \"{database}\""),
-    ] {
-        // The database name is this file's own test-case name.
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement.as_str()))
-            .execute(&admin)
-            .await
-            .unwrap_or_else(|e| panic!("{statement}: {e}"));
-    }
-    admin.close().await;
-
-    let url = {
-        let mut url = url::Url::parse(&base).expect("A2A_TEST_POSTGRES_URL is not a URL");
-        url.set_path(&database);
-        url.to_string()
-    };
-
+    let url = database::fresh_database(&format!("a2a_state_{case}")).await?;
     Some(
         a2a_rs::adapter::storage::SqlxTaskStorage::builder(url)
-            .max_connections(2)
+            .max_connections(4)
             .read_refresh(refresh)
             .connect()
             .await
