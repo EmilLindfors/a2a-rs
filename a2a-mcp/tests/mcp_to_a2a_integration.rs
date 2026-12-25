@@ -107,6 +107,10 @@ struct TestMcpServer {
     gate: Arc<tokio::sync::Notify>,
     /// How many calls are waiting at it.
     at_gate: Arc<AtomicUsize>,
+    /// The last question a task asked.
+    asked: Arc<Mutex<Option<DetailedTask>>>,
+    /// How many times `tasks/get` still answers with it.
+    stale: Arc<AtomicUsize>,
 }
 
 impl TestMcpServer {
@@ -193,6 +197,8 @@ impl TestMcpServer {
             tasks: rmcp::task_manager::TaskManager::new(),
             gate: Arc::new(tokio::sync::Notify::new()),
             at_gate: Arc::new(AtomicUsize::new(0)),
+            asked: Arc::default(),
+            stale: Arc::default(),
         }
     }
 }
@@ -218,7 +224,21 @@ impl ServerHandler for TestMcpServer {
         request: GetTaskParams,
         _ctx: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<GetTaskResult, McpError>> + Send + '_ {
-        async move { Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?)) }
+        async move {
+            let task = self.tasks.get_task(&request.task_id)?;
+            let mut asked = self.asked.lock().unwrap();
+            let stale = self.stale.load(Ordering::SeqCst);
+            if stale > 0
+                && let Some(asked) = &*asked
+            {
+                self.stale.store(stale - 1, Ordering::SeqCst);
+                return Ok(GetTaskResult::new(asked.clone()));
+            }
+            if matches!(task.payload, TaskPayload::InputRequired { .. }) {
+                *asked = Some(task.clone());
+            }
+            Ok(GetTaskResult::new(task))
+        }
     }
 
     fn update_task(
@@ -1067,6 +1087,129 @@ async fn a_tasks_question_pauses_the_task_and_tasks_update_answers_it() {
     let kept = bridge.process_message("ask-2", &no, &ctx).await.unwrap();
     assert_eq!(kept.status.state, TaskState::Completed);
     assert_eq!(kept.history[1].parts[0].get_text(), Some("did not build"));
+
+    drop(mcp_client);
+    let _ = server_task.await;
+}
+
+/// An acknowledged answer may take a while to show in `tasks/get`, which has the
+/// question until then. The A2A side has answered it and is not asked again.
+#[tokio::test]
+async fn a_question_is_not_asked_again_while_its_answer_is_on_the_way() {
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let mcp_server = TestMcpServer::new();
+    let stale = mcp_server.stale.clone();
+    let server_task = tokio::spawn(async move {
+        let running = mcp_server.serve(server_io).await.unwrap();
+        running.waiting().await.unwrap();
+    });
+    let mcp_client = tasks_client(client_io).await;
+    let bridge = McpToA2ABridge::new(mcp_client.peer().clone(), NoOpHandler)
+        .await
+        .unwrap();
+    let ctx = a2a_rs::port::RequestContext::anonymous();
+
+    let call = create_tool_call_message("run_after_asking", serde_json::json!({}));
+    let paused = bridge.process_message("ask-1", &call, &ctx).await.unwrap();
+    assert_eq!(paused.status.state, TaskState::InputRequired);
+
+    stale.store(3, Ordering::SeqCst);
+    let yes = Message::user_text("yes".to_string(), "answer-1".to_string());
+    let done = bridge.process_message("ask-1", &yes, &ctx).await.unwrap();
+    assert_eq!(done.status.state, TaskState::Completed);
+    assert_eq!(done.history[1].parts[0].get_text(), Some("2 nodes built"));
+    assert_eq!(stale.load(Ordering::SeqCst), 0, "the old question was seen");
+
+    drop(mcp_client);
+    let _ = server_task.await;
+}
+
+/// Asks for a fjord until it hears of one it knows, and takes a while each time.
+#[derive(Clone, Default)]
+struct Surveyor {
+    heard: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl AsyncMessageHandler for Surveyor {
+    async fn process_message(
+        &self,
+        task_id: &str,
+        message: &Message,
+        _ctx: &a2a_rs::port::RequestContext,
+    ) -> Result<Task, a2a_rs::domain::A2AError> {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let text = message.parts[0].get_text().unwrap().to_string();
+        let (state, says) = match text.as_str() {
+            "Sognefjord" => (TaskState::Completed, "1308 metres"),
+            _ => (TaskState::InputRequired, "Which fjord?"),
+        };
+        self.heard.lock().unwrap().push(text);
+        let says = Message::builder()
+            .role(Role::Agent)
+            .parts(vec![Part::text(says.to_string())])
+            .message_id(uuid::Uuid::new_v4().to_string())
+            .build();
+        Ok(Task::builder()
+            .id(task_id.to_string())
+            .context_id("ctx-1".to_string())
+            .status(TaskStatus::new(state, Some(says)))
+            .history(vec![message.clone()])
+            .build())
+    }
+}
+
+/// An agent behind both bridges is spoken to as if it were not. It asks the same
+/// thing twice, and each question and each answer gets through once.
+#[tokio::test(start_paused = true)]
+async fn an_agent_behind_two_bridges_asks_and_is_answered() {
+    let agent = Surveyor::default();
+    let skill = a2a_rs::domain::core::agent::AgentSkill::new(
+        "depth".to_string(),
+        "Depth".to_string(),
+        "Measures it".to_string(),
+        vec![],
+    );
+    let card = AgentCard::builder()
+        .name("Fjord".to_string())
+        .description("Measures".to_string())
+        .url("http://nonroutable.invalid".to_string())
+        .version("1.0.0".to_string())
+        .capabilities(Default::default())
+        .default_input_modes(vec!["text".to_string()])
+        .default_output_modes(vec!["text".to_string()])
+        .skills(vec![skill])
+        .build();
+    let served = a2a_mcp::AgentToMcpBridge::with_handler(agent.clone(), card)
+        .with_task_grace_period(std::time::Duration::from_secs(1));
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        let running = served.serve(server_io).await.unwrap();
+        running.waiting().await.unwrap();
+    });
+    let mcp_client = tasks_client(client_io).await;
+    let bridge = McpToA2ABridge::new(mcp_client.peer().clone(), NoOpHandler)
+        .await
+        .unwrap();
+    let ctx = a2a_rs::port::RequestContext::anonymous();
+
+    let call = serde_json::json!({ "message": "How deep is it?" });
+    let call = create_tool_call_message("fjord_depth", call);
+    let say = |text: &str| Message::user_text(text.to_string(), uuid::Uuid::new_v4().to_string());
+    for message in [call, say("The deep one")] {
+        let task = bridge.process_message("t", &message, &ctx).await.unwrap();
+        assert_eq!(task.status.state, TaskState::InputRequired);
+        let question = task.status.message.as_option().unwrap();
+        let question = question.parts[0].get_text().unwrap();
+        assert!(question.starts_with("Which fjord?"), "{question}");
+    }
+    let done = bridge.process_message("t", &say("Sognefjord"), &ctx).await;
+    let done = done.unwrap();
+    assert_eq!(done.status.state, TaskState::Completed);
+    let answer = done.history[1].parts[0].get_text().unwrap();
+    assert!(answer.starts_with("1308 metres"), "{answer}");
+    let heard = agent.heard.lock().unwrap().clone();
+    assert_eq!(heard, ["How deep is it?", "The deep one", "Sognefjord"]);
 
     drop(mcp_client);
     let _ = server_task.await;

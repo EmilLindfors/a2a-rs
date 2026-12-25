@@ -467,6 +467,8 @@ enum Resume {
     Task {
         mcp_task_id: String,
         poll_interval_ms: Option<u64>,
+        /// What the task has asked before, and been told.
+        answered: InputRequests,
     },
     /// The answer goes back to an elicitation the server raised while
     /// `tools/call` was still open. The call has been running all along; the
@@ -942,6 +944,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
                     task_id,
                     created.task.task_id.clone(),
                     created.task.poll_interval_ms,
+                    InputRequests::new(),
                 )
                 .await
                 .map(Responded::Outcome)
@@ -1097,11 +1100,18 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
     /// The server's `notifications/tasks` are not consumed: the bridge is
     /// seldom the session's client handler, and polling is how rmcp observes
     /// a task too.
+    ///
+    /// A server acknowledges an answer before its task has to show it, and
+    /// until then the task asks what is in `answered`, which nobody has to
+    /// answer again. A question is told by its key and what it asks, though a
+    /// key alone should do: a server that has one key for all its questions is
+    /// heard too.
     async fn watch_task(
         &self,
         task_id: &str,
         mcp_task_id: String,
         poll_interval_ms: Option<u64>,
+        answered: InputRequests,
     ) -> Result<ToolOutcome> {
         let interval = std::time::Duration::from_millis(
             poll_interval_ms.unwrap_or(rmcp::task_manager::DEFAULT_POLL_INTERVAL_MS),
@@ -1129,17 +1139,21 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
             }
             match detailed.payload {
                 TaskPayload::Working => {}
-                TaskPayload::InputRequired { input_requests } => {
-                    // The task is paused, not abandoned: the answer comes
-                    // through `tasks/update` on the next A2A message.
-                    guard.settled = true;
-                    return Ok(ToolOutcome::InputRequired {
-                        input_requests,
-                        resume: Resume::Task {
-                            mcp_task_id,
-                            poll_interval_ms,
-                        },
-                    });
+                TaskPayload::InputRequired { mut input_requests } => {
+                    input_requests.retain(|key, request| answered.get(key) != Some(request));
+                    if !input_requests.is_empty() || answered.is_empty() {
+                        // The task is paused, not abandoned: the answer comes
+                        // through `tasks/update` on the next A2A message.
+                        guard.settled = true;
+                        return Ok(ToolOutcome::InputRequired {
+                            input_requests,
+                            resume: Resume::Task {
+                                mcp_task_id,
+                                poll_interval_ms,
+                                answered,
+                            },
+                        });
+                    }
                 }
                 TaskPayload::Completed { result } => {
                     guard.settled = true;
@@ -1365,6 +1379,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
             Resume::Task {
                 mcp_task_id,
                 poll_interval_ms,
+                answered,
             } => {
                 self.mcp_peer
                     .update_task(UpdateTaskParams::new(mcp_task_id.clone(), responses))
@@ -1374,7 +1389,9 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
                             "tasks/update for {mcp_task_id} failed: {e}"
                         ))
                     })?;
-                self.watch_task(task_id, mcp_task_id.clone(), *poll_interval_ms)
+                let mut answered = answered.clone();
+                answered.extend(paused.input_requests.clone());
+                self.watch_task(task_id, mcp_task_id.clone(), *poll_interval_ms, answered)
                     .await
             }
             Resume::Elicitation => {
