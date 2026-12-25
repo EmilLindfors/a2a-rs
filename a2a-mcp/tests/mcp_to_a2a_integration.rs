@@ -986,7 +986,10 @@ async fn tasks_client(
 /// watches `tasks/get` until the task settles, each status message the
 /// server sets is a `Working` update on the A2A task, and the task's result
 /// is the call's.
-#[tokio::test]
+///
+/// On a clock that waits for both sides: a step the server takes between two
+/// polls is one the bridge never sees.
+#[tokio::test(start_paused = true)]
 async fn a_long_tool_call_is_one_task_the_caller_can_watch() {
     let (server_io, client_io) = tokio::io::duplex(4096);
     let mcp_server = TestMcpServer::new();
