@@ -1,66 +1,51 @@
-//! SSE streaming example with Axum
+//! A web page that sends messages to an agent and shows the answers as they come.
 //!
-//! This example demonstrates how to build a web server that streams task updates
-//! to clients using Server-Sent Events (SSE). It shows how to integrate the
-//! a2a-client library with an Axum web application.
+//! # Running the example
 //!
-//! # Running the Example
-//!
-//! 1. Start an A2A agent with WebSocket support:
+//! 1. Start an agent, such as the one from `a2a-rs` that repeats what it is told:
 //!    ```bash
-//!    cd ../korps
-//!    cargo run -p korps --features reimbursement-agent --bin reimbursement_demo
+//!    cargo run -p a2a-rs --example jsonrpc_server --features jsonrpc-server
 //!    ```
 //!
-//! 2. Run this example:
+//! 2. Start this example with the agent's address:
 //!    ```bash
-//!    cargo run --example sse_streaming
+//!    cargo run -p a2a-web-client --example sse_streaming -- http://localhost:8137
 //!    ```
 //!
-//! 3. Open your browser to http://localhost:3000 and send a message.
-//!    The response will stream in real-time via SSE.
+//! 3. Open http://localhost:3000 and send a message.
 
-use a2a_client::{WebA2AClient, components::create_sse_stream};
-use a2a_rs::domain::{Message, Part, Role, SendCompletion};
+use a2a_client::{WebA2AClient, components::resume_sse_stream};
+use a2a_rs::domain::{Message, SendCompletion, Task};
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
     routing::{get, post},
 };
-use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, sync::Arc};
+use serde::Deserialize;
+use std::sync::Arc;
 
 /// Application state shared across handlers
 type AppState = Arc<WebA2AClient>;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    println!("Starting SSE streaming example server");
+    let agent = std::env::args().nth(1);
+    let agent = agent.unwrap_or_else(|| "http://localhost:8080".to_string());
 
-    // Create the A2A client with WebSocket support
-    let client = Arc::new(
-        WebA2AClient::builder()
-            .http_url("http://localhost:8080")
-            .build(),
-    );
+    // The agent's card says how to talk to it.
+    let client = Arc::new(WebA2AClient::auto_connect(&agent).await?);
 
-    println!("✓ A2A Client configured");
-
-    // Build the Axum router
     let app = Router::new()
         .route("/", get(index_handler))
         .route("/send", post(send_message_handler))
         .route("/stream/{task_id}", get(stream_handler))
         .with_state(client);
 
-    // Start the server
-    let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
-    println!("Server listening on http://{}", addr);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
+    println!("Talking to the agent at {agent}");
     println!("Open your browser to http://localhost:3000");
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
 
     Ok(())
@@ -74,47 +59,35 @@ async fn index_handler() -> Html<&'static str> {
 #[derive(Deserialize)]
 struct SendMessageRequest {
     text: String,
+    /// The task that asked for the message, if one did.
+    task_id: Option<String>,
 }
 
-#[derive(Serialize)]
-struct SendMessageResponse {
-    task_id: String,
-}
-
-/// Handle sending a message to the agent
+/// Send a message to the agent, and answer with the task it is for.
+///
+/// `WhenCreated` asks the agent not to wait for the end of the task, because the page
+/// follows it from here. An agent may be done at once all the same.
 async fn send_message_handler(
     State(client): State<AppState>,
-    Json(payload): Json<SendMessageRequest>,
-) -> Result<Json<SendMessageResponse>, StatusCode> {
-    println!("Sending message: {}", payload.text);
-
-    let message = Message::builder()
-        .message_id(uuid::Uuid::new_v4().to_string())
-        .role(Role::User)
-        .parts(vec![Part::text(payload.text)])
-        .build();
-
-    match client
+    Json(request): Json<SendMessageRequest>,
+) -> Result<Json<Task>, StatusCode> {
+    let message = Message::user_text(request.text, uuid::Uuid::new_v4().to_string());
+    let task_id = request.task_id.as_deref();
+    let sent = client
         .transport
-        .send_task_message(None, &message, None, None, SendCompletion::WhenCreated)
-        .await
-    {
-        Ok(task) => {
-            println!("Created task: {}", task.id);
-            Ok(Json(SendMessageResponse { task_id: task.id }))
-        }
-        Err(e) => {
-            eprintln!("Failed to send message: {}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+        .send_task_message(task_id, &message, None, None, SendCompletion::WhenCreated)
+        .await;
+    sent.map(Json).map_err(|e| {
+        eprintln!("Failed to send message: {e}");
+        StatusCode::BAD_GATEWAY
+    })
 }
 
 /// Stream task updates via SSE
 async fn stream_handler(
     State(client): State<AppState>,
     Path(task_id): Path<String>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    println!("Client subscribed to task stream: {}", task_id);
-    create_sse_stream(client, task_id)
+    resume_sse_stream(client, task_id, &headers)
 }

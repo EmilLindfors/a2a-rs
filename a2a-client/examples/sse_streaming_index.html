@@ -181,6 +181,7 @@
         .message .content {
             color: #333;
             line-height: 1.5;
+            white-space: pre-wrap;
         }
 
         .empty-state {
@@ -225,63 +226,133 @@
     </div>
 
     <script>
-        let currentEventSource = null;
         const messagesContainer = document.getElementById('messages');
         const statusDiv = document.getElementById('status');
         const messageInput = document.getElementById('messageInput');
         const sendBtn = document.getElementById('sendBtn');
 
-        // Streaming state: artifact id -> the .content element accumulating its
-        // chunks, so token-by-token reasoning/answer fill the same bubble.
-        let artifactBubbles = {};
-        let lastAnswerEl = null;
+        const ENDS = {
+            TASK_STATE_COMPLETED: 'completed',
+            TASK_STATE_FAILED: 'failed',
+            TASK_STATE_CANCELED: 'canceled',
+            TASK_STATE_REJECTED: 'rejected',
+        };
 
-        // Wire format is ProtoJSON: parts are flat `{ "text": "..." }`.
-        const renderParts = (parts) =>
-            (parts || []).map(p => p.text || '').filter(Boolean).join('\n');
+        const shown = new Set(); // ids of the messages that are on the page
 
-        // Append a streamed chunk into the bubble for `artifactId`, creating it on
-        // first sight. "AI Answer" renders as the agent reply; everything else
-        // (e.g. "AI Thinking...") renders as muted progress.
-        function appendArtifact(artifactId, name, text) {
-            clearEmptyState();
-            let contentEl = artifactBubbles[artifactId];
-            if (!contentEl) {
-                const role = name === 'AI Answer' ? 'agent' : 'progress';
-                const div = document.createElement('div');
-                div.className = `message ${role}`;
-                div.innerHTML = `<div class="role">${name}</div><div class="content"></div>`;
-                messagesContainer.appendChild(div);
-                contentEl = div.querySelector('.content');
-                artifactBubbles[artifactId] = contentEl;
-                if (name === 'AI Answer') lastAnswerEl = contentEl;
-            }
-            contentEl.textContent += text;
-            messagesContainer.scrollTop = messagesContainer.scrollHeight;
-        }
+        // The task that is followed: its stream, and whether there is more to come.
+        let stream = null;
+        let isOver = false;
+        let artifacts = {}; // artifact id -> the element with its text
+        let answer = null; // the element with the streamed answer, if there is one
+        let asking = null; // id of the task, if it waits for an answer
+
+        // The data is the protocol's own JSON: a part of text is `{ "text": "..." }`.
+        const textOf = (parts) =>
+            (parts || []).map((part) => part.text || '').filter(Boolean).join('\n');
 
         function showStatus(message, type = 'info') {
             statusDiv.textContent = message;
             statusDiv.className = `status ${type}`;
         }
 
-        function clearEmptyState() {
-            const emptyState = messagesContainer.querySelector('.empty-state');
-            if (emptyState) {
-                emptyState.remove();
+        // Add a message and return the element for its text. What an agent says is not
+        // to be trusted, its names included, so it is set as text and never as HTML.
+        function addMessage(kind, label, text) {
+            messagesContainer.querySelector('.empty-state')?.remove();
+            const message = document.createElement('div');
+            message.className = `message ${kind}`;
+            const [role, content] = ['role', 'content'].map((name) => {
+                const element = message.appendChild(document.createElement('div'));
+                element.className = name;
+                return element;
+            });
+            role.textContent = label;
+            content.textContent = text;
+            messagesContainer.appendChild(message);
+            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+            return content;
+        }
+
+        // An artifact comes whole, or in pieces that say they are to be appended.
+        function showArtifact({ artifactId, name, parts }, append) {
+            const text = textOf(parts);
+            if (!text) return;
+            // The steps of a korps agent are pieces of one artifact, a line each.
+            if (append && name === 'progress') {
+                addMessage('progress', name, text);
+                return;
+            }
+
+            const element = artifacts[artifactId];
+            if (element) {
+                element.textContent = append ? element.textContent + text : text;
+                messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                return;
+            }
+            const isAnswer = name === 'AI Answer';
+            const kind = isAnswer ? 'agent' : 'progress';
+            artifacts[artifactId] = addMessage(kind, name || 'Artifact', text);
+            if (isAnswer) answer = artifacts[artifactId];
+        }
+
+        // Where the task stands, and what the agent says about it.
+        function showTaskStatus(taskId, { state, message } = {}) {
+            const text = message?.role === 'ROLE_AGENT' ? textOf(message.parts) : '';
+            if (text && answer && state !== 'TASK_STATE_WORKING') {
+                // What was streamed, as a whole.
+                answer.textContent = text;
+            } else if (text && !shown.has(message.messageId)) {
+                shown.add(message.messageId);
+                addMessage('agent', 'Agent', text);
+            }
+            asking = state === 'TASK_STATE_INPUT_REQUIRED' ? taskId : null;
+            if (asking) {
+                showStatus('The agent waits for your answer');
+            } else if (ENDS[state]) {
+                isOver = true;
+                showStatus(`Task ${ENDS[state]}`, state === 'TASK_STATE_COMPLETED' ? 'success' : 'error');
             }
         }
 
-        function addMessage(role, content) {
-            clearEmptyState();
-            const messageDiv = document.createElement('div');
-            messageDiv.className = `message ${role.toLowerCase()}`;
-            messageDiv.innerHTML = `
-                <div class="role">${role}</div>
-                <div class="content">${content}</div>
-            `;
-            messagesContainer.appendChild(messageDiv);
-            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        function follow(taskId) {
+            showStatus(`Following task ${taskId}`);
+            stream = new EventSource(`/stream/${encodeURIComponent(taskId)}`);
+
+            // The task as a whole: to begin with, after a lost connection, and whenever
+            // it has changed at an agent without streaming.
+            stream.addEventListener('task-update', (event) => {
+                const task = JSON.parse(event.data);
+                // The updates of an agent that can resume have ids. Those that were
+                // missed come next, with the artifacts.
+                if (!event.lastEventId) {
+                    (task.artifacts || []).forEach((artifact) => showArtifact(artifact, false));
+                }
+                showTaskStatus(taskId, task.status);
+            });
+            stream.addEventListener('artifact', (event) => {
+                const { artifact, append } = JSON.parse(event.data);
+                showArtifact(artifact, append);
+            });
+            stream.addEventListener('task-status', (event) => {
+                showTaskStatus(taskId, JSON.parse(event.data).status);
+            });
+            stream.addEventListener('task-error', (event) => {
+                isOver = true;
+                showStatus(`Error: ${JSON.parse(event.data).message}`, 'error');
+            });
+
+            // An EventSource takes the end of the stream for a lost connection, and opens
+            // it again unless it is closed.
+            stream.onerror = () => {
+                if (isOver) {
+                    stream.close();
+                } else if (stream.readyState === EventSource.CLOSED) {
+                    showStatus('Cannot follow the task', 'error');
+                } else {
+                    showStatus('Connection lost, trying again...');
+                }
+            };
         }
 
         async function sendMessage() {
@@ -291,95 +362,30 @@
             // Disable input while sending
             messageInput.disabled = true;
             sendBtn.disabled = true;
-            showStatus('Sending message...', 'info');
-
-            // Add user message to UI
-            addMessage('User', text);
+            showStatus('Sending message...');
+            addMessage('user', 'User', text);
             messageInput.value = '';
 
+            stream?.close();
+            isOver = false;
+            artifacts = {};
+            answer = null;
+
             try {
-                // Send message to backend
                 const response = await fetch('/send', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text })
+                    // An answer goes to the task that asked, anything else is a new task.
+                    body: JSON.stringify({ text, task_id: asking })
                 });
-
                 if (!response.ok) {
                     throw new Error('Failed to send message');
                 }
-
-                const { task_id } = await response.json();
-                showStatus(`Connected to task stream (${task_id})`, 'success');
-
-                // Close existing SSE connection and reset per-task stream state.
-                if (currentEventSource) {
-                    currentEventSource.close();
-                }
-                artifactBubbles = {};
-                lastAnswerEl = null;
-
-                // Subscribe to task updates via SSE
-                currentEventSource = new EventSource(`/stream/${task_id}`);
-
-                // Initial snapshot — and, if we subscribed after the task already
-                // completed (no live stream to follow), its final agent message.
-                currentEventSource.addEventListener('task-update', (event) => {
-                    const task = JSON.parse(event.data);
-                    const msg = task.status && task.status.message;
-                    if (msg && msg.role === 'ROLE_AGENT') {
-                        const content = renderParts(msg.parts);
-                        if (content) addMessage('Agent', content);
-                    }
-                });
-
-                // Live tokens + progress. "AI Thinking..."/"AI Answer" stream in
-                // token-by-token (accumulated by artifact id); 🛠️/✅ tool steps
-                // arrive as discrete lines.
-                currentEventSource.addEventListener('artifact', (event) => {
-                    const ev = JSON.parse(event.data);
-                    const art = ev.artifact || {};
-                    const text = renderParts(art.parts);
-                    if (!text) return;
-                    if (art.name === 'AI Answer' || art.name === 'AI Thinking...') {
-                        appendArtifact(art.artifactId, art.name, text);
-                    } else {
-                        addMessage('Progress', text);
-                    }
-                });
-
-                // Status transitions. The streamed "AI Answer" bubble already holds
-                // the reply; reconcile it with the authoritative final text (or add
-                // it if nothing streamed, e.g. a non-streaming provider).
-                currentEventSource.addEventListener('task-status', (event) => {
-                    const ev = JSON.parse(event.data);
-                    const state = ev.status && ev.status.state;
-                    const msg = ev.status && ev.status.message;
-                    if (msg && msg.role === 'ROLE_AGENT') {
-                        const content = renderParts(msg.parts);
-                        if (content) {
-                            if (lastAnswerEl) lastAnswerEl.textContent = content;
-                            else addMessage('Agent', content);
-                        }
-                    }
-                    if (state === 'TASK_STATE_COMPLETED' || state === 'TASK_STATE_FAILED') {
-                        showStatus(
-                            `Task ${state === 'TASK_STATE_COMPLETED' ? 'completed' : 'failed'}`,
-                            state === 'TASK_STATE_COMPLETED' ? 'success' : 'error'
-                        );
-                        if (currentEventSource) {
-                            currentEventSource.close();
-                            currentEventSource = null;
-                        }
-                    }
-                });
-
-                currentEventSource.onerror = () => {
-                    console.log('SSE connection closed');
-                    currentEventSource.close();
-                    currentEventSource = null;
-                };
-
+                asking = null;
+                const task = await response.json();
+                // An agent may answer with a message and no task.
+                if (task.id) follow(task.id);
+                else showTaskStatus(null, task.status);
             } catch (error) {
                 showStatus(`Error: ${error.message}`, 'error');
                 console.error('Error:', error);
