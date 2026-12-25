@@ -223,17 +223,35 @@ all name the same task on both sides.
   naming it for another skill is refused rather than moving the task, so an
   answer through `tasks/update` carries the asking call's skill id.
 - A client that did not declare the extension blocks to the end as before,
-  elicitation and cancel-on-disconnect included. When its user cannot be asked,
-  or the agent needs an authorization, the call returns with what the agent says
-  and the `task_id` to go on with.
+  cancel-on-disconnect included, or until the agent needs something.
+
+## An agent that needs something
+
+An agent that stops on `InputRequired` has a question for the user.
+`AgentToMcpBridge` asks the user of the MCP client, with a form of one field,
+and the answer is the next A2A message on the task. How it is asked depends on
+the client:
+
+- A client that holds the task finds the question in `tasks/get` and answers it
+  with `tasks/update`.
+- A client that waits for a `tools/call` or a `prompts/get` is sent an
+  `elicitation/create` before MCP 2026-07-28. From that revision on the call is
+  answered with an `InputRequiredResult`, and the client makes it again with the
+  user's answer. rmcp's `call_tool` and `get_prompt` do that by themselves.
+- A client that declares no elicitation, or only links, cannot be asked. The call
+  returns what the agent says and the `task_id` to go on with, as it does when
+  the user declines.
+
+A call that stops on `AuthRequired` returns what the agent says, with the
+`task_id`. A form is no place for a credential.
 
 ## A question asked mid-call
 
-A server has two ways to ask the A2A side something. The `input_required`
-result shape pauses the task and the next message answers it. The other is
-`create_elicitation` on the client while `tools/call` is still open, and
-nothing in that request names the call it belongs to — MCP 2026-07-28 has no
-related-task metadata on a server-to-client request.
+A server behind `McpToA2ABridge` has two ways to ask the A2A side something. The
+`input_required` result shape pauses the task and the next message answers it.
+The other is `create_elicitation` on the client while `tools/call` is still
+open, and nothing in that request names the call it belongs to — MCP 2026-07-28
+has no related-task metadata on a server-to-client request.
 
 `ElicitationRouter` routes it by what can be proved: the calls the bridge has
 open. With one open the question is that call's, so the A2A task pauses with

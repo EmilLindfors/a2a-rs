@@ -991,6 +991,21 @@ the client's capabilities in its metadata, and
 server that reads `peer_info()` to decide whether it may elicit or make
 a task sees `None` for exactly the clients that can do both.
 
+**A call made again names its task, and proves nothing by it.** (2026-12-25)
+At 2026-07-28 a server asks by answering the call with an `InputRequiredResult`,
+and the client makes the call again with the answer and the `requestState` it was
+given. That state is the A2A task's id, as it is. The spec wants a signature on a
+state that a client could change to reach something, and here it can: another
+task. But the tool takes a `task_id` argument, and a client that names another
+task there gets as far. What it may do with that task is the agent's to say, in
+both. A key would have to be shared by every replica of the bridge and outlive a
+restart, to keep out nobody.
+
+Nothing is kept between the two calls, so a client that never comes back costs
+nothing, and a new bridge can take the answer when its backend can read the task.
+`McpToA2ABridge` does hold a paused call, because an A2A message has nowhere to
+carry the state.
+
 
 ---
 
@@ -1208,7 +1223,7 @@ until it returns: it ran into the client's timeout, and the text saying where to
 sign in was lost. A client that holds a task reads the state and the text with
 `tasks/get`, so there the bridge keeps listening for the agent to go on.
 
-The bridge does not raise an elicitation for it, as it does for `InputRequired`.
+The call does not raise an elicitation for it, as it does for `InputRequired`.
 MCP forbids asking for a credential with a form, and the agent's text may do just
 that.
 

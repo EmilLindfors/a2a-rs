@@ -16,16 +16,20 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, ElicitRequestParams,
-    ElicitResult, ElicitationAction, GetTaskParams, Implementation, ProgressNotificationParam,
-    TaskPayload,
+    ElicitResult, ElicitationAction, ElicitationCapability, GetPromptRequestParams, GetTaskParams,
+    Implementation, InputRequest, InputResponses, ProgressNotificationParam, ProtocolVersion,
+    TaskPayload, UpdateTaskParams, UrlElicitationCapability,
 };
-use rmcp::service::{NotificationContext, RunningService};
+use rmcp::service::{
+    ClientLifecycleMode, NotificationContext, RunningService, serve_client_with_lifecycle,
+};
 use rmcp::{ClientHandler, ErrorData, RoleClient, ServiceExt};
 
 const WORKS: TaskState = TaskState::Working;
 const ASKS: TaskState = TaskState::InputRequired;
 const AUTH: TaskState = TaskState::AuthRequired;
 const DONE: TaskState = TaskState::Completed;
+const FAILS: TaskState = TaskState::Failed;
 
 /// A state, and what the agent says with it.
 type Says = (TaskState, &'static str);
@@ -38,8 +42,18 @@ type Turn = (&'static [Says], Says);
 struct Scripted {
     turns: &'static [Turn],
     streaming: InMemoryStreamingHandler,
-    /// The text of every message it got.
-    heard: Arc<Mutex<Vec<String>>>,
+    /// Every message it got: the conversation it was sent in, and its text.
+    heard: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl Scripted {
+    fn new(turns: &'static [Turn]) -> Self {
+        Self {
+            turns,
+            streaming: InMemoryStreamingHandler::new(),
+            heard: Arc::default(),
+        }
+    }
 }
 
 fn status((state, text): Says) -> TaskStatus {
@@ -69,12 +83,13 @@ impl AsyncMessageHandler for Scripted {
         &self,
         task_id: &str,
         message: &Message,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
     ) -> Result<Task, A2AError> {
+        assert_eq!(task_id, "task-1");
         let text = message.parts[0].get_text().unwrap().to_string();
         let turn = {
             let mut heard = self.heard.lock().unwrap();
-            heard.push(text);
+            heard.push((ctx.context_id().unwrap_or_default().to_string(), text));
             heard.len() - 1
         };
         let (updates, returned) = self.turns[turn];
@@ -127,38 +142,24 @@ impl ClientHandler for Client {
     }
 }
 
-async fn connect(
-    turns: &'static [Turn],
-    streams: bool,
+/// How a client opens its session: with a handshake, which is for the revisions
+/// of MCP before 2026-07-28, or without one, which is for that.
+#[derive(Clone, Copy, PartialEq)]
+enum Opens {
+    WithInitialize,
+    WithDiscover,
+}
+use Opens::{WithDiscover, WithInitialize};
+
+/// Connect a client to a bridge.
+async fn open(
+    bridge: AgentToMcpBridge,
+    opens: Opens,
     capabilities: ClientCapabilities,
-) -> (RunningService<RoleClient, Client>, Scripted) {
-    let agent = Scripted {
-        turns,
-        streaming: InMemoryStreamingHandler::new(),
-        heard: Arc::default(),
-    };
-    let card = AgentCard::builder()
-        .name("Fjord".to_string())
-        .description("Measures".to_string())
-        .url("http://nonroutable.invalid".to_string())
-        .version("1.0.0".to_string())
-        .capabilities(AgentCapabilities::default())
-        .default_input_modes(vec!["text".to_string()])
-        .default_output_modes(vec!["text".to_string()])
-        .skills(vec![AgentSkill::new(
-            "depth".to_string(),
-            "Depth".to_string(),
-            "How deep it is".to_string(),
-            vec![],
-        )])
-        .build();
-    let bridge = if streams {
-        AgentToMcpBridge::with_handler_and_streaming(agent.clone(), agent.streaming.clone(), card)
-    } else {
-        AgentToMcpBridge::with_handler(agent.clone(), card)
-    }
-    .with_task_ids(|_| "task-1".to_string())
-    .with_task_grace_period(Duration::from_millis(20));
+) -> RunningService<RoleClient, Client> {
+    let bridge = bridge
+        .with_task_ids(|_| "task-1".to_string())
+        .with_task_grace_period(Duration::from_millis(20));
     let (server_io, client_io) = tokio::io::duplex(8192);
     tokio::spawn(async move {
         let running = bridge.serve(server_io).await.unwrap();
@@ -169,7 +170,56 @@ async fn connect(
         asked: Arc::default(),
         told: Arc::default(),
     };
-    (client.serve(client_io).await.unwrap(), agent)
+    let client = match opens {
+        WithInitialize => client.serve(client_io).await,
+        WithDiscover => {
+            let preferred_versions = vec![ProtocolVersion::V_2026_07_28];
+            let mode = ClientLifecycleMode::Discover { preferred_versions };
+            serve_client_with_lifecycle(client, client_io, mode).await
+        }
+    };
+    client.unwrap()
+}
+
+/// Connect a client to an agent in the same process.
+async fn connect(
+    turns: &'static [Turn],
+    streams: bool,
+    opens: Opens,
+    capabilities: ClientCapabilities,
+) -> (RunningService<RoleClient, Client>, Scripted) {
+    let agent = Scripted::new(turns);
+    let bridge = if streams {
+        AgentToMcpBridge::with_handler_and_streaming(agent.clone(), agent.streaming.clone(), card())
+    } else {
+        AgentToMcpBridge::with_handler(agent.clone(), card())
+    };
+    (open(bridge, opens, capabilities).await, agent)
+}
+
+fn card() -> AgentCard {
+    let skill = |id: &str| {
+        AgentSkill::new(
+            id.to_string(),
+            id.to_string(),
+            "Measures it".to_string(),
+            vec![],
+        )
+    };
+    AgentCard::builder()
+        .name("Fjord".to_string())
+        .description("Measures".to_string())
+        .url("http://nonroutable.invalid".to_string())
+        .version("1.0.0".to_string())
+        .capabilities(AgentCapabilities::default())
+        .default_input_modes(vec!["text".to_string()])
+        .default_output_modes(vec!["text".to_string()])
+        .skills(vec![skill("depth"), skill("width")])
+        .build()
+}
+
+fn elicits() -> ClientCapabilities {
+    ClientCapabilities::builder().enable_elicitation().build()
 }
 
 fn how_deep() -> CallToolRequestParams {
@@ -185,6 +235,8 @@ async fn call(client: &RunningService<RoleClient, Client>) -> Vec<String> {
     texts.map(|c| c.text.trim().to_string()).collect()
 }
 
+/// The question reaches the client's user in the way the client's revision of MCP
+/// has for it, and each answer is the next message in the conversation.
 #[tokio::test]
 async fn an_agent_asks_by_the_task_it_returns() {
     const TURNS: &[Turn] = &[
@@ -192,20 +244,37 @@ async fn an_agent_asks_by_the_task_it_returns() {
         (&[], (ASKS, "Which end of it?")),
         (&[], (DONE, "1308 metres")),
     ];
-    for streams in [true, false] {
-        let elicits = ClientCapabilities::builder().enable_elicitation().build();
-        let (client, agent) = connect(TURNS, streams, elicits).await;
+    for (streams, opens) in [
+        (true, WithInitialize),
+        (false, WithInitialize),
+        (true, WithDiscover),
+        (false, WithDiscover),
+    ] {
+        let (client, agent) = connect(TURNS, streams, opens, elicits()).await;
         assert_eq!(call(&client).await[0], "1308 metres");
         let asked = client.service().asked.lock().unwrap().clone();
         assert_eq!(asked, ["Which fjord?", "Which end of it?"]);
         let heard = agent.heard.lock().unwrap().clone();
-        assert_eq!(heard, ["How deep is it?", "Sognefjord", "Sognefjord"]);
+        let expected = [
+            ("", "How deep is it?"),
+            ("ctx-1", "Sognefjord"),
+            ("ctx-1", "Sognefjord"),
+        ];
+        let expected = expected.map(|(context, text)| (context.to_string(), text.to_string()));
+        assert_eq!(heard, expected);
 
-        // A user who cannot be asked is told, with how to answer.
-        let (client, _agent) = connect(TURNS, streams, ClientCapabilities::default()).await;
-        let texts = call(&client).await;
-        assert_eq!(texts[0], "Which fjord?");
-        assert!(texts[1].contains("`task_id`: 'task-1'"), "{texts:?}");
+        // Where the user cannot be asked, the call says what the agent asks and
+        // how to answer it. The bridge asks with a form, which is not for a
+        // client that takes only links.
+        let links = ElicitationCapability::new().with_url(UrlElicitationCapability::default());
+        let mut only_links = ClientCapabilities::default();
+        only_links.elicitation = Some(links);
+        for capabilities in [ClientCapabilities::default(), only_links] {
+            let (client, _agent) = connect(TURNS, streams, opens, capabilities).await;
+            let texts = call(&client).await;
+            assert_eq!(texts[0], "Which fjord?");
+            assert!(texts[1].contains("`task_id`: 'task-1'"), "{texts:?}");
+        }
     }
 }
 
@@ -215,17 +284,169 @@ async fn a_question_said_twice_is_asked_once() {
         (&[(ASKS, "Which fjord?")], (ASKS, "Which fjord?")),
         (&[(WORKS, "Diving")], (DONE, "1308 metres")),
     ];
-    let elicits = ClientCapabilities::builder().enable_elicitation().build();
-    let (client, _agent) = connect(TURNS, true, elicits).await;
-    assert_eq!(call(&client).await[0], "1308 metres");
+    for opens in [WithInitialize, WithDiscover] {
+        let (client, _agent) = connect(TURNS, true, opens, elicits()).await;
+        assert_eq!(call(&client).await[0], "1308 metres");
+        let asked = client.service().asked.lock().unwrap().clone();
+        assert_eq!(asked, ["Which fjord?"]);
+    }
+}
+
+/// At MCP 2026-07-28 the call is answered with the question, and made again with
+/// what the user said to it.
+#[tokio::test]
+async fn a_question_is_answered_by_making_the_call_again() {
+    const TURNS: &[Turn] = &[
+        (&[], (ASKS, "Which fjord?")),
+        (&[], (DONE, "1308 metres")),
+        (&[], (FAILS, "The task had ended.")),
+    ];
+    let (client, agent) = connect(TURNS, true, WithDiscover, elicits()).await;
+    let again = |state: &str, answer: Option<serde_json::Value>| {
+        let responses = answer.map(|answer| ("input".to_string(), answer));
+        how_deep()
+            .with_request_state(state)
+            .with_input_responses(InputResponses::from_iter(responses))
+    };
+
+    let mut call = how_deep();
+    // Twice, for a call made again without an answer leaves the question open.
+    for _ in 0..2 {
+        let answer = client.call_tool_once(call).await.unwrap();
+        let CallToolResponse::InputRequired(question) = answer else {
+            panic!("the agent asks: {answer:?}");
+        };
+        let requests = question.input_requests.unwrap();
+        let [InputRequest::Elicitation(asked)] = requests.values().collect::<Vec<_>>()[..] else {
+            panic!("one question for the user: {requests:?}");
+        };
+        let asked = serde_json::to_value(&asked.params).unwrap();
+        assert_eq!(asked["message"], "Which fjord?");
+        assert_eq!(asked["requestedSchema"]["required"][0], "answer");
+        assert_eq!(question.request_state.as_deref(), Some("task-1"));
+        call = again("task-1", None);
+    }
+
+    // A user who does not say leaves the task waiting, as at every revision.
+    for action in ["decline", "cancel"] {
+        let refusal = again("task-1", Some(serde_json::json!({ "action": action })));
+        let result = client.call_tool(refusal).await.unwrap();
+        let texts = result.content.iter().filter_map(|c| c.as_text());
+        let texts: Vec<_> = texts.map(|c| c.text.as_str()).collect();
+        assert_eq!(texts[0], "Which fjord?");
+        assert!(texts[1].contains("`task_id`: 'task-1'"), "{texts:?}");
+    }
+
+    // The state is the client's to send, and is not taken for more than it is.
+    let answer = serde_json::json!({ "action": "accept", "content": { "answer": "Lyse" } });
+    let elsewhere = client.call_tool_once(again("task-2", Some(answer.clone())));
+    let error = elsewhere.await.unwrap_err().to_string();
+    assert!(error.contains("task-2 is not waiting"), "{error}");
+    let mut width = again("task-1", Some(answer.clone()));
+    width.name = "fjord_width".into();
+    let error = client.call_tool_once(width).await.unwrap_err().to_string();
+    assert!(error.contains("belongs to skill 'depth'"), "{error}");
+    assert_eq!(agent.heard.lock().unwrap().len(), 1, "nothing was answered");
+
+    let result = client.call_tool(again("task-1", Some(answer.clone())));
+    let result = result.await.unwrap();
+    assert_eq!(result.content[0].as_text().unwrap().text, "1308 metres");
+    let heard = agent.heard.lock().unwrap().clone();
+    assert_eq!(heard[1], ("ctx-1".to_string(), "Lyse".to_string()));
+
+    // Sent twice, the same answer is not a message to the task that has ended.
+    let late = client.call_tool_once(again("task-1", Some(answer)));
+    let error = late.await.unwrap_err().to_string();
+    assert!(error.contains("task-1 is not waiting"), "{error}");
+}
+
+/// An agent that no longer has the task, or will not give it to this caller.
+struct Forgetful(HandlerBackend<Scripted>);
+
+#[async_trait]
+impl BridgeBackend for Forgetful {
+    async fn invoke(
+        &self,
+        task_id: &str,
+        message: &Message,
+        context_id: Option<&str>,
+    ) -> Result<Task, A2AError> {
+        self.0.invoke(task_id, message, context_id).await
+    }
+
+    async fn get_task(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+        Err(A2AError::TaskNotFound(task_id.to_string()))
+    }
+}
+
+/// The bridge remembers the question, but an answer to a task the agent does not
+/// have would be the first message of a new one.
+#[tokio::test]
+async fn an_answer_does_not_start_a_task() {
+    const TURNS: &[Turn] = &[
+        (&[], (ASKS, "Which fjord?")),
+        (&[], (DONE, "Sognefjord is a fjord.")),
+    ];
+    let agent = Scripted::new(TURNS);
+    let backend = Forgetful(HandlerBackend::new(agent.clone()));
+    let bridge = AgentToMcpBridge::from_backend(Arc::new(backend), card(), "fjord".to_string());
+    let client = open(bridge, WithDiscover, elicits()).await;
+
+    let error = client.call_tool(how_deep()).await.unwrap_err().to_string();
+    assert!(error.contains("is not waiting for input"), "{error}");
     let asked = client.service().asked.lock().unwrap().clone();
     assert_eq!(asked, ["Which fjord?"]);
+    assert_eq!(agent.heard.lock().unwrap().len(), 1);
+}
+
+/// A bridge may serve several clients. A backend that returns no task has not
+/// said that this one may answer it, and `tasks/update` is refused though the
+/// bridge has seen the task wait.
+#[tokio::test]
+async fn an_update_does_not_answer_another_clients_task() {
+    const TURNS: &[Turn] = &[(&[], (ASKS, "Which fjord?")), (&[], (DONE, "1308 metres"))];
+    let agent = Scripted::new(TURNS);
+    let bridge = AgentToMcpBridge::with_handler(agent.clone(), card());
+    let caller = open(
+        bridge.clone(),
+        WithInitialize,
+        ClientCapabilities::default(),
+    );
+    assert_eq!(call(&caller.await).await[0], "Which fjord?");
+
+    let tasks = ClientCapabilities::builder().enable_tasks().build();
+    let other = open(bridge, WithInitialize, tasks).await;
+    let answer = serde_json::json!({ "action": "accept", "content": { "answer": "Lyse" } });
+    let answer = InputResponses::from_iter([("input".to_string(), answer)]);
+    let update = other.update_task(UpdateTaskParams::new("task-1", answer));
+    let error = update.await.unwrap_err().to_string();
+    assert!(error.contains("is not waiting for input"), "{error}");
+    assert_eq!(agent.heard.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_prompt_asks_as_a_tool_does() {
+    const TURNS: &[Turn] = &[(&[], (ASKS, "Which fjord?")), (&[], (DONE, "1308 metres"))];
+    for opens in [WithInitialize, WithDiscover] {
+        let (client, agent) = connect(TURNS, true, opens, elicits()).await;
+        let arguments = serde_json::json!({ "message": "How deep is it?" });
+        let prompt = GetPromptRequestParams::new("fjord_depth")
+            .with_arguments(arguments.as_object().unwrap().clone());
+        let prompt = client.get_prompt(prompt).await.unwrap();
+        let said = serde_json::to_value(&prompt.messages[1].content).unwrap();
+        assert_eq!(said["text"], "1308 metres");
+        let asked = client.service().asked.lock().unwrap().clone();
+        assert_eq!(asked, ["Which fjord?"]);
+        let heard = agent.heard.lock().unwrap().clone();
+        assert_eq!(heard[1], ("ctx-1".to_string(), "Sognefjord".to_string()));
+    }
 }
 
 #[tokio::test]
 async fn a_task_may_end_before_its_message_is_answered() {
     const TURNS: &[Turn] = &[(&[(WORKS, "Diving"), (DONE, "1308 metres")], (WORKS, ""))];
-    let (client, _agent) = connect(TURNS, true, ClientCapabilities::default()).await;
+    let (client, _agent) =
+        connect(TURNS, true, WithInitialize, ClientCapabilities::default()).await;
     assert_eq!(call(&client).await[0], "1308 metres");
     let told = client.service().told.lock().unwrap().clone();
     assert_eq!(told, ["Diving", "1308 metres"]);
@@ -236,12 +457,8 @@ async fn a_task_may_end_before_its_message_is_answered() {
 #[tokio::test]
 async fn an_agent_that_cannot_stream_may_answer() {
     const TURNS: &[Turn] = &[(&[], (DONE, "1308 metres")), (&[], (WORKS, "Diving"))];
-    let agent = Scripted {
-        turns: TURNS,
-        streaming: InMemoryStreamingHandler::new(),
-        heard: Arc::default(),
-    };
-    let backend = HandlerBackend::with_streaming(agent, Arc::new(NoopStreamingHandler));
+    let noop = Arc::new(NoopStreamingHandler);
+    let backend = HandlerBackend::with_streaming(Scripted::new(TURNS), noop);
     let message = Message::user_text("How deep is it?".to_string(), "m-1".to_string());
 
     for state in [DONE, WORKS] {
@@ -258,12 +475,13 @@ async fn an_agent_that_cannot_stream_may_answer() {
 async fn a_call_returns_when_the_agent_needs_authorization() {
     const RETURNED: &[Turn] = &[(&[], (AUTH, "Sign in first"))];
     const UPDATED: &[Turn] = &[(&[(AUTH, "Sign in first")], (WORKS, ""))];
-    let elicits = ClientCapabilities::builder().enable_elicitation().build();
     for (turns, streams) in [(RETURNED, true), (RETURNED, false), (UPDATED, true)] {
-        let (client, _agent) = connect(turns, streams, elicits.clone()).await;
-        let texts = call(&client).await;
-        assert_eq!(texts[0], "Sign in first");
-        assert!(texts[1].contains("`task_id`: 'task-1'"), "{texts:?}");
+        for opens in [WithInitialize, WithDiscover] {
+            let (client, _agent) = connect(turns, streams, opens, elicits()).await;
+            let texts = call(&client).await;
+            assert_eq!(texts[0], "Sign in first");
+            assert!(texts[1].contains("`task_id`: 'task-1'"), "{texts:?}");
+        }
     }
 }
 
@@ -273,7 +491,7 @@ async fn a_call_returns_when_the_agent_needs_authorization() {
 async fn a_task_goes_on_listening_for_an_authorization() {
     const TURNS: &[Turn] = &[(&[], (AUTH, "Sign in first"))];
     let tasks = ClientCapabilities::builder().enable_tasks().build();
-    let (client, agent) = connect(TURNS, true, tasks).await;
+    let (client, agent) = connect(TURNS, true, WithInitialize, tasks).await;
     let answer = client.call_tool_once(how_deep()).await.unwrap();
     assert!(matches!(answer, CallToolResponse::Task(_)), "{answer:?}");
 

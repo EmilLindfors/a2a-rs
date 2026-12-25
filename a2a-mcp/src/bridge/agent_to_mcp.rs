@@ -613,6 +613,35 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500)
 /// tool that answers promptly still answers in the call.
 pub const DEFAULT_TASK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How a client's user is asked something while the client waits for a call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Elicit {
+    /// By a request to the client, which the call waits for.
+    Request,
+    /// By answering the call with the question. The client makes the call again
+    /// with its user's answer. MCP 2026-07-28 has no requests from a server to a
+    /// client, and this in their place.
+    Result,
+}
+
+/// What a call to a skill came to, for the client that waits for it.
+enum Outcome {
+    /// The tool's result. For a task that has only stopped it says how to go on
+    /// with it.
+    Result(CallToolResult),
+    /// The agent's question, see [`Elicit::Result`].
+    Question(InputRequiredResult),
+}
+
+impl From<Outcome> for CallToolResponse {
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Result(result) => result.into(),
+            Outcome::Question(question) => question.into(),
+        }
+    }
+}
+
 /// Where a call in flight reports, and what it does when the agent asks a
 /// question.
 ///
@@ -623,15 +652,15 @@ pub const DEFAULT_TASK_GRACE: std::time::Duration = std::time::Duration::from_se
 #[derive(Clone)]
 enum Drive {
     /// The request is open and this call is its answer. Progress goes on the
-    /// request's token, and `InputRequired` is elicited from the client's
-    /// user before the call returns.
+    /// request's token, and `InputRequired` is a question for the client's
+    /// user.
     InRequest {
         peer: rmcp::service::Peer<RoleServer>,
         progress: Option<ProgressToken>,
-        /// Whether the client declared elicitation. Read from the request
-        /// rather than the handshake, which the discover lifecycle does not
-        /// fill.
-        can_elicit: bool,
+        /// How to ask the client's user, `None` when the client declared no
+        /// elicitation. Read from the request rather than the handshake, which
+        /// the discover lifecycle does not fill.
+        elicit: Option<Elicit>,
     },
     /// The request has been answered with a task id and the call is still
     /// running. Every change is a `notifications/tasks`, and `InputRequired`
@@ -796,28 +825,12 @@ impl AgentToMcpBridge {
     /// returning it.
     async fn take_up(&self, task_id: &str) -> std::result::Result<String, McpError> {
         let not_waiting = || Self::task_not_waiting(task_id);
-        let task = match self.backend.get_task(task_id).await {
-            Ok(Some(task)) => task,
-            Ok(None) => return Err(not_waiting()),
-            Err(A2AError::TaskNotFound(_) | A2AError::ContextAccessDenied { .. }) => {
-                return Err(not_waiting());
-            }
-            Err(e) => {
-                debug!("Task {task_id} could not be read to answer it: {e}");
-                return Err(McpError::internal_error(
-                    format!("Failed to read task {task_id}: {e}"),
-                    None,
-                ));
-            }
-        };
-        if !task.status.state.is_interrupted() {
-            return Err(not_waiting());
-        }
-        let skill_id = task
-            .history
-            .iter()
-            .rev()
-            .find_map(Self::skill_id_of)
+        let task = self
+            .read_task(task_id)
+            .await?
+            .filter(|task| task.status.state.is_interrupted())
+            .ok_or_else(not_waiting)?;
+        let skill_id = Self::skill_of(&task)
             .filter(|id| self.agent_card.skills.iter().any(|skill| &skill.id == id))
             .ok_or_else(not_waiting)?;
         self.tasks_cache
@@ -829,6 +842,29 @@ impl AgentToMcpBridge {
             .await
             .insert(task_id.to_string(), skill_id.clone());
         Ok(skill_id)
+    }
+
+    /// A task to answer, as the backend has it. `None` when it returns none, and
+    /// the refusal for a task it says is not there, or not the caller's.
+    async fn read_task(&self, task_id: &str) -> std::result::Result<Option<Task>, McpError> {
+        match self.backend.get_task(task_id).await {
+            Ok(task) => Ok(task),
+            Err(A2AError::TaskNotFound(_) | A2AError::ContextAccessDenied { .. }) => {
+                Err(Self::task_not_waiting(task_id))
+            }
+            Err(e) => {
+                debug!("Task {task_id} could not be read to answer it: {e}");
+                Err(McpError::internal_error(
+                    format!("Failed to read task {task_id}: {e}"),
+                    None,
+                ))
+            }
+        }
+    }
+
+    /// The skill a task is for, as the last message in it that a bridge sent says.
+    fn skill_of(task: &Task) -> Option<String> {
+        task.history.iter().rev().find_map(Self::skill_id_of)
     }
 
     /// The skill `message` is for, when a bridge sent it.
@@ -911,11 +947,17 @@ impl AgentToMcpBridge {
         }
     }
 
-    /// The text a `tasks/update` carries, out of the responses to the input
-    /// requests `tasks/get` surfaced.
+    /// The task's question as input requests, for a client that answers them with
+    /// its next request. There is one, under `input`.
+    fn input_requests_for(task: &Task) -> InputRequests {
+        let question = ElicitRequest::new(Self::elicitation_for(task));
+        InputRequests::from([("input".to_string(), InputRequest::Elicitation(question))])
+    }
+
+    /// The text of the user's answer, out of the responses to the input requests
+    /// of [`Self::input_requests_for`].
     ///
-    /// One question is asked at a time — the `input` key of
-    /// [`Self::convert_to_mcp_task`] — so the first response is the answer,
+    /// One question is asked at a time, so the first response is the answer,
     /// whatever the client keyed it under. An elicitation result answers with
     /// `{action, content}`; a client that sends the bare string it would have
     /// typed is taken at its word rather than refused, since the A2A task
@@ -946,8 +988,10 @@ impl AgentToMcpBridge {
     /// The output schema of the skill a task is for, if it declares one. The
     /// messages in the task's history name the skill.
     fn output_schema_of(&self, task: &Task) -> Option<&serde_json::Value> {
-        let skill_id = task.history.iter().rev().find_map(Self::skill_id_of)?;
-        self.schemas.get(&skill_id)?.output_schema.as_ref()
+        self.schemas
+            .get(&Self::skill_of(task)?)?
+            .output_schema
+            .as_ref()
     }
 
     /// The A2A task as the tasks extension's `DetailedTask`: the state
@@ -992,14 +1036,9 @@ impl AgentToMcpBridge {
             buffa::enumeration::EnumValue::Known(TaskState::Canceled) => TaskPayload::Cancelled,
             buffa::enumeration::EnumValue::Known(
                 TaskState::InputRequired | TaskState::AuthRequired,
-            ) => {
-                let mut input_requests = InputRequests::new();
-                input_requests.insert(
-                    "input".to_string(),
-                    InputRequest::Elicitation(ElicitRequest::new(Self::elicitation_for(task))),
-                );
-                TaskPayload::InputRequired { input_requests }
-            }
+            ) => TaskPayload::InputRequired {
+                input_requests: Self::input_requests_for(task),
+            },
             _ => TaskPayload::Working,
         };
 
@@ -1010,8 +1049,9 @@ impl AgentToMcpBridge {
     /// through elicitation — which is what `InputRequired` means: the agent
     /// has a question only the person can answer.
     ///
-    /// `None` when there is nobody to ask: the client did not declare the
-    /// elicitation capability, the request failed, or the user declined or
+    /// `None` for a client that is asked by [`Elicit::Result`], which answers
+    /// with its next request, and when there is nobody to ask: the client did
+    /// not declare elicitation, the request failed, or the user declined or
     /// cancelled. The caller then suspends the task and returns it with its
     /// id, which is what the bridge always did when sampling was unavailable
     /// and is now the only fallback. Sampling — asking the client's *model*
@@ -1020,14 +1060,11 @@ impl AgentToMcpBridge {
     async fn ask_for_input(&self, task: &Task, drive: &Drive) -> Option<String> {
         let Drive::InRequest {
             peer,
-            can_elicit: true,
+            elicit: Some(Elicit::Request),
             ..
         } = drive
         else {
-            debug!(
-                "Task {} requires input and there is nobody this call can ask",
-                task.id
-            );
+            debug!("Task {} requires input this call cannot wait for", task.id);
             return None;
         };
 
@@ -1077,7 +1114,7 @@ impl AgentToMcpBridge {
         context_id: Option<&str>,
         parts: Vec<Part>,
         drive: Drive,
-    ) -> Result<CallToolResult> {
+    ) -> Result<Outcome> {
         debug!(
             "Calling A2A skill '{}' with {} part(s)",
             skill_id,
@@ -1168,19 +1205,84 @@ impl AgentToMcpBridge {
         // Defuse the cancel guard as the task has successfully completed/finished in this request
         cancel_guard.task_id = None;
 
-        // Convert task to MCP result
-        let output_schema = self
-            .schemas
-            .get(skill_id)
-            .and_then(|schema| schema.output_schema.as_ref());
-        let result = TaskResultConverter::task_to_result(&task, output_schema)?;
-
         info!(
             "A2A skill '{}' completed with state: {:?}",
             skill_id, task.status.state
         );
 
-        Ok(result)
+        self.outcome(skill_id, &task, &drive)
+    }
+
+    /// What a call is answered with, now that its task has ended or stopped.
+    fn outcome(&self, skill_id: &str, task: &Task, drive: &Drive) -> Result<Outcome> {
+        if task.status.state == TaskState::InputRequired
+            && let Drive::InRequest {
+                elicit: Some(Elicit::Result),
+                ..
+            } = drive
+        {
+            return Ok(Outcome::Question(InputRequiredResult::new(
+                Some(Self::input_requests_for(task)),
+                Some(task.id.clone()),
+            )));
+        }
+        self.result_of(skill_id, task).map(Outcome::Result)
+    }
+
+    /// A task as the result of the tool that `skill_id` is served as.
+    fn result_of(&self, skill_id: &str, task: &Task) -> Result<CallToolResult> {
+        let output_schema = self
+            .schemas
+            .get(skill_id)
+            .and_then(|schema| schema.output_schema.as_ref());
+        TaskResultConverter::task_to_result(task, output_schema)
+    }
+
+    /// Go on with a call that was answered with the agent's question, now that
+    /// the client makes it again.
+    ///
+    /// `task_id` is the `requestState` the question went out with. It has been
+    /// through the client, and says which task is meant and nothing more. A
+    /// client may name any task in a call's `task_id` argument, and this gives
+    /// it no more than that does. So where the backend cannot read tasks the
+    /// bridge goes by its own copy, and the agent decides whether it takes the
+    /// answer. An agent that says it has no such task would take the answer for
+    /// the first message of a new one.
+    async fn answer_question(
+        &self,
+        skill_id: &str,
+        task_id: &str,
+        responses: &InputResponses,
+        drive: Drive,
+    ) -> std::result::Result<Outcome, McpError> {
+        let task = match self.read_task(task_id).await? {
+            Some(task) => Some(task),
+            None => self.tasks_cache.lock().await.get(task_id).cloned(),
+        };
+        let task = task
+            .filter(|task| task.status.state.is_interrupted())
+            .ok_or_else(|| Self::task_not_waiting(task_id))?;
+        if let Some(asked) = Self::skill_of(&task)
+            && asked != skill_id
+        {
+            return Err(Self::task_held_by(task_id, &asked, skill_id));
+        }
+
+        let outcome = match Self::answer_from(responses) {
+            Some(answer) => {
+                let context_id = Self::context_of(&task);
+                let parts = vec![Part::text(answer)];
+                self.call_skill(skill_id, task_id, context_id, parts, drive)
+                    .await
+            }
+            // Without a response, the question stands and is asked again.
+            None if responses.is_empty() => self.outcome(skill_id, &task, &drive),
+            None => {
+                debug!("User declined to answer task {task_id}");
+                self.result_of(skill_id, &task).map(Outcome::Result)
+            }
+        };
+        outcome.map_err(|e| e.to_mcp_error())
     }
 
     /// Send the agent the user's next message on a task, naming the skill it is
@@ -1210,12 +1312,23 @@ impl AgentToMcpBridge {
     /// ride on each request rather than the handshake; `client_capabilities`
     /// reads either.
     fn in_request(ctx: &RequestContext<RoleServer>) -> Drive {
+        // The bridge asks with a form. A client that names no mode takes one,
+        // and a client that takes only links does not.
+        let takes_a_form = ctx
+            .client_capabilities()
+            .and_then(|capabilities| capabilities.elicitation)
+            .is_some_and(|modes| modes.form.is_some() || modes.url.is_none());
+        let by_result = ctx
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
         Drive::InRequest {
             peer: ctx.peer.clone(),
             progress: ctx.meta.get_progress_token(),
-            can_elicit: ctx
-                .client_capabilities()
-                .is_some_and(|caps| caps.elicitation.is_some()),
+            elicit: takes_a_form.then_some(if by_result {
+                Elicit::Result
+            } else {
+                Elicit::Request
+            }),
         }
     }
 
@@ -1366,7 +1479,7 @@ impl AgentToMcpBridge {
         context_id: Option<String>,
         parts: Vec<Part>,
         peer: &rmcp::service::Peer<RoleServer>,
-    ) -> tokio::task::JoinHandle<Result<CallToolResult>> {
+    ) -> tokio::task::JoinHandle<Result<Outcome>> {
         let driver = self.clone();
         let drive = Drive::AsTask { peer: peer.clone() };
         tokio::spawn(async move {
@@ -1580,6 +1693,13 @@ impl ServerHandler for AgentToMcpBridge {
                 }
             };
 
+            if let Some(task_id) = &params.request_state {
+                let responses = params.input_responses.unwrap_or_default();
+                let drive = Self::in_request(&ctx);
+                let call = self.answer_question(&skill_id, task_id, &responses, drive);
+                return Self::while_wanted(&ctx, call).await?.map(Into::into);
+            }
+
             let mut arguments = params.arguments.unwrap_or_default();
 
             let task_id = self.task_id_for(&skill_id, arguments.remove(TASK_ID_PROPERTY).as_ref());
@@ -1681,10 +1801,9 @@ impl ServerHandler for AgentToMcpBridge {
             };
 
             // Extract the message parameter from arguments
-            let message_text = request
-                .arguments
-                .as_ref()
-                .and_then(|args| args.get("message"))
+            let arguments = request.arguments.unwrap_or_default();
+            let message_text = arguments
+                .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
@@ -1696,31 +1815,26 @@ impl ServerHandler for AgentToMcpBridge {
                 ));
             }
 
-            let task_id = self.task_id_for(
-                &skill_id,
-                request
-                    .arguments
-                    .as_ref()
-                    .and_then(|args| args.get(TASK_ID_PROPERTY)),
-            );
-            let context_id = Self::named(
-                request
-                    .arguments
-                    .as_ref()
-                    .and_then(|args| args.get(CONTEXT_ID_PROPERTY)),
-            );
-
-            // Call the A2A agent skill
-            let call = self.call_skill(
-                &skill_id,
-                &task_id,
-                context_id.as_deref(),
-                vec![Part::text(message_text.clone())],
-                Self::in_request(&ctx),
-            );
-            let tool_result = Self::while_wanted(&ctx, call)
-                .await?
-                .map_err(|e| e.to_mcp_error())?;
+            let drive = Self::in_request(&ctx);
+            let call = async {
+                if let Some(task_id) = &request.request_state {
+                    let responses = request.input_responses.unwrap_or_default();
+                    return self
+                        .answer_question(&skill_id, task_id, &responses, drive)
+                        .await;
+                }
+                // Call the A2A agent skill
+                let task_id = self.task_id_for(&skill_id, arguments.get(TASK_ID_PROPERTY));
+                let context_id = Self::named(arguments.get(CONTEXT_ID_PROPERTY));
+                let parts = vec![Part::text(message_text.clone())];
+                self.call_skill(&skill_id, &task_id, context_id.as_deref(), parts, drive)
+                    .await
+                    .map_err(|e| e.to_mcp_error())
+            };
+            let tool_result = match Self::while_wanted(&ctx, call).await?? {
+                Outcome::Result(result) => result,
+                Outcome::Question(question) => return Ok(question.into()),
+            };
 
             // Convert tool result content to prompt messages
             let mut prompt_messages = vec![PromptMessage::new(
