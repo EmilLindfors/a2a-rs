@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>a2a-rs — build multi-agent systems in Rust</title>
-<meta name="description" content="An MIT-licensed Rust framework for multi-agent systems: the Agent2Agent (A2A) protocol v1.0 end to end, MCP 2026-07-28 in both directions, and ConnectRPC, JSON-RPC 2.0 and HTTP+JSON transports.">
+<meta name="description" content="An MIT-licensed Rust framework for multi-agent systems: the Agent2Agent (A2A) protocol v1.0 end to end, MCP 2026-07-28 in both directions, and ConnectRPC, JSON-RPC 2.0, gRPC and HTTP+JSON transports.">
 <meta property="og:title" content="a2a-rs — build multi-agent systems in Rust">
-<meta property="og:description" content="A2A 1.0, MCP 2026-07-28, three transports, MIT licensed.">
+<meta property="og:description" content="A2A 1.0, MCP 2026-07-28, four transports, MIT licensed.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://emillindfors.github.io/a2a-rs/">
 <meta name="color-scheme" content="light dark">
@@ -343,7 +343,7 @@
     <ul class="facts" aria-label="At a glance">
       <li><strong>A2A 1.0</strong><span>The current spec, wire-compatible</span></li>
       <li><strong>MCP 2026-07-28</strong><span>The latest revision, both directions</span></li>
-      <li><strong>3 transports</strong><span>ConnectRPC, JSON-RPC 2.0, HTTP+JSON</span></li>
+      <li><strong>4 transports</strong><span>ConnectRPC, JSON-RPC 2.0, gRPC, HTTP+JSON</span></li>
       <li><strong>MIT</strong><span>Use it, ship it, sell it</span></li>
     </ul>
     <p class="latest">
@@ -378,10 +378,10 @@
       </div>
       <div class="card">
         <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10M7 7l3-3M7 7l3 3"/><path d="M17 17H7m10 0l-3-3m3 3l-3 3"/></svg></div>
-        <h3>Three transports, one agent</h3>
-        <p>Serve ConnectRPC, JSON-RPC 2.0 and HTTP+JSON from the same agent.
-          Clients negotiate from the agent card, and the spec bindings are
-          crossed against the official A2A Rust SDK in both directions.</p>
+        <h3>Four transports, one agent</h3>
+        <p>Serve ConnectRPC, JSON-RPC 2.0, gRPC and HTTP+JSON from the same
+          agent. Clients negotiate from the agent card, and the spec bindings
+          are crossed against the official A2A Rust and Python SDKs.</p>
       </div>
       <div class="card">
         <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="5" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M7.3 11l9.4-5M7.3 13l9.4 5"/></svg></div>
@@ -540,8 +540,8 @@ a2a-rs = { version = "0.12", features = ["http-server", "http-client"] }
     <div class="grid">
       <div class="card crate">
         <div class="head"><h3>a2a-rs</h3><img src="https://img.shields.io/crates/v/a2a-rs.svg?label=" alt="latest a2a-rs version" loading="lazy"></div>
-        <p>The protocol: domain types, ports, the ConnectRPC, JSON-RPC 2.0 and
-          HTTP+JSON transports, auth, and in-memory and SQLx storage.</p>
+        <p>The protocol: domain types, ports, the ConnectRPC, JSON-RPC 2.0,
+          gRPC and HTTP+JSON transports, auth, and in-memory and SQLx storage.</p>
         <div class="links"><a href="https://docs.rs/a2a-rs">docs.rs</a><a href="https://crates.io/crates/a2a-rs">crates.io</a><a href="https://github.com/EmilLindfors/a2a-rs/tree/master/a2a-rs">source</a></div>
       </div>
       <div class="card crate">
@@ -612,14 +612,14 @@ a2a-rs = { version = "0.12", features = ["http-server", "http-client"] }
             <tr><td>JSON-RPC 2.0 <span class="no">(spec)</span></td><td class="yes">✓</td><td class="yes">✓</td></tr>
             <tr><td>HTTP+JSON <span class="no">(spec)</span></td><td class="yes">✓</td><td class="no">—</td></tr>
             <tr><td>ConnectRPC <span class="no">(a2a-rs default)</span></td><td class="yes">✓</td><td class="yes">✓</td></tr>
-            <tr><td>gRPC <span class="no">(spec)</span></td><td class="no">—</td><td class="no">—</td></tr>
+            <tr><td>gRPC <span class="no">(spec)</span></td><td class="yes">✓</td><td class="yes">✓</td></tr>
           </tbody>
         </table>
         <p class="code-note">
           Clients negotiate from the agent card's supported interfaces:
-          ConnectRPC when the agent offers it, JSON-RPC otherwise. Crossed
-          against the official A2A Rust SDK's CLI and server over JSON-RPC and
-          HTTP+JSON.
+          ConnectRPC when the agent offers it, then JSON-RPC, then gRPC.
+          Crossed against the official A2A Rust SDK over JSON-RPC and HTTP+JSON,
+          and against the Python SDK over all three spec bindings.
         </p>
       </div>
     </div>
@@ -635,7 +635,7 @@ a2a-rs = { version = "0.12", features = ["http-server", "http-client"] }
       has an in-tree adapter you can keep or replace.
     </p>
     <div class="layers">
-      <div class="layer"><div class="name">Transports</div><div class="chips"><span class="chip">ConnectRPC</span><span class="chip">JSON-RPC 2.0</span><span class="chip">HTTP+JSON</span><span class="chip">auth guard</span><span class="chip">SSE</span></div></div>
+      <div class="layer"><div class="name">Transports</div><div class="chips"><span class="chip">ConnectRPC</span><span class="chip">JSON-RPC 2.0</span><span class="chip">gRPC</span><span class="chip">HTTP+JSON</span><span class="chip">auth guard</span><span class="chip">SSE</span></div></div>
       <div class="arrow" aria-hidden="true">↓</div>
       <div class="layer"><div class="name">Application</div><div class="chips"><span class="chip">TaskService</span></div></div>
       <div class="arrow" aria-hidden="true">↓</div>

@@ -90,7 +90,8 @@ impl SimpleAgentInfo {
     /// A server mounting both the JSON-RPC and REST routers advertises both: the
     /// primary interface (from [`SimpleAgentInfo::new`]) already carries the
     /// JSON-RPC binding, so add the REST one with
-    /// `.add_interface(base, "HTTP+JSON")`.
+    /// `.add_interface(base, "HTTP+JSON")`. An `HttpServer` answers gRPC next to
+    /// ConnectRPC, which `.add_interface("agent.example.com:443", "GRPC")` says.
     pub fn add_interface(mut self, url: String, protocol_binding: String) -> Self {
         self.card.supported_interfaces.push(AgentInterface {
             url,

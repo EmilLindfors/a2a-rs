@@ -11,6 +11,16 @@ pub trait Validate {
     fn validate(&self) -> ValidationResult<()>;
 }
 
+/// Whether the host of a URL is this machine, which plain HTTP reaches without
+/// crossing a network.
+pub(crate) fn is_loopback<S: AsRef<str>>(host: &url::Host<S>) -> bool {
+    match host {
+        url::Host::Domain(name) => name.as_ref() == "localhost",
+        url::Host::Ipv4(address) => address.is_loopback(),
+        url::Host::Ipv6(address) => address.is_loopback(),
+    }
+}
+
 /// Utility functions for common validations
 pub mod validators {
     use super::*;

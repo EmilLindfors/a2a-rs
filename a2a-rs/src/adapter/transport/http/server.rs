@@ -29,6 +29,21 @@ use crate::{
 };
 
 /// HTTP server for the A2A protocol
+///
+/// It answers ConnectRPC, and gRPC and gRPC-Web at the same address. Clients find
+/// gRPC through the agent card, so an agent that is to be found has to list it:
+///
+/// ```rust
+/// # use a2a_rs::adapter::SimpleAgentInfo;
+/// # let name = "agent".to_string();
+/// let card = SimpleAgentInfo::new(name, "https://agent.example.com".to_string())
+///     .add_interface("agent.example.com:443".to_string(), "GRPC".to_string());
+/// ```
+///
+/// It is not listed by default because it takes HTTP/2 all the way, and a proxy
+/// in front of an agent often speaks HTTP/1.1 to it. `host:port` is what most
+/// gRPC clients take, whereas a URL is what the specification shows, and
+/// [`HttpClient::grpc`](crate::adapter::HttpClient::grpc) reads both.
 pub struct HttpServer<P, A, Auth = NoopAuthenticator>
 where
     P: A2aService + Send + Sync + 'static,

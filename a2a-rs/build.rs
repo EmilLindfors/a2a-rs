@@ -1,5 +1,6 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/a2a.proto");
+    println!("cargo:rerun-if-changed=proto/google/rpc/error_details.proto");
     println!("cargo:rerun-if-changed=build.rs");
 
     // Tell it to use the protoc binary provided by protoc-bin-vendored
@@ -23,10 +24,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         buffa_codegen::MapRepr::Custom("::std::collections::HashMap".into()),
     )];
 
-    // Generate connectrpc client and server code, along with buffa message types
+    // Generate connectrpc client and server code, along with buffa message
+    // types. The second file is what a gRPC error is described with.
     connectrpc_build::Config::new()
         .buffa_config(buffa)
-        .files(&["proto/a2a.proto"])
+        .files(&["proto/a2a.proto", "proto/google/rpc/error_details.proto"])
         .includes(&["proto"])
         .compile()?;
 

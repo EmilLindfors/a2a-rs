@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use crate::domain::{
     A2AError, DeleteTaskPushNotificationConfigParams, GetTaskPushNotificationConfigParams,
     ListTaskPushNotificationConfigsParams, TaskArtifactUpdateEvent, TaskPushNotificationConfig,
-    TaskStatusUpdateEvent,
+    TaskStatusUpdateEvent, validation::is_loopback,
 };
 
 /// Validate a push notification config URL.
@@ -33,12 +33,7 @@ fn validate_push_notification_url(config: &TaskPushNotificationConfig) -> Result
                     });
                 }
             } else if scheme != "https" {
-                let is_localhost = match parsed_url.host() {
-                    Some(url::Host::Domain(name)) => name == "localhost",
-                    Some(url::Host::Ipv4(address)) => address.is_loopback(),
-                    Some(url::Host::Ipv6(address)) => address.is_loopback(),
-                    None => false,
-                };
+                let is_localhost = parsed_url.host().is_some_and(|host| is_loopback(&host));
 
                 if scheme != "http" || !is_localhost {
                     return Err(A2AError::ValidationError {

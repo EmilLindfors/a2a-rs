@@ -13,6 +13,12 @@ they were written with. Released sections below are untouched.
 
 ### Added
 
+- **gRPC, the specification's third binding, as server and client (`a2a-rs`, `a2acli`)**: `HttpServer` answers gRPC and gRPC-Web at the address where it answers ConnectRPC, and `HttpClient::grpc` speaks gRPC. Both were run against the official Python SDK, every operation and every refusal.
+  - An agent lists it on its card with `SimpleAgentInfo::add_interface("agent.example.com:443", "GRPC")`. Nothing lists it by default, because it needs HTTP/2 all the way and a proxy in front of an agent may speak HTTP/1.1 to it.
+  - `HttpClient::grpc` takes a URL or the bare `host:port` that a card's gRPC interface often gives. Without a scheme it is `https`, except on this machine.
+  - `connect` and `auto_connect` choose gRPC for an agent that offers neither ConnectRPC nor JSON-RPC, and `a2acli --transport grpc` asks for it.
+  - An error carries its `google.rpc.ErrorInfo` or `BadRequest` in `status.details` as the specification says (§10.6), over ConnectRPC too, and our client reads the error from it when an agent sends nothing else.
+
 - **An agent that is open to others can refuse webhooks that lead behind it (`a2a-rs`)**: whoever may talk to an agent may name it a webhook, and it is the agent that makes the call. `HttpPushNotificationSender::public_only` calls public addresses only, so nobody gets at what listens on the agent's own machine or in its network that way. It goes to `InMemoryTaskStorage::with_push_sender` or `SqlxStorageBuilder::push_sender`. A URL that names such an address is refused when the webhook is set, and a name that leads to one when it is called.
   - Without it `http://localhost` is taken as before, for development and for agents that share a machine.
   - `PushNotificationSender::check` is new. A sender of your own can refuse a webhook with it, and takes every one if it does not implement it.

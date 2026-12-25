@@ -20,7 +20,7 @@
 //! field-presence unions (`{"task": …}` / `{"statusUpdate": …}`). This is the
 //! same representation the official SDK and the Go/C#/Python SDKs use, so an
 //! off-the-shelf A2A client can talk to this server. The decode/encode helpers
-//! (`decode_send_config`, `list_request_to_params`, `map_update_event`) are
+//! (`decode_send_message`, `list_request_to_params`, `map_update_event`) are
 //! **shared with the Connect adapter** so both transports agree on the wire.
 //!
 //! The proto request types are the v1.0 contract on this path. The legacy
@@ -50,7 +50,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    application::{SendOptions, TaskService},
+    application::TaskService,
     domain::{
         A2AError, TaskId, TaskPushNotificationConfig,
         core::task::history_limit,
@@ -58,21 +58,21 @@ use crate::{
             CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
             GetTaskPushNotificationConfigRequest, GetTaskRequest,
             ListTaskPushNotificationConfigsRequest, ListTaskPushNotificationConfigsResponse,
-            ListTasksRequest, ListTasksResponse, SendMessageRequest, SendMessageResponse,
-            StreamResponse, SubscribeToTaskRequest, send_message_response, stream_response,
+            ListTasksRequest, ListTasksResponse, SendMessageResponse, StreamResponse,
+            SubscribeToTaskRequest, send_message_response, stream_response,
         },
     },
     port::{
         AsyncMessageHandler, AsyncNotificationManager, AsyncStreamingHandler, AsyncTaskLifecycle,
-        AsyncTaskQuery, AuthPrincipal, CallContext, CallInterceptor, CallSide, RequestContext,
-        run_after, run_before,
+        AsyncTaskQuery, AuthPrincipal, CallContext, CallInterceptor, CallSide, run_after,
+        run_before,
     },
     services::server::AgentInfoProvider,
 };
 
 use super::connect_wire::connect_code;
 use super::connectrpc::{
-    NoopStreamingHandler, decode_send_config, list_request_to_params, map_update_event,
+    NoopStreamingHandler, decode_send_message, list_request_to_params, map_update_event,
 };
 // Spec-compliant clients never send `Last-Event-ID`, so they always get a fresh
 // stream from current state — the `SubscribeToTask` behavior the spec defines.
@@ -915,27 +915,6 @@ fn parse_body(body: &Bytes) -> Result<Value, A2AError> {
 fn to_value<T: Serialize>(value: &T) -> Result<Value, A2AError> {
     serde_json::to_value(value)
         .map_err(|e| A2AError::Internal(format!("failed to serialize result: {e}")))
-}
-
-/// Decode a [`SendMessageRequest`] into the arguments [`TaskService::send_message`]
-/// expects. Mirrors the Connect adapter's `send_message` decode exactly.
-///
-/// The task and context ids stay on the message: resolving them (generating one
-/// when the client sent none) is the service's job, not the transport's.
-type SendArgs = (crate::domain::Message, RequestContext, SendOptions);
-fn decode_send_message(
-    req: SendMessageRequest,
-    caller: Option<AuthPrincipal>,
-) -> Result<SendArgs, A2AError> {
-    let message = req
-        .message
-        .into_option()
-        .ok_or_else(|| A2AError::InvalidParams("missing message".to_string()))?;
-    let ctx = RequestContext::anonymous()
-        .with_context(message.context_id.clone())
-        .with_principal(caller);
-    let opts = decode_send_config(req.configuration.into_option())?;
-    Ok((message, ctx, opts))
 }
 
 /// Build the SSE stream: initial task snapshot followed by the mapped update

@@ -10,6 +10,9 @@ pub mod connect_wire;
 /// ConnectRPC transport adapter (`impl A2aService`) over the application service.
 #[cfg(feature = "server")]
 pub mod connectrpc;
+/// Error details as gRPC carries them, for `connect_wire`.
+#[cfg(any(feature = "server", feature = "http-client"))]
+mod google_rpc;
 #[cfg(any(feature = "http-client", feature = "http-server"))]
 pub mod http;
 /// Wire-compatible JSON-RPC 2.0 + HTTP+JSON (REST) transport adapter.

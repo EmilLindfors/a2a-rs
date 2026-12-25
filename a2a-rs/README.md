@@ -128,9 +128,11 @@ There are a couple of small, deliberate divergences, all backward-compatible:
   transport bindings — `JSONRPC`, `GRPC`, and `HTTP+JSON`. `a2a-rs` adds
   **ConnectRPC** as the in-tree default (advertised in the agent card under the
   non-spec `CONNECTRPC` binding), alongside a spec-compliant **JSON-RPC 2.0**
-  transport and HTTP+JSON/REST. For interop with third-party A2A agents use the
-  JSON-RPC transport (`JsonRpcClient` / `jsonrpc_router`); ConnectRPC is the
-  preferred path a2a-rs ↔ a2a-rs.
+  transport and HTTP+JSON/REST. `HttpServer` answers gRPC at the address where
+  it answers ConnectRPC, and lists it on the card only when told to. For interop
+  with third-party A2A agents use the JSON-RPC transport (`JsonRpcClient` /
+  `jsonrpc_router`) or gRPC (`HttpClient::grpc` / `HttpServer`); ConnectRPC is
+  the preferred path a2a-rs ↔ a2a-rs.
 - **JSON-RPC method names follow the proto RPC names** (`SubscribeToTask`,
   `SendStreamingMessage`, …) rather than the canonical JSON-RPC strings
   (`tasks/resubscribe`, `message/stream`); the request/response bodies are

@@ -18,8 +18,8 @@ use std::pin::Pin;
 use crate::{
     application::{SendOptions, TaskService},
     domain::{
-        A2AError, AgentCard, ListTasksParams, SendCompletion, Task, TaskArtifactUpdateEvent,
-        TaskId, TaskPushNotificationConfig, TaskStatusUpdateEvent,
+        A2AError, AgentCard, ListTasksParams, Message, SendCompletion, Task,
+        TaskArtifactUpdateEvent, TaskId, TaskPushNotificationConfig, TaskStatusUpdateEvent,
         core::task::history_limit,
         generated::{
             A2aService, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
@@ -64,6 +64,35 @@ fn wire_stream(
         })
         .map_err(map_err)
     })
+}
+
+/// What a subscriber hears: the task as it is, and then its updates.
+///
+/// A refusal is the end of a stream that had nothing in it, and not of the call.
+/// Connect sends the two alike. gRPC would put a refused call's status in the
+/// response's headers, where there is no room for the details that say which
+/// error it was, and a client takes the status it sees there for all there is.
+fn answer_stream(
+    opened: Result<(Task, crate::application::UpdateStream), A2AError>,
+    stamp_ids: bool,
+) -> ::connectrpc::ServiceResult<::connectrpc::ServiceStream<StreamResponse>> {
+    use futures::{StreamExt, stream};
+
+    let (task, updates) = match opened {
+        Ok(opened) => opened,
+        Err(refusal) => {
+            return ::connectrpc::Response::stream_ok(stream::iter([Err(map_err(refusal))]));
+        }
+    };
+    // The snapshot carries no id — there is nothing to resume from before the
+    // first update, same as the SSE transports.
+    let snapshot = StreamResponse {
+        payload: Some(stream_response::Payload::Task(Box::new(task))),
+        ..Default::default()
+    };
+    ::connectrpc::Response::stream_ok(
+        stream::iter([Ok(snapshot)]).chain(wire_stream(updates, stamp_ids)),
+    )
 }
 
 /// ConnectRPC transport adapter over a [`TaskService`].
@@ -144,17 +173,15 @@ impl ConnectRpcAdapter {
     }
 }
 
-/// Build the inward-facing request context from a ConnectRPC call.
+/// Who is making a ConnectRPC call.
 ///
 /// The principal comes from the HTTP request extensions, where the auth
 /// middleware ([`with_auth`](crate::adapter::auth::with_auth)) put it after
 /// authenticating the request — `connectrpc` moves `parts.extensions` onto its
-/// `RequestContext` verbatim. An unauthenticated server has nothing there and the
-/// context names no caller.
-fn request_context(ctx: &::connectrpc::RequestContext, context_id: &str) -> RequestContext {
-    RequestContext::anonymous()
-        .with_context(context_id)
-        .with_principal(ctx.extensions().get::<AuthPrincipal>().cloned())
+/// `RequestContext` verbatim. An unauthenticated server has nothing there and
+/// names no caller.
+fn caller(ctx: &::connectrpc::RequestContext) -> Option<AuthPrincipal> {
+    ctx.extensions().get::<AuthPrincipal>().cloned()
 }
 
 /// Map a domain error onto the wire. See `connect_wire` for why the A2A code
@@ -185,17 +212,8 @@ impl A2aService for ConnectRpcAdapter {
         ctx: ::connectrpc::RequestContext,
         request: ::connectrpc::ServiceRequest<'_, SendMessageRequest>,
     ) -> ::connectrpc::ServiceResult<SendMessageResponse> {
-        let req = request.to_owned_message();
-        let message = req.message.into_option().ok_or_else(|| {
-            ::connectrpc::ConnectError::new(
-                ::connectrpc::ErrorCode::InvalidArgument,
-                "Missing message".to_string(),
-            )
-        })?;
-        let config = req.configuration.into_option();
-
-        let request_ctx = request_context(&ctx, &message.context_id);
-        let opts = decode_send_config(config).map_err(map_err)?;
+        let (message, request_ctx, opts) =
+            decode_send_message(request.to_owned_message(), caller(&ctx)).map_err(map_err)?;
 
         let task = self
             .service
@@ -218,42 +236,17 @@ impl A2aService for ConnectRpcAdapter {
         request: ::connectrpc::ServiceRequest<'_, SendMessageRequest>,
     ) -> ::connectrpc::ServiceResult<::connectrpc::ServiceStream<StreamResponse>> {
         let req = request.to_owned_message();
-        let message = req.message.into_option().ok_or_else(|| {
-            ::connectrpc::ConnectError::new(
-                ::connectrpc::ErrorCode::InvalidArgument,
-                "Missing message".to_string(),
-            )
-        })?;
-        let config = req.configuration.into_option();
-
-        let request_ctx = request_context(&ctx, &message.context_id);
-        let stamp_ids = resume::wants_event_ids(ctx.headers());
-
-        // `completion` is deliberately dropped here rather than passed along:
-        // on a streaming call the stream itself is the wait, so blocking the
-        // initial response would only delay the snapshot the client needs to
-        // start reading.
-        let opts = decode_send_config(config).map_err(map_err)?;
-
-        let (task, update_stream) = self
-            .service
-            .send_streaming_message(message, &request_ctx, opts.push_config, opts.history_limit)
-            .await
-            .map_err(map_err)?;
-
-        use futures::StreamExt;
-
-        let initial_response = StreamResponse {
-            payload: Some(stream_response::Payload::Task(Box::new(task))),
-            ..Default::default()
+        let opened = async {
+            // `completion` is deliberately dropped here rather than passed along:
+            // on a streaming call the stream itself is the wait, so blocking the
+            // initial response would only delay the snapshot the client needs to
+            // start reading.
+            let (message, request_ctx, opts) = decode_send_message(req, caller(&ctx))?;
+            self.service
+                .send_streaming_message(message, &request_ctx, opts.push_config, opts.history_limit)
+                .await
         };
-
-        // The snapshot carries no id — there is nothing to resume from before
-        // the first update, same as the SSE transports.
-        let chained_stream = futures::stream::once(async { Ok(initial_response) })
-            .chain(wire_stream(update_stream, stamp_ids));
-
-        ::connectrpc::Response::stream_ok(chained_stream)
+        answer_stream(opened.await, resume::wants_event_ids(ctx.headers()))
     }
 
     async fn get_task(
@@ -312,23 +305,8 @@ impl A2aService for ConnectRpcAdapter {
     ) -> ::connectrpc::ServiceResult<::connectrpc::ServiceStream<StreamResponse>> {
         let req = request.to_owned_message();
         let from_event_id = resume::parse_last_event_id(ctx.headers());
-        let stamp_ids = resume::wants_event_ids(ctx.headers());
-
-        let (task, update_stream) = self
-            .service
-            .subscribe(&req.id, from_event_id)
-            .await
-            .map_err(map_err)?;
-
-        use futures::StreamExt;
-
-        let initial_response = StreamResponse {
-            payload: Some(stream_response::Payload::Task(Box::new(task))),
-            ..Default::default()
-        };
-        let chained_stream = futures::stream::once(async { Ok(initial_response) })
-            .chain(wire_stream(update_stream, stamp_ids));
-        ::connectrpc::Response::stream_ok(chained_stream)
+        let opened = self.service.subscribe(&req.id, from_event_id).await;
+        answer_stream(opened, resume::wants_event_ids(ctx.headers()))
     }
 
     async fn create_task_push_notification_config(
@@ -445,18 +423,38 @@ pub(super) fn list_request_to_params(req: ListTasksRequest) -> Result<ListTasksP
     })
 }
 
+/// What [`TaskService::send_message`] is called with.
+pub(super) type SendArgs = (Message, RequestContext, SendOptions);
+
+/// Decode a [`SendMessageRequest`] from `caller` into the arguments the service
+/// expects. Shared with the JSON-RPC adapter.
+///
+/// The task and context ids stay on the message: resolving them (generating one
+/// when the client sent none) is the service's job, not the transport's.
+pub(super) fn decode_send_message(
+    req: SendMessageRequest,
+    caller: Option<AuthPrincipal>,
+) -> Result<SendArgs, A2AError> {
+    let message = req
+        .message
+        .into_option()
+        .ok_or_else(|| A2AError::InvalidParams("missing message".to_string()))?;
+    let ctx = RequestContext::anonymous()
+        .with_context(message.context_id.clone())
+        .with_principal(caller);
+    let opts = decode_send_config(req.configuration.into_option())?;
+    Ok((message, ctx, opts))
+}
+
 /// Decode the optional `SendMessageConfiguration` view into the [`SendOptions`]
 /// the service expects.
-///
-/// Shared with the JSON-RPC adapter (both decode the same generated config
-/// message), so the two transports agree on the wire shape.
 ///
 /// Note the polarity: an **absent** configuration is not "no opinion", it is
 /// `return_immediately = false`, which obliges the server to wait. That is the
 /// proto3 default and the case every conformant client hits by default, so it
 /// has to be the branch that waits — [`SendOptions::default`] gives exactly
 /// that.
-pub(super) fn decode_send_config(
+fn decode_send_config(
     config: Option<crate::domain::generated::SendMessageConfiguration>,
 ) -> Result<SendOptions, A2AError> {
     let Some(c) = config else {
@@ -567,6 +565,17 @@ impl AsyncStreamingHandler for NoopStreamingHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The context the service is given for a message in `context_id`.
+    fn request_context(ctx: &::connectrpc::RequestContext, context_id: &str) -> RequestContext {
+        let mut message = Message::user_text("hello".to_string(), "m1".to_string());
+        message.context_id = context_id.to_string();
+        let request = SendMessageRequest {
+            message: message.into(),
+            ..Default::default()
+        };
+        decode_send_message(request, caller(ctx)).unwrap().1
+    }
 
     /// The one line that carries the caller on this transport. `connectrpc`
     /// moves the HTTP request's extensions onto its `RequestContext`, and the auth

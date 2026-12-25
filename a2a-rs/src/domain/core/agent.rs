@@ -26,6 +26,10 @@ pub const PROTOCOL_BINDING_JSONRPC: &str = "JSONRPC";
 /// [`ConnectRpcAdapter`](crate::adapter::ConnectRpcAdapter).
 pub const PROTOCOL_BINDING_CONNECTRPC: &str = "CONNECTRPC";
 
+/// gRPC. [`HttpServer`](crate::adapter::HttpServer) answers it at the same URL as
+/// ConnectRPC, which its clients learn from an interface of its own on the card.
+pub const PROTOCOL_BINDING_GRPC: &str = "GRPC";
+
 /// Plain REST/JSON over HTTP, served by
 /// [`rest_router`](crate::adapter::transport::rest_router).
 pub const PROTOCOL_BINDING_HTTP_JSON: &str = "HTTP+JSON";

@@ -239,6 +239,10 @@ impl A2AError {
                 },
                 ErrorDetail::ErrorInfo(info),
             ],
+            // On a binding without numbers, this is where an agent's own is.
+            A2AError::JsonRpc { code, .. } => vec![ErrorDetail::ErrorInfo(
+                info.with_metadata("code", code.to_string()),
+            )],
             A2AError::VersionConflict {
                 id,
                 expected,

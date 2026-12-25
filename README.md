@@ -13,9 +13,9 @@ An MIT-licensed Rust framework for building multi-agent systems on the
   behind them.
 - **The latest MCP:** a bridge in both directions on MCP 2026-07-28, and
   2025-11-25 for peers that still initialize.
-- **Three transports:** the spec's JSON-RPC 2.0 and HTTP+JSON bindings for
-  interop with the other A2A SDKs, and ConnectRPC as the default between two
-  a2a-rs peers.
+- **Four transports:** the spec's JSON-RPC 2.0, gRPC and HTTP+JSON bindings
+  for interop with the other A2A SDKs, and ConnectRPC as the default between
+  two a2a-rs peers.
 - **LLM providers and agent payments:** OpenAI-compatible endpoints, Gemini,
   decision models, and the Agent Payments Protocol (AP2).
 
@@ -30,7 +30,7 @@ Project site: <https://emillindfors.github.io/a2a-rs/>
 
 | Crate | Directory | What it is |
 |---|---|---|
-| [![a2a-rs](https://img.shields.io/crates/v/a2a-rs.svg?label=a2a-rs)](https://crates.io/crates/a2a-rs) | [a2a-rs](./a2a-rs/) | The protocol: domain types, ports, transports (ConnectRPC, JSON-RPC 2.0, HTTP+JSON), auth, in-memory and SQLx storage |
+| [![a2a-rs](https://img.shields.io/crates/v/a2a-rs.svg?label=a2a-rs)](https://crates.io/crates/a2a-rs) | [a2a-rs](./a2a-rs/) | The protocol: domain types, ports, transports (ConnectRPC, gRPC, JSON-RPC 2.0, HTTP+JSON), auth, in-memory and SQLx storage |
 | [![a2acli](https://img.shields.io/crates/v/a2acli.svg?label=a2acli)](https://crates.io/crates/a2acli) | [a2a-cli](./a2a-cli/) | Command-line client: `card`, `send`, `get`, `list`, `cancel`, `stream` |
 | [![a2a-mcp](https://img.shields.io/crates/v/a2a-mcp.svg?label=a2a-mcp)](https://crates.io/crates/a2a-mcp) | [a2a-mcp](./a2a-mcp/) | A2A ↔ MCP bridge in both directions on MCP 2026-07-28 and 2025-11-25, built on `rmcp` |
 | [![a2a-llm](https://img.shields.io/crates/v/a2a-llm.svg?label=a2a-llm)](https://crates.io/crates/a2a-llm) | [a2a-llm](./a2a-llm/) | Provider-neutral chat completions (OpenAI-compatible, Gemini) and decision models |
@@ -53,8 +53,8 @@ a2acli send "hello"     # send a message, wait for the reply
 a2acli list --state input-required
 ```
 
-`a2acli` negotiates the transport from the agent card (ConnectRPC first, JSON-RPC
-as the interop fallback), so it talks to agents written with other SDKs too. For
+`a2acli` negotiates the transport from the agent card (ConnectRPC first, then
+JSON-RPC, then gRPC), so it talks to agents written with other SDKs too. For
 an agent to point it at, run the quick start below.
 
 ### Build an agent
@@ -160,9 +160,9 @@ Compile only what you use. The default is `server` + `tracing`.
 | `server` (default) | Server ports, `TaskService`, in-memory storage and streaming |
 | `tracing` (default) | Structured logging via `tracing` |
 | `client` | Client ports, without a transport |
-| `http-client` | ConnectRPC client over reqwest (`HttpClient`) |
+| `http-client` | ConnectRPC and gRPC client (`HttpClient`) |
 | `jsonrpc-client` | Spec JSON-RPC 2.0 + SSE client (`JsonRpcClient`), for third-party agents |
-| `http-server` | ConnectRPC server on Axum (`HttpServer`) |
+| `http-server` | ConnectRPC and gRPC server on Axum (`HttpServer`) |
 | `jsonrpc-server` | Spec JSON-RPC 2.0 and HTTP+JSON routers (`jsonrpc_router`, `rest_router`) |
 | `auth` | JWT, OAuth2 and OpenID Connect authenticators |
 | `sqlite` / `postgres` | SQLx task storage; enable both and the backend is picked from the URL at runtime |
@@ -187,8 +187,8 @@ Beyond the spec, both opt-in and backward-compatible:
 
 - **ConnectRPC transport.** The spec names `JSONRPC`, `GRPC` and `HTTP+JSON`.
   a2a-rs adds ConnectRPC as the default between a2a-rs peers, advertised under
-  the non-spec `CONNECTRPC` binding. Use the JSON-RPC transport for third-party
-  interop.
+  the non-spec `CONNECTRPC` binding. `HttpServer` answers gRPC at the same
+  address. Third-party clients use that or the JSON-RPC transport.
 - **Gap-free stream resumption via `Last-Event-ID`** (W3C SSE, not an A2A
   feature). Spec clients ignore it and get the standard
   reconnect-from-current-state behaviour; gap-free resume only applies

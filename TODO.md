@@ -193,7 +193,9 @@ project end to end*), set 2026-09-05.
       turned a JSON-RPC error on the *streaming* path into an empty stream.
 - [x] Capture the matrix (which transports and SDKs interoperate) in the
       `a2acli` README — done, with the upstream commit it was run against.
-      gRPC is the gap: upstream serves it on `:50051`, we do not speak it.
+      gRPC was the gap. Done 2026-12-25: `HttpServer` answers it,
+      `HttpClient::grpc` speaks it, and both were crossed with the official
+      Python SDK.
 - [x] **A refused ConnectRPC subscription arrived as an empty stream** (#71).
       Fixed 2026-09-02: the refusal is in the END_STREAM envelope, which the
       client library parks in `ServerStream::error()` behind an `Ok(None)`, and

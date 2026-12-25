@@ -95,7 +95,8 @@ http-client = ["client", "dep:reqwest"]
 jsonrpc-client = ["client", "dep:reqwest"]
 
 server = ["dep:tokio"]
-http-server = ["server", "dep:axum", "dep:subtle"]
+# ConnectRPC, and gRPC at the same address. The latter is HTTP/2 only.
+http-server = ["server", "dep:axum", "axum?/http2", "dep:subtle"]
 # Wire-compatible JSON-RPC 2.0 + HTTP+JSON (REST) transport adapter. Needs axum
 # for its routers; the dispatch core itself only needs `server`.
 jsonrpc-server = ["server", "dep:axum"]

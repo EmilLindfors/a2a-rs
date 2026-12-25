@@ -472,6 +472,28 @@ the nine errors are then the same 400 `FAILED_PRECONDITION`. What tells them
 apart is `ErrorInfo.reason`, and another SDK's client goes by nothing else, so a
 reason spelled our own way is an error it does not know.
 
+**gRPC is served without being offered.** (2026-12-25)
+
+`connectrpc` answers gRPC wherever it answers Connect, so an `HttpServer` always
+could, and what was missing were the errors: the A2A code travels in a detail of
+our own, which no other SDK reads. They carry Google's `ErrorInfo` beside it now.
+
+The card says nothing of it unless the agent does. gRPC needs HTTP/2 from end to
+end, and a proxy that speaks HTTP/1.1 to the agent is common. A client that prefers
+gRPC would pick the interface and fail where ConnectRPC and JSON-RPC work. Nor
+could we fill in the address: the specification's cards give a URL and the Python
+SDK's give `host:port`, because that is what its gRPC library takes. The client
+reads both.
+
+**A refused stream is a stream with a refusal in it.** (2026-12-25)
+
+A gRPC server that refuses a call before it answers anything may put the status in
+the response's headers. `connectrpc` puts the code and the message there and the
+details in the trailers, and its client reads the headers and stops. So every
+refusal of a subscription lost the one thing that tells `UnsupportedOperation`
+from a task that cannot be canceled. `ConnectRpcAdapter` opens the stream and ends
+it with the refusal, which puts all of it in the trailers.
+
 **A request that names no version is taken for one in ours.** (2026-12-25)
 
 The specification has a server read it as 0.3 (§3.6.2), and one that speaks only

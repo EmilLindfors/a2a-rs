@@ -17,13 +17,13 @@
 
 use async_trait::async_trait;
 
-#[cfg(feature = "http-client")]
-use crate::domain::PROTOCOL_BINDING_CONNECTRPC;
 #[cfg(feature = "jsonrpc-client")]
 use crate::domain::PROTOCOL_BINDING_JSONRPC;
 #[cfg(any(feature = "http-client", feature = "jsonrpc-client"))]
 use crate::domain::PROTOCOL_VERSION;
 use crate::domain::{A2AError, AgentCard, AgentInterface};
+#[cfg(feature = "http-client")]
+use crate::domain::{PROTOCOL_BINDING_CONNECTRPC, PROTOCOL_BINDING_GRPC};
 use crate::port::Transport;
 
 /// Client-side connection settings applied to every transport built during
@@ -188,6 +188,32 @@ impl TransportFactory for ConnectRpcTransportFactory {
     }
 }
 
+/// Factory for the gRPC transport.
+#[cfg(feature = "http-client")]
+pub struct GrpcTransportFactory;
+
+#[cfg(feature = "http-client")]
+#[async_trait]
+impl TransportFactory for GrpcTransportFactory {
+    fn protocol(&self) -> &str {
+        PROTOCOL_BINDING_GRPC
+    }
+
+    async fn create(
+        &self,
+        _card: &AgentCard,
+        iface: &AgentInterface,
+        config: &ClientConfig,
+    ) -> Result<Box<dyn Transport>, A2AError> {
+        let token = config.auth_token().map(str::to_string);
+        let mut client = super::http::HttpClient::grpc(iface.url.clone(), token)?;
+        if let Some(secs) = config.timeout_secs() {
+            client = client.with_timeout(secs);
+        }
+        Ok(Box::new(client.with_tenant(iface.tenant.clone())))
+    }
+}
+
 /// An ordered registry of [`TransportFactory`]s that negotiates a transport from
 /// an agent card. Registration order is the client's preference order.
 #[derive(Default)]
@@ -271,9 +297,10 @@ fn version_compatible(version: &str) -> bool {
 
 /// The default registry, holding every transport compiled into this build.
 ///
-/// Preference order is **CONNECTRPC then JSONRPC**: ConnectRPC is the in-tree,
+/// Preference order is **CONNECTRPC, JSONRPC, GRPC**: ConnectRPC is the in-tree,
 /// first-class streaming transport, with JSON-RPC 2.0 as the interoperable
-/// fallback. Flip the two `with` lines below for spec-default JSONRPC-first.
+/// fallback, and gRPC for an agent that offers neither. For another order, add
+/// the factories to a [`TransportNegotiator`] yourself.
 pub fn default_registry() -> TransportNegotiator {
     #[allow(unused_mut)]
     let mut negotiator = TransportNegotiator::new();
@@ -284,6 +311,10 @@ pub fn default_registry() -> TransportNegotiator {
     #[cfg(feature = "jsonrpc-client")]
     {
         negotiator = negotiator.with(JsonRpcTransportFactory);
+    }
+    #[cfg(feature = "http-client")]
+    {
+        negotiator = negotiator.with(GrpcTransportFactory);
     }
     negotiator
 }
@@ -326,7 +357,9 @@ pub async fn connect_with(
 ) -> Result<Box<dyn Transport>, A2AError> {
     let card = fetch_agent_card_with(base_url, config).await?;
     let (transport, iface) = negotiator.select(&card, config).await?;
-    if !same_origin(base_url, &iface.url) {
+    // Most agents have a port of their own for gRPC, so there it says nothing.
+    let grpc = iface.protocol_binding == crate::domain::PROTOCOL_BINDING_GRPC;
+    if !grpc && !same_origin(base_url, &iface.url) {
         #[cfg(feature = "tracing")]
         tracing::warn!(
             card_url = %base_url,

@@ -2,8 +2,8 @@
 //!
 //! It drives the client [`Transport`] port from `a2a-rs` directly: `card`,
 //! `send`, `get`, `cancel`, and `stream`. By default it auto-negotiates a
-//! transport from the agent card (ConnectRPC preferred, JSON-RPC 2.0 as interop
-//! fallback); `--transport` forces a specific wire protocol.
+//! transport from the agent card (ConnectRPC preferred, then JSON-RPC 2.0, then
+//! gRPC); `--transport` forces a specific wire protocol.
 //!
 //! It doubles as a manual cross-SDK interop harness: point it at
 //! `a2a-rs/examples/jsonrpc_server.rs`, or point the official `a2aproject/a2acli`
@@ -77,6 +77,8 @@ enum TransportChoice {
     Connectrpc,
     /// Force the wire-compatible JSON-RPC 2.0 transport.
     Jsonrpc,
+    /// Force gRPC. The URL may be a bare `host:port`.
+    Grpc,
 }
 
 /// A task state as a person spells it, mapped to the wire's enum.
@@ -381,6 +383,14 @@ async fn build_transport(cli: &Cli, url: &str) -> anyhow::Result<Arc<dyn Transpo
                 None => JsonRpcClient::try_new(url.to_string()),
             }
             .context("building a JSON-RPC client")?;
+            if let Some(secs) = cli.timeout {
+                client = client.with_timeout(secs);
+            }
+            Box::new(client)
+        }
+        TransportChoice::Grpc => {
+            let mut client = HttpClient::grpc(url.to_string(), cli.auth.clone())
+                .context("building a gRPC client")?;
             if let Some(secs) = cli.timeout {
                 client = client.with_timeout(secs);
             }

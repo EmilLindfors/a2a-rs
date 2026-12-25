@@ -1,7 +1,7 @@
 //! HTTP client adapter for the A2A protocol using ConnectRPC
 
 use async_trait::async_trait;
-use connectrpc::client::CallOptions;
+use connectrpc::{Protocol, client::CallOptions};
 use futures::stream::Stream;
 use reqwest::{
     Client,
@@ -17,14 +17,16 @@ use crate::{
     adapter::transport::codec::{answered_task, list_tasks_request, stream_response_to_item},
     adapter::transport::version::VERSION_HEADER,
     domain::{
-        A2AError, AgentCard, ListTasksParams, ListTasksResult, Message, PROTOCOL_VERSION,
-        SendCompletion, Task, TaskPushNotificationConfig,
+        A2AError, AgentCard, ListTasksParams, ListTasksResult, Message,
+        PROTOCOL_BINDING_CONNECTRPC, PROTOCOL_BINDING_GRPC, PROTOCOL_VERSION, SendCompletion, Task,
+        TaskPushNotificationConfig,
         generated::{
             A2aServiceClient, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
             GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
             ListTaskPushNotificationConfigsRequest, SendMessageConfiguration, SendMessageRequest,
             SubscribeToTaskRequest,
         },
+        validation::is_loopback,
     },
     port::{StreamEvent, Transport},
 };
@@ -37,7 +39,7 @@ fn map_connect_err(err: connectrpc::ConnectError) -> A2AError {
     crate::adapter::transport::connect_wire::from_connect_error(err)
 }
 
-/// What every ConnectRPC client starts from, whatever carries its bytes.
+/// What every client starts from, whatever carries its bytes.
 ///
 /// A timeout set here would be the deadline of a whole stream too, and a
 /// subscription lasts as long as its task. See [`HttpClient::one_answer`].
@@ -45,7 +47,8 @@ fn connect_config(uri: http::Uri) -> connectrpc::client::ClientConfig {
     connectrpc::client::ClientConfig::new(uri).with_default_header(VERSION_HEADER, PROTOCOL_VERSION)
 }
 
-/// HTTP client for interacting with the A2A protocol via ConnectRPC
+/// HTTP client for interacting with the A2A protocol via ConnectRPC, or via
+/// gRPC when it is made with [`grpc`](HttpClient::grpc).
 ///
 /// Generic over the ConnectRPC transport so a caller that reaches the agent
 /// over something other than a socket — an iroh QUIC stream, say — can supply
@@ -90,15 +93,7 @@ impl HttpClient<connectrpc::client::HttpClient> {
     /// caller that checked with the former and built with `new` would panic on
     /// a URL it had just declared valid.
     pub fn try_new(base_url: String) -> Result<Self, A2AError> {
-        let (transport, config) = Self::transport_for(&base_url)?;
-        Ok(Self {
-            base_url,
-            client: crate::adapter::error::http_client()?,
-            connect_client: A2aServiceClient::new(transport, config),
-            auth_token: None,
-            tenant: String::new(),
-            timeout: 30,
-        })
+        Self::connect_rpc(base_url, None)
     }
 
     /// Create a new HTTP client with authentication.
@@ -113,48 +108,72 @@ impl HttpClient<connectrpc::client::HttpClient> {
     /// Create an authenticated HTTP client, reporting an unusable base URL
     /// rather than panicking. See [`try_new`](Self::try_new).
     pub fn try_with_auth(base_url: String, auth_token: String) -> Result<Self, A2AError> {
-        let (transport, config) = Self::transport_for(&base_url)?;
-        let config = config.with_default_header("authorization", format!("Bearer {}", auth_token));
-        Ok(Self {
-            base_url,
-            client: crate::adapter::error::http_client()?,
-            connect_client: A2aServiceClient::new(transport, config),
-            auth_token: Some(auth_token),
-            tenant: String::new(),
-            timeout: 30,
-        })
+        Self::connect_rpc(base_url, Some(auth_token))
     }
 
-    /// The ConnectRPC transport and base config for `base_url`, TLS-enabled for
-    /// `https`. Shared so the authenticated and anonymous constructors cannot
-    /// drift on which scheme gets a TLS stack.
-    fn transport_for(
-        base_url: &str,
-    ) -> Result<
-        (
-            connectrpc::client::HttpClient,
-            connectrpc::client::ClientConfig,
-        ),
-        A2AError,
-    > {
+    fn connect_rpc(base_url: String, auth_token: Option<String>) -> Result<Self, A2AError> {
         let uri = base_url
             .parse::<http::Uri>()
             .map_err(|e| A2AError::InvalidParams(format!("invalid base url {base_url}: {e}")))?;
-
-        let transport = if uri.scheme_str() == Some("https") {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let mut root_store = rustls::RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let tls_config = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-            connectrpc::client::HttpClient::with_tls(Arc::new(tls_config))
-        } else {
-            connectrpc::client::HttpClient::plaintext()
-        };
-
-        Ok((transport, connect_config(uri)))
+        let transport =
+            tls_transport(&uri).unwrap_or_else(connectrpc::client::HttpClient::plaintext);
+        Self::from_parts(transport, base_url, connect_config(uri), auth_token)
     }
+
+    /// Create a client that speaks gRPC, to an agent whose card has an interface
+    /// for `GRPC`.
+    ///
+    /// `target` is a URL, or the `host:port` that such an interface often gives
+    /// instead. Without a scheme it is taken for `https` unless the host is this
+    /// machine, so that no credential crosses a network in the clear by default.
+    /// Where the agent has no TLS, say `http://`.
+    ///
+    /// An agent card is not served over gRPC, so
+    /// [`get_agent_card`](Self::get_agent_card) finds one only where the agent
+    /// answers plain HTTP at the same address.
+    pub fn grpc(target: String, auth_token: Option<String>) -> Result<Self, A2AError> {
+        let uri = grpc_uri(&target)?;
+        // Without TLS there is no handshake to agree on HTTP/2 in, which gRPC
+        // cannot do without.
+        let transport = tls_transport(&uri)
+            .unwrap_or_else(connectrpc::client::HttpClient::plaintext_http2_only);
+        let base_url = uri.to_string();
+        let config = connect_config(uri).with_protocol(Protocol::Grpc);
+        Self::from_parts(transport, base_url, config, auth_token)
+    }
+}
+
+/// The transport for an `https` URL, and none for any other.
+fn tls_transport(uri: &http::Uri) -> Option<connectrpc::client::HttpClient> {
+    if uri.scheme_str() != Some("https") {
+        return None;
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls_config = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Some(connectrpc::client::HttpClient::with_tls(Arc::new(
+        tls_config,
+    )))
+}
+
+/// Where a gRPC agent is, which an agent card may say without a scheme.
+fn grpc_uri(target: &str) -> Result<http::Uri, A2AError> {
+    let invalid = |why: &dyn std::fmt::Display| {
+        A2AError::InvalidParams(format!("invalid gRPC target {target}: {why}"))
+    };
+    let uri = target.parse::<http::Uri>().map_err(|e| invalid(&e))?;
+    match uri.scheme_str() {
+        Some("http" | "https") => return Ok(uri),
+        Some(_) => return Err(invalid(&"neither http nor https")),
+        None => {}
+    }
+    let host = url::Host::parse(uri.host().unwrap_or_default()).map_err(|e| invalid(&e))?;
+    let scheme = if is_loopback(&host) { "http" } else { "https" };
+    let url = format!("{scheme}://{target}");
+    url.parse().map_err(|e| invalid(&e))
 }
 
 impl<T> HttpClient<T>
@@ -173,10 +192,19 @@ where
         auth_token: Option<String>,
     ) -> Result<Self, A2AError> {
         let base_url = base_uri.to_string();
-        let mut config = connect_config(base_uri);
-        if let Some(token) = &auth_token {
-            config = config.with_default_header("authorization", format!("Bearer {token}"));
-        }
+        Self::from_parts(transport, base_url, connect_config(base_uri), auth_token)
+    }
+
+    fn from_parts(
+        transport: T,
+        base_url: String,
+        config: connectrpc::client::ClientConfig,
+        auth_token: Option<String>,
+    ) -> Result<Self, A2AError> {
+        let config = match &auth_token {
+            Some(token) => config.with_default_header("authorization", format!("Bearer {token}")),
+            None => config,
+        };
         Ok(Self {
             base_url,
             client: crate::adapter::error::http_client()?,
@@ -309,7 +337,10 @@ where
     <T::ResponseBody as connectrpc::http_body::Body>::Error: std::fmt::Display,
 {
     fn protocol(&self) -> &str {
-        "CONNECTRPC"
+        match self.connect_client.config().protocol() {
+            Protocol::Grpc => PROTOCOL_BINDING_GRPC,
+            _ => PROTOCOL_BINDING_CONNECTRPC,
+        }
     }
 
     #[cfg_attr(
@@ -563,5 +594,38 @@ where
         });
 
         Ok(Box::pin(mapped))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An agent card may name a gRPC interface the way gRPC libraries take one,
+    /// and a token sent there has to stay private unless told otherwise.
+    #[test]
+    fn a_grpc_target_without_a_scheme_is_https_unless_it_is_this_machine() {
+        for (target, uri) in [
+            ("127.0.0.1:50051", "http://127.0.0.1:50051/"),
+            ("localhost:50051", "http://localhost:50051/"),
+            ("[::1]:50051", "http://[::1]:50051/"),
+            ("agent.example.com:443", "https://agent.example.com:443/"),
+            ("agent.example.com", "https://agent.example.com/"),
+            ("10.0.0.7:50051", "https://10.0.0.7:50051/"),
+            ("http://10.0.0.7:50051", "http://10.0.0.7:50051/"),
+            (
+                "https://example.com/a2a/grpc",
+                "https://example.com/a2a/grpc",
+            ),
+        ] {
+            assert_eq!(grpc_uri(target).unwrap().to_string(), uri, "{target}");
+        }
+        for target in ["", "/a2a", "grpc://example.com:443", "dns:///example.com"] {
+            let refused = grpc_uri(target);
+            assert!(
+                matches!(refused, Err(A2AError::InvalidParams(_))),
+                "{target}: {refused:?}"
+            );
+        }
     }
 }
