@@ -111,8 +111,9 @@ let handler = ResponderMessageHandler::new(
 let card = SimpleAgentInfo::new("shout".to_string(), "http://127.0.0.1:8080".to_string())
     .with_description("Repeats what you say, louder".to_string())
     .with_streaming();
-let processor = ConnectRpcAdapter::new(handler, storage.clone(), storage, card.clone())
-    .with_streaming_handler(streaming);
+let processor = ConnectRpcAdapter::new(handler, storage.clone(), storage.clone(), card.clone())
+    .with_streaming_handler(streaming)
+    .with_push_notifier(storage.push_notifier());
 
 HttpServer::new(processor, card, "127.0.0.1:8080".to_string())
     .start()

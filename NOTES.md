@@ -351,6 +351,34 @@ Three things that look like they could be simpler:
   backfill. The listing would not see it otherwise, and an older build could
   leave one by stopping between its two writes.
 
+**Webhooks are read from the database each time a task has news.** (2026-12-25)
+
+`SqlxTaskStorage` stored webhooks and called them from a copy in memory, which
+only the process that set one had. Loading the copy at startup would have fixed
+the restart and not the replica, and a copy that expires calls a webhook for a
+while after it was deleted, which the specification rules out. So there is no
+copy. It costs one read by primary key for every update of every task, next to
+the write that made the update.
+
+**A webhook named in a message is set before its task has any news.** (2026-12-25)
+
+The handler creates the task and announces its first update in one go. Setting
+the webhook afterwards misses that update, and beforehand there was no task for
+the foreign key to find. `TaskService` now creates the task when the store asks
+for one, and only then, so a webhook that is refused leaves no task behind. A
+handler may no longer read "a message that named no task" as "no task yet",
+which is why the port tells it to ask `exists`.
+
+**A webhook's id is its own within its task.** (2026-12-25)
+
+The key was the id alone, and clients choose it. It is `(task_id, id)` since
+migration 010. An extra column for the client's id would have let an older build
+on the same PostgreSQL database go on setting webhooks, since its upsert says
+`ON CONFLICT (id)`. That build would also have been shown an id the client does
+not know, and a webhook deleted through it would have stayed, without a word.
+Setting one fails there instead, and says so. SQLite's `INSERT OR REPLACE` names
+no key and works on either.
+
 **A database belongs to one agent.** (2026-08-16)
 
 The schema has no agent column and no tenant column — tasks are keyed by a

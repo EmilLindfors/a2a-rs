@@ -791,77 +791,52 @@ impl AsyncTaskQuery for InMemoryTaskStorage {
     }
 }
 
-// AsyncNotificationManager implementation.
-//
-// In-memory storage keeps a single config per task in the push-notification
-// registry, so the multi-config CRUD surface is expressed in those terms.
 #[async_trait]
 impl AsyncNotificationManager for InMemoryTaskStorage {
     async fn set_config(
         &self,
         config: &TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        #[cfg(feature = "tracing")]
-        tracing::info!(
-            task_id = %config.task_id,
-            url = %config.url,
-            "🚀 Registering push notification config for task"
-        );
-
-        // Register with the push notification registry
+        // Held until the webhook is set, or a sweep could take the task in
+        // between and leave the webhook behind.
+        let tasks = self.tasks.lock().await;
+        if !tasks.contains_key(&config.task_id) {
+            return Err(A2AError::TaskNotFound(config.task_id.clone()));
+        }
         self.push_notification_registry
             .register(&config.task_id, config.clone())
-            .await?;
-
-        #[cfg(feature = "tracing")]
-        tracing::info!(
-            task_id = %config.task_id,
-            "✅ Push notification config registered successfully"
-        );
-
-        Ok(config.clone())
+            .await
     }
 
     async fn get_config(
         &self,
         params: &crate::domain::GetTaskPushNotificationConfigParams,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        match self
-            .push_notification_registry
-            .get_config(&params.id)
+        let wanted = params.push_notification_config_id.as_deref();
+        self.push_notification_registry
+            .configs(&params.id)
             .await?
-        {
-            Some(config) => Ok(config),
-            None => Err(A2AError::PushNotificationNotSupported),
-        }
+            .into_iter()
+            .find(|config| wanted.is_none_or(|id| config.id == id))
+            .ok_or_else(|| params.not_found())
     }
 
     async fn list_configs(
         &self,
         params: &crate::domain::ListTaskPushNotificationConfigsParams,
     ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
-        // In-memory storage supports one config per task; return it as a
-        // single-item vec (or empty if none registered).
-        match self
-            .push_notification_registry
-            .get_config(&params.id)
-            .await?
-        {
-            Some(config) => Ok(vec![config]),
-            None => Ok(vec![]),
-        }
+        self.push_notification_registry.configs(&params.id).await
     }
 
     async fn delete_config(
         &self,
         params: &crate::domain::DeleteTaskPushNotificationConfigParams,
     ) -> Result<(), A2AError> {
-        // In-memory storage keeps a single config per task, so config_id is
-        // not used for lookup. Idempotent per the v1.0.0 spec.
-        self.push_notification_registry
-            .unregister(&params.id)
-            .await?;
-        Ok(())
+        let registry = &self.push_notification_registry;
+        match params.push_notification_config_id.as_str() {
+            "" => registry.unregister(&params.id).await,
+            id => registry.unregister_config(&params.id, id).await,
+        }
     }
 }
 

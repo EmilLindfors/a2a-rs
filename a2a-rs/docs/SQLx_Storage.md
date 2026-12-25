@@ -170,9 +170,13 @@ The SQLx storage automatically creates the following tables:
 - `message` (JSON) - Message associated with this history entry
 
 ### `push_notification_configs` table
-- `task_id` (TEXT, PRIMARY KEY) - References tasks.id
-- `webhook_url` (TEXT) - Push notification webhook URL
+- `task_id` (TEXT, PRIMARY KEY with `id`) - References tasks.id
+- `id` (TEXT, PRIMARY KEY with `task_id`) - The config's id, its own within its task
+- `url` (TEXT) - Push notification webhook URL
+- `token` (TEXT) - Token the client recognises the task by
+- `authentication` (JSON) - Scheme and credentials the webhook is called with
 - `created_at` (TIMESTAMP) - Configuration creation timestamp
+- `updated_at` (TIMESTAMP) - Last update timestamp
 
 ## Examples
 

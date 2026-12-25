@@ -1,17 +1,23 @@
-//! Push notification sender implementation
+//! Delivery of push notifications to the webhooks set for a task.
 
 // This module is already conditionally compiled with #[cfg(feature = "server")] in mod.rs
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 #[cfg(feature = "http-client")]
 use reqwest::{
     Client,
-    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue},
+    header::{AUTHORIZATION, HeaderMap, HeaderValue},
 };
 use tokio::sync::Mutex;
 
+#[cfg(feature = "http-client")]
+use crate::adapter::error::describe_transport_error;
+#[cfg(feature = "http-client")]
+use crate::domain::generated::StreamResponse;
 use crate::domain::{
     A2AError, TaskArtifactUpdateEvent, TaskPushNotificationConfig, TaskStatusUpdateEvent,
 };
@@ -33,6 +39,47 @@ pub trait PushNotificationSender: Send + Sync {
         config: &TaskPushNotificationConfig,
         event: &TaskArtifactUpdateEvent,
     ) -> Result<(), A2AError>;
+}
+
+/// How many webhooks of one task are called at a time. A client may set any
+/// number of them, and each is a request this server makes.
+const CALLS_AT_A_TIME: usize = 16;
+
+/// Make one call to each webhook in `configs`.
+///
+/// One that fails does not keep the rest from being called. The first failure
+/// is returned once they all have been.
+pub(crate) async fn call_each<'a, F>(
+    configs: &'a [TaskPushNotificationConfig],
+    call: impl Fn(&'a TaskPushNotificationConfig) -> F,
+) -> Result<(), A2AError>
+where
+    F: Future<Output = Result<(), A2AError>>,
+{
+    // A loop, because the compiler cannot prove the future of an iterator that
+    // maps with a closure is `Send` inside an `async_trait` method.
+    let mut calls = Vec::with_capacity(configs.len());
+    for config in configs {
+        let called = call(config);
+        calls.push(async move { called.await.map_err(|error| (config, error)) });
+    }
+    let mut calls = futures::stream::iter(calls).buffer_unordered(CALLS_AT_A_TIME);
+
+    let mut outcome = Ok(());
+    while let Some(called) = calls.next().await {
+        if let Err((_config, error)) = called {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                task_id = %_config.task_id,
+                config_id = %_config.id,
+                url = %_config.url,
+                error = %error,
+                "push notification not delivered"
+            );
+            outcome = outcome.and(Err(error));
+        }
+    }
+    outcome
 }
 
 /// HTTP-based push notification sender
@@ -98,45 +145,115 @@ impl HttpPushNotificationSender {
         self
     }
 
-    /// Get the headers for a request
-    fn get_headers(&self, config: &TaskPushNotificationConfig) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-
-        // Add token if provided
-        if !config.token.is_empty() {
-            headers.insert(
-                AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", config.token))
-                    .unwrap_or_else(|_| HeaderValue::from_static("Invalid token")),
-            );
-        }
-
-        // Add additional authentication headers if provided
-        if let Some(auth) = config.authentication.as_option() {
-            // Here we could add specific authentication headers based on the schemes
-            // For now we just add the credentials if provided
-            if !auth.credentials.is_empty() && !auth.scheme.is_empty() {
-                let scheme = &auth.scheme;
-
-                if scheme.to_lowercase() == "basic" {
-                    headers.insert(
-                        AUTHORIZATION,
-                        HeaderValue::from_str(&format!("Basic {}", auth.credentials))
-                            .unwrap_or_else(|_| HeaderValue::from_static("Invalid credentials")),
-                    );
-                } else if scheme.to_lowercase() == "bearer" {
-                    headers.insert(
-                        AUTHORIZATION,
-                        HeaderValue::from_str(&format!("Bearer {}", auth.credentials))
-                            .unwrap_or_else(|_| HeaderValue::from_static("Invalid credentials")),
-                    );
+    /// POST an update as the [`StreamResponse`] a stream of the task carries.
+    ///
+    /// A webhook that cannot be reached, or answers that something is wrong on
+    /// its side, is tried again. One that refuses the request is not.
+    async fn post(
+        &self,
+        config: &TaskPushNotificationConfig,
+        update: StreamResponse,
+    ) -> Result<(), A2AError> {
+        let headers = headers(config)?;
+        let mut retries = 0;
+        loop {
+            let answer = self
+                .client
+                .post(&config.url)
+                .headers(headers.clone())
+                .json(&update)
+                .timeout(std::time::Duration::from_secs(self.timeout))
+                .send()
+                .await;
+            let (failure, refused) = match answer {
+                Ok(answer) if answer.status().is_success() => {
+                    #[cfg(feature = "tracing")]
+                    tracing::debug!(url = %config.url, retries, "push notification delivered");
+                    return Ok(());
                 }
+                Ok(answer) => {
+                    let status = answer.status();
+                    let said = excerpt(answer).await;
+                    (
+                        format!("Push notification failed with status {status}: {said}"),
+                        status.is_client_error(),
+                    )
+                }
+                Err(e) => (
+                    format!(
+                        "Failed to send push notification: {}",
+                        describe_transport_error(&e)
+                    ),
+                    false,
+                ),
+            };
+            if refused || retries >= self.max_retries {
+                return Err(A2AError::Internal(failure));
             }
-        }
 
-        headers
+            let backoff = self.backoff_ms.saturating_mul(2u64.saturating_pow(retries));
+            #[cfg(feature = "tracing")]
+            tracing::debug!(url = %config.url, retries, backoff, failure, "will retry push notification");
+            tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+            retries += 1;
+        }
     }
+}
+
+/// The headers that tell a webhook who is calling.
+///
+/// `authentication` is what the client asks the agent to authenticate with, and
+/// `token` is the client's own, to recognise the task by. The token also goes
+/// out as a bearer token when nothing else claims that header, which is the
+/// only place receivers written for earlier versions look.
+#[cfg(feature = "http-client")]
+fn headers(config: &TaskPushNotificationConfig) -> Result<HeaderMap, A2AError> {
+    let secret = |field: &str, value: &str| match HeaderValue::from_str(value) {
+        Ok(mut value) => {
+            value.set_sensitive(true);
+            Ok(value)
+        }
+        Err(_) => Err(A2AError::ValidationError {
+            field: field.to_string(),
+            message: "cannot be sent in an HTTP header".to_string(),
+        }),
+    };
+
+    let mut headers = HeaderMap::new();
+    if !config.token.is_empty() {
+        headers.insert("x-a2a-notification-token", secret("token", &config.token)?);
+        let bearer = format!("Bearer {}", config.token);
+        headers.insert(AUTHORIZATION, secret("token", &bearer)?);
+    }
+    if let Some(auth) = config.authentication.as_option()
+        && !auth.scheme.is_empty()
+        && !auth.credentials.is_empty()
+    {
+        // Scheme names are case-insensitive, and not every receiver knows it.
+        let scheme = match auth.scheme.to_ascii_lowercase().as_str() {
+            "basic" => "Basic",
+            "bearer" => "Bearer",
+            _ => &auth.scheme,
+        };
+        let credentials = format!("{scheme} {}", auth.credentials);
+        headers.insert(AUTHORIZATION, secret("authentication", &credentials)?);
+    }
+    Ok(headers)
+}
+
+/// The start of what a webhook said when it did not accept an update. It is for
+/// the log, and how much a webhook sends is not ours to decide.
+#[cfg(feature = "http-client")]
+async fn excerpt(mut answer: reqwest::Response) -> String {
+    const ENOUGH: usize = 1024;
+    let mut said = Vec::new();
+    while said.len() < ENOUGH
+        && let Ok(Some(chunk)) = answer.chunk().await
+    {
+        said.extend_from_slice(&chunk);
+    }
+    said.truncate(ENOUGH);
+    String::from_utf8_lossy(&said).into_owned()
 }
 
 #[cfg(feature = "http-client")]
@@ -147,106 +264,7 @@ impl PushNotificationSender for HttpPushNotificationSender {
         config: &TaskPushNotificationConfig,
         event: &TaskStatusUpdateEvent,
     ) -> Result<(), A2AError> {
-        let mut last_error = None;
-
-        #[cfg(feature = "tracing")]
-        tracing::debug!(
-            task_id = %event.task_id,
-            url = %config.url,
-            "Preparing to send HTTP push notification"
-        );
-
-        // Try with retries
-        for attempt in 0..=self.max_retries {
-            // If this is a retry, wait with exponential backoff
-            if attempt > 0 {
-                let backoff = self.backoff_ms * (1 << (attempt - 1));
-                #[cfg(feature = "tracing")]
-                tracing::debug!(
-                    task_id = %event.task_id,
-                    attempt = attempt,
-                    backoff_ms = backoff,
-                    "Retrying push notification after backoff"
-                );
-                tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
-            }
-
-            // Send the notification
-            #[cfg(feature = "tracing")]
-            tracing::debug!(
-                task_id = %event.task_id,
-                attempt = attempt,
-                url = %config.url,
-                "Sending HTTP POST request for push notification"
-            );
-
-            match self
-                .client
-                .post(&config.url)
-                .headers(self.get_headers(config))
-                .json(event)
-                .timeout(std::time::Duration::from_secs(self.timeout))
-                .send()
-                .await
-            {
-                Ok(response) => {
-                    let status = response.status();
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!(
-                        task_id = %event.task_id,
-                        status = %status,
-                        "Received response from push notification endpoint"
-                    );
-
-                    // Check if the request was successful
-                    if status.is_success() {
-                        #[cfg(feature = "tracing")]
-                        tracing::info!(
-                            task_id = %event.task_id,
-                            status = %status,
-                            "Push notification HTTP request succeeded"
-                        );
-                        return Ok(());
-                    } else {
-                        let body = response.text().await.unwrap_or_default();
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!(
-                            task_id = %event.task_id,
-                            status = %status,
-                            body = %body,
-                            "Push notification HTTP request failed"
-                        );
-                        last_error = Some(A2AError::Internal(format!(
-                            "Push notification failed with status {}: {}",
-                            status, body
-                        )));
-
-                        // Don't retry on client errors (4xx)
-                        if status.is_client_error() {
-                            break;
-                        }
-                    }
-                }
-                Err(e) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
-                        task_id = %event.task_id,
-                        error = %e,
-                        "Failed to send HTTP request for push notification"
-                    );
-                    // Store the error but continue retrying
-                    last_error = Some(A2AError::Internal(format!(
-                        "Failed to send push notification: {}",
-                        e
-                    )));
-                }
-            }
-        }
-
-        // Return the last error if we had one
-        Err(last_error.unwrap_or_else(|| {
-            A2AError::Internal("Unknown error sending push notification".to_string())
-        }))
+        self.post(config, event.clone().into()).await
     }
 
     async fn send_artifact_update(
@@ -254,58 +272,7 @@ impl PushNotificationSender for HttpPushNotificationSender {
         config: &TaskPushNotificationConfig,
         event: &TaskArtifactUpdateEvent,
     ) -> Result<(), A2AError> {
-        let mut last_error = None;
-
-        // Try with retries
-        for attempt in 0..=self.max_retries {
-            // If this is a retry, wait with exponential backoff
-            if attempt > 0 {
-                let backoff = self.backoff_ms * (1 << (attempt - 1));
-                tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
-            }
-
-            // Send the notification
-            match self
-                .client
-                .post(&config.url)
-                .headers(self.get_headers(config))
-                .json(event)
-                .timeout(std::time::Duration::from_secs(self.timeout))
-                .send()
-                .await
-            {
-                Ok(response) => {
-                    // Check if the request was successful
-                    if response.status().is_success() {
-                        return Ok(());
-                    } else {
-                        let status = response.status();
-                        let body = response.text().await.unwrap_or_default();
-                        last_error = Some(A2AError::Internal(format!(
-                            "Push notification failed with status {}: {}",
-                            status, body
-                        )));
-
-                        // Don't retry on client errors (4xx)
-                        if status.is_client_error() {
-                            break;
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Store the error but continue retrying
-                    last_error = Some(A2AError::Internal(format!(
-                        "Failed to send push notification: {}",
-                        e
-                    )));
-                }
-            }
-        }
-
-        // Return the last error if we had one
-        Err(last_error.unwrap_or_else(|| {
-            A2AError::Internal("Unknown error sending push notification".to_string())
-        }))
+        self.post(config, event.clone().into()).await
     }
 }
 
@@ -334,12 +301,13 @@ impl PushNotificationSender for NoopPushNotificationSender {
     }
 }
 
-/// In-memory push notification sender registry
+/// The webhooks an in-memory store holds, and the sender that calls them.
 pub struct PushNotificationRegistry {
     /// Sender for push notifications
     sender: Arc<dyn PushNotificationSender>,
-    /// Registry of task IDs to push notification configs
-    registry: Arc<Mutex<std::collections::HashMap<String, TaskPushNotificationConfig>>>,
+    /// Task id, then config id. The configs of a task are kept in the order of
+    /// their ids, which is the order SQL storage lists them in.
+    registry: Arc<Mutex<HashMap<String, BTreeMap<String, TaskPushNotificationConfig>>>>,
 }
 
 impl PushNotificationRegistry {
@@ -352,109 +320,96 @@ impl PushNotificationRegistry {
     pub fn from_shared(sender: Arc<dyn PushNotificationSender>) -> Self {
         Self {
             sender,
-            registry: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            registry: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Register a push notification configuration for a task
+    /// Add a webhook to a task, or replace the one with the same id.
+    ///
+    /// Returned as it was stored, with an id if it had none.
     pub async fn register(
         &self,
         task_id: &str,
-        config: TaskPushNotificationConfig,
-    ) -> Result<(), A2AError> {
+        mut config: TaskPushNotificationConfig,
+    ) -> Result<TaskPushNotificationConfig, A2AError> {
+        if config.id.is_empty() {
+            config.id = uuid::Uuid::new_v4().to_string();
+        }
         let mut registry = self.registry.lock().await;
-        registry.insert(task_id.to_string(), config);
-        Ok(())
+        registry
+            .entry(task_id.to_string())
+            .or_default()
+            .insert(config.id.clone(), config.clone());
+        Ok(config)
     }
 
-    /// Unregister a push notification configuration for a task
+    /// Remove every webhook of a task.
     pub async fn unregister(&self, task_id: &str) -> Result<(), A2AError> {
         let mut registry = self.registry.lock().await;
         registry.remove(task_id);
         Ok(())
     }
 
-    /// Get the push notification configuration for a task
+    /// Remove one webhook of a task, if it has it.
+    pub async fn unregister_config(&self, task_id: &str, config_id: &str) -> Result<(), A2AError> {
+        let mut registry = self.registry.lock().await;
+        if let Some(configs) = registry.get_mut(task_id) {
+            configs.remove(config_id);
+            if configs.is_empty() {
+                registry.remove(task_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Get the push notification configuration for a task: the first, if it has
+    /// several.
     pub async fn get_config(
         &self,
         task_id: &str,
     ) -> Result<Option<TaskPushNotificationConfig>, A2AError> {
-        let registry = self.registry.lock().await;
-        Ok(registry.get(task_id).cloned())
+        Ok(self.configs(task_id).await?.into_iter().next())
     }
 
-    /// Send a status update notification for a task
+    /// Every webhook of a task, in the order of their ids.
+    pub async fn configs(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
+        let registry = self.registry.lock().await;
+        let configs = registry.get(task_id);
+        Ok(configs.map_or_else(Vec::new, |configs| configs.values().cloned().collect()))
+    }
+
+    /// Send a status update to every webhook of a task
     pub async fn send_status_update(
         &self,
         task_id: &str,
         event: &TaskStatusUpdateEvent,
     ) -> Result<(), A2AError> {
-        let config = {
-            let registry = self.registry.lock().await;
-            registry.get(task_id).cloned()
-        };
-
-        if let Some(config) = config {
-            #[cfg(feature = "tracing")]
-            tracing::info!(
-                task_id = %task_id,
-                url = %config.url,
-                state = ?event.status.state,
-                "📤 Sending push notification for status update"
-            );
-
-            match self.sender.send_status_update(&config, event).await {
-                Ok(()) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::info!(
-                        task_id = %task_id,
-                        "✅ Push notification sent successfully"
-                    );
-                    Ok(())
-                }
-                Err(e) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::error!(
-                        task_id = %task_id,
-                        error = %e,
-                        "❌ Failed to send push notification"
-                    );
-                    Err(e)
-                }
-            }
-        } else {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(
-                task_id = %task_id,
-                "⚠️  No push notification config registered for task"
-            );
-            // No push notification configured for this task
-            Ok(())
-        }
+        let configs = self.configs(task_id).await?;
+        call_each(&configs, |config| {
+            self.sender.send_status_update(config, event)
+        })
+        .await
     }
 
-    /// Send an artifact update notification for a task
+    /// Send an artifact update to every webhook of a task
     pub async fn send_artifact_update(
         &self,
         task_id: &str,
         event: &TaskArtifactUpdateEvent,
     ) -> Result<(), A2AError> {
-        let registry = self.registry.lock().await;
-
-        if let Some(config) = registry.get(task_id) {
-            self.sender.send_artifact_update(config, event).await?;
-            Ok(())
-        } else {
-            // No push notification configured for this task
-            Ok(())
-        }
+        let configs = self.configs(task_id).await?;
+        call_each(&configs, |config| {
+            self.sender.send_artifact_update(config, event)
+        })
+        .await
     }
 }
 
-/// The registry is the in-house [`AsyncPushNotifier`] adapter: it looks up the
-/// per-task config it holds and dispatches through its pluggable
-/// [`PushNotificationSender`] backend. The two trait methods are exactly the
-/// existing inherent `send_*` methods.
+/// The registry is the in-memory store's [`AsyncPushNotifier`]. The two trait
+/// methods are exactly the inherent `send_*` methods.
 #[async_trait]
 impl AsyncPushNotifier for PushNotificationRegistry {
     async fn notify_status(

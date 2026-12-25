@@ -12,6 +12,13 @@ use crate::{
 pub trait AsyncMessageHandler: Send + Sync {
     /// Process a message for a specific task.
     ///
+    /// The handler creates the task if [`exists`] says there is none. That is
+    /// not the same as asking whether this is the first message: a message that
+    /// names a webhook for the task it starts has the task created before it
+    /// gets here, for the webhook to be set on.
+    ///
+    /// [`exists`]: crate::port::AsyncTaskLifecycle::exists
+    ///
     /// `ctx` is what the transport knows about the request — the context id the
     /// caller supplied and the principal it authenticated. A handler that keeps
     /// per-caller state reads [`RequestContext::caller`]; one that does not can

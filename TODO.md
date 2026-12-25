@@ -279,6 +279,14 @@ Real work, unscheduled. Each reshapes a surface and warrants its own pass.
         travels from the transport to the message handler, and a `tenant` field
         on it costs no new parameter. The task, notification and storage ports
         still take none.
+- [ ] **A webhook that does not answer holds up the task.** Delivery is awaited
+      where an update is announced, so every update waits for the slowest of
+      the task's webhooks: 7 s for one that refuses the connection, 127 s for
+      one that never answers (30 s four times, and the waits between them).
+      Delivering in the background would free the task and lose what is not yet
+      delivered when the process stops; a table of what is still to send would
+      keep it. Done when a webhook that never answers does not delay a task, and
+      what a restart does to an update nobody has received is decided.
 - [ ] **AP2 expansion (`a2a-ap2`).** Full support for the AP2 primitives
       (Payment Request, Receipt); bridge AP2 with native LLM tool calling so a
       model can request and verify payments; tests and error handling for the

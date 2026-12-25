@@ -58,8 +58,9 @@ async fn serve(address: &str) -> Result<(), Box<dyn std::error::Error + Send + S
     let card = SimpleAgentInfo::new("shout".to_string(), format!("http://{address}"))
         .with_description("Repeats what you say, louder".to_string())
         .with_streaming();
-    let processor = ConnectRpcAdapter::new(handler, storage.clone(), storage, card.clone())
-        .with_streaming_handler(streaming);
+    let processor = ConnectRpcAdapter::new(handler, storage.clone(), storage.clone(), card.clone())
+        .with_streaming_handler(streaming)
+        .with_push_notifier(storage.push_notifier());
 
     HttpServer::new(processor, card, address.to_string())
         .start()

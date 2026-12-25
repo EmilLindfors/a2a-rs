@@ -18,10 +18,21 @@
 #[path = "common/postgres.rs"]
 mod database;
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use a2a_rs::domain::{A2AError, ListTasksParams, ListTasksResult, Message, Task, TaskState};
-use a2a_rs::port::{AsyncTaskArtifacts, AsyncTaskLifecycle, AsyncTaskQuery, AsyncTaskVersioning};
+use a2a_rs::PushNotificationSender;
+use a2a_rs::domain::{
+    A2AError, DeleteTaskPushNotificationConfigParams, GetTaskPushNotificationConfigParams,
+    ListTaskPushNotificationConfigsParams, ListTasksParams, ListTasksResult, Message, Task,
+    TaskArtifactUpdateEvent, TaskPushNotificationConfig, TaskState, TaskStatus,
+    TaskStatusUpdateEvent,
+};
+use a2a_rs::port::{
+    AsyncNotificationManager, AsyncPushNotifier, AsyncTaskArtifacts, AsyncTaskLifecycle,
+    AsyncTaskQuery, AsyncTaskVersioning,
+};
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 
 fn tid(s: &str) -> a2a_rs::domain::TaskId {
@@ -533,7 +544,7 @@ where
         ..Default::default()
     };
     let refused = [
-        // Offsets, which is what a token was before 0.13.
+        // Offsets, which is what a token used to be.
         page_token("0"),
         page_token("50"),
         page_token("500"),
@@ -613,6 +624,309 @@ where
     assert_eq!(full.tasks[0].artifacts.len(), 1, "[{label}]");
 }
 
+/// What each webhook was sent, by its URL. There is one map for the whole run,
+/// so a case names its webhooks after itself and the store it is given.
+static SENT: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+
+fn sent_to(url: &str) -> Vec<String> {
+    SENT.lock().unwrap().get(url).cloned().unwrap_or_default()
+}
+
+/// Records what it is asked to send, and fails for a webhook called `down`.
+struct Recorder;
+
+impl Recorder {
+    fn record(config: &TaskPushNotificationConfig, what: String) -> Result<(), A2AError> {
+        if config.url.ends_with("/down") {
+            return Err(A2AError::Internal("the webhook is down".to_string()));
+        }
+        let mut sent = SENT.lock().unwrap();
+        sent.entry(config.url.clone()).or_default().push(what);
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl PushNotificationSender for Recorder {
+    async fn send_status_update(
+        &self,
+        config: &TaskPushNotificationConfig,
+        event: &TaskStatusUpdateEvent,
+    ) -> Result<(), A2AError> {
+        Self::record(
+            config,
+            format!("{}: {:?}", event.task_id, event.status.state),
+        )
+    }
+
+    async fn send_artifact_update(
+        &self,
+        config: &TaskPushNotificationConfig,
+        event: &TaskArtifactUpdateEvent,
+    ) -> Result<(), A2AError> {
+        let artifact = &event.artifact.artifact_id;
+        Self::record(config, format!("{}: {artifact}", event.task_id))
+    }
+}
+
+/// Both stores hand out what delivers to the webhooks they hold, each through a
+/// method of its own.
+trait Notifies {
+    fn notifier(&self) -> Arc<dyn AsyncPushNotifier>;
+}
+
+impl Notifies for a2a_rs::InMemoryTaskStorage {
+    fn notifier(&self) -> Arc<dyn AsyncPushNotifier> {
+        self.push_notifier()
+    }
+}
+
+#[cfg(feature = "sqlx-storage")]
+impl Notifies for a2a_rs::adapter::storage::SqlxTaskStorage {
+    fn notifier(&self) -> Arc<dyn AsyncPushNotifier> {
+        self.push_notifier()
+    }
+}
+
+fn webhook(task: &str, id: &str, url: &str) -> TaskPushNotificationConfig {
+    TaskPushNotificationConfig {
+        task_id: task.to_string(),
+        id: id.to_string(),
+        url: url.to_string(),
+        ..Default::default()
+    }
+}
+
+fn get_webhook(task: &str, id: Option<&str>) -> GetTaskPushNotificationConfigParams {
+    GetTaskPushNotificationConfigParams {
+        id: task.to_string(),
+        push_notification_config_id: id.map(str::to_string),
+        metadata: None,
+    }
+}
+
+fn delete_webhook(task: &str, id: &str) -> DeleteTaskPushNotificationConfigParams {
+    DeleteTaskPushNotificationConfigParams {
+        id: task.to_string(),
+        push_notification_config_id: id.to_string(),
+        metadata: None,
+    }
+}
+
+async fn webhooks_of(storage: &impl AsyncNotificationManager, task: &str) -> Vec<(String, String)> {
+    let params = ListTaskPushNotificationConfigsParams {
+        id: task.to_string(),
+        metadata: None,
+    };
+    let configs = storage.list_configs(&params).await.unwrap();
+    configs
+        .into_iter()
+        .map(|config| {
+            assert_eq!(config.task_id, task);
+            (config.id, config.url)
+        })
+        .collect()
+}
+
+fn status_event(task: &str, state: TaskState) -> TaskStatusUpdateEvent {
+    TaskStatusUpdateEvent {
+        task_id: task.to_string(),
+        context_id: "ctx-webhooks".to_string(),
+        kind: "status-update".to_string(),
+        status: TaskStatus::new(state, None),
+        metadata: None,
+    }
+}
+
+fn artifact_event(task: &str, artifact: &str) -> TaskArtifactUpdateEvent {
+    TaskArtifactUpdateEvent {
+        task_id: task.to_string(),
+        context_id: "ctx-webhooks".to_string(),
+        kind: "artifact-update".to_string(),
+        artifact: said(artifact, "body"),
+        append: None,
+        last_chunk: None,
+        metadata: None,
+    }
+}
+
+/// Every webhook set for a task is sent every update of it, until it is
+/// deleted. One that cannot be reached does not keep the others from hearing.
+///
+/// Both stores delivered to the last webhook set and to no other. The SQL store
+/// went on delivering to one that had been deleted.
+async fn every_webhook_of_a_task_is_told<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncNotificationManager + Notifies,
+{
+    let url = |name: &str| format!("https://{label}.example/told/{name}");
+    for task in ["told", "untold"] {
+        storage.create(&tid(task), &cid("ctx-told")).await.unwrap();
+    }
+    for (task, name) in [
+        ("told", "a"),
+        ("told", "down"),
+        ("told", "z"),
+        ("untold", "other"),
+    ] {
+        storage
+            .set_config(&webhook(task, name, &url(name)))
+            .await
+            .unwrap();
+    }
+
+    let notifier = storage.notifier();
+    let failed = notifier
+        .notify_status("told", &status_event("told", TaskState::Working))
+        .await;
+    assert!(failed.is_err(), "[{label}] one of them could not be told");
+    let failed = notifier
+        .notify_artifact("told", &artifact_event("told", "report"))
+        .await;
+    assert!(failed.is_err(), "[{label}] one of them could not be told");
+
+    storage
+        .delete_config(&delete_webhook("told", "a"))
+        .await
+        .unwrap();
+    storage
+        .delete_config(&delete_webhook("told", "down"))
+        .await
+        .unwrap();
+    notifier
+        .notify_status("told", &status_event("told", TaskState::Completed))
+        .await
+        .unwrap();
+
+    let before = [
+        "told: TASK_STATE_WORKING".to_string(),
+        "told: report".to_string(),
+    ];
+    assert_eq!(sent_to(&url("a")), before, "[{label}] deleted since");
+    assert_eq!(
+        sent_to(&url("z")),
+        [&before[..], &["told: TASK_STATE_COMPLETED".to_string()]].concat(),
+        "[{label}]"
+    );
+    assert!(
+        sent_to(&url("other")).is_empty(),
+        "[{label}] another task's"
+    );
+
+    storage
+        .delete_config(&delete_webhook("told", ""))
+        .await
+        .unwrap();
+    assert!(webhooks_of(storage, "told").await.is_empty(), "[{label}]");
+}
+
+/// A webhook's id is its own within its task. Two clients that both call theirs
+/// `main` do not meet: in SQL storage the second one set took the row of the
+/// first, which was never called again.
+async fn a_webhook_is_named_within_its_task<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncNotificationManager,
+{
+    let url = |name: &str| format!("https://{label}.example/named/{name}");
+    for task in ["named-1", "named-2"] {
+        storage.create(&tid(task), &cid("ctx-named")).await.unwrap();
+        storage
+            .set_config(&webhook(task, "main", &url(task)))
+            .await
+            .unwrap();
+    }
+    for task in ["named-1", "named-2"] {
+        let expected = ("main".to_string(), url(task));
+        assert_eq!(webhooks_of(storage, task).await, [expected], "[{label}]");
+        let read = storage
+            .get_config(&get_webhook(task, Some("main")))
+            .await
+            .unwrap();
+        assert_eq!((read.id, read.url), ("main".to_string(), url(task)));
+    }
+
+    // Set again, it is replaced. Deleted, it is gone from its own task only.
+    storage
+        .set_config(&webhook("named-1", "main", &url("moved")))
+        .await
+        .unwrap();
+    let moved = ("main".to_string(), url("moved"));
+    assert_eq!(webhooks_of(storage, "named-1").await, [moved], "[{label}]");
+    storage
+        .delete_config(&delete_webhook("named-1", "main"))
+        .await
+        .unwrap();
+    assert!(webhooks_of(storage, "named-1").await.is_empty());
+    assert_eq!(webhooks_of(storage, "named-2").await.len(), 1, "[{label}]");
+}
+
+/// A webhook set without an id is given one, and it is the id to ask for and
+/// delete it by.
+async fn a_webhook_without_an_id_is_given_one<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncNotificationManager,
+{
+    let url = |name: &str| format!("https://{label}.example/unnamed/{name}");
+    storage
+        .create(&tid("unnamed"), &cid("ctx-unnamed"))
+        .await
+        .unwrap();
+    let first = storage
+        .set_config(&webhook("unnamed", "", &url("first")))
+        .await
+        .unwrap();
+    let second = storage
+        .set_config(&webhook("unnamed", "", &url("second")))
+        .await
+        .unwrap();
+    assert!(!first.id.is_empty(), "[{label}]");
+    assert_ne!(first.id, second.id, "[{label}]");
+    assert_eq!(webhooks_of(storage, "unnamed").await.len(), 2, "[{label}]");
+
+    let read = storage
+        .get_config(&get_webhook("unnamed", Some(&first.id)))
+        .await
+        .unwrap();
+    assert_eq!(read, first, "[{label}]");
+    storage
+        .delete_config(&delete_webhook("unnamed", &first.id))
+        .await
+        .unwrap();
+    let left = [(second.id, second.url)];
+    assert_eq!(webhooks_of(storage, "unnamed").await, left, "[{label}]");
+}
+
+/// A webhook is set for a task that exists, and one that is not there is not
+/// found. SQL storage reported the first as a failed foreign key, the in-memory
+/// store the second as an agent that does not do push notifications at all.
+async fn a_webhook_that_is_not_there_is_not_found<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncNotificationManager,
+{
+    let url = format!("https://{label}.example/absent");
+    let refused = storage.set_config(&webhook("nobody", "main", &url)).await;
+    assert!(
+        matches!(refused, Err(A2AError::TaskNotFound(_))),
+        "[{label}] {refused:?}"
+    );
+
+    storage
+        .create(&tid("bare"), &cid("ctx-absent"))
+        .await
+        .unwrap();
+    for id in [None, Some("main")] {
+        let missing = storage.get_config(&get_webhook("bare", id)).await;
+        assert!(
+            matches!(missing, Err(A2AError::TaskNotFound(_))),
+            "[{label}] {missing:?}"
+        );
+    }
+    storage
+        .delete_config(&delete_webhook("bare", "main"))
+        .await
+        .expect("deleting what is not there is not an error");
+}
+
 /// Every case, against one backend, each with a store of its own. A backend
 /// added later gets one call here and inherits the lot.
 ///
@@ -637,6 +951,10 @@ macro_rules! parity_suite {
                 a_time_filter_includes_its_own_time,
                 a_listing_refuses_what_it_cannot_read,
                 a_listing_is_brief_unless_asked,
+                every_webhook_of_a_task_is_told,
+                a_webhook_is_named_within_its_task,
+                a_webhook_without_an_id_is_given_one,
+                a_webhook_that_is_not_there_is_not_found,
             );
         }
     };
@@ -653,7 +971,7 @@ macro_rules! parity_suite {
 }
 
 async fn in_memory(_case: &str) -> Option<a2a_rs::InMemoryTaskStorage> {
-    Some(a2a_rs::InMemoryTaskStorage::new())
+    Some(a2a_rs::InMemoryTaskStorage::with_push_sender(Recorder))
 }
 
 parity_suite!(in_memory_store, in_memory);
@@ -661,7 +979,9 @@ parity_suite!(in_memory_store, in_memory);
 #[cfg(feature = "sqlx-storage")]
 async fn sqlite(_case: &str) -> Option<a2a_rs::adapter::storage::SqlxTaskStorage> {
     Some(
-        a2a_rs::adapter::storage::SqlxTaskStorage::new("sqlite::memory:")
+        a2a_rs::adapter::storage::SqlxTaskStorage::builder("sqlite::memory:")
+            .push_sender(Recorder)
+            .connect()
             .await
             .unwrap(),
     )
@@ -678,6 +998,7 @@ async fn postgres(case: &str) -> Option<a2a_rs::adapter::storage::SqlxTaskStorag
     Some(
         a2a_rs::adapter::storage::SqlxTaskStorage::builder(url)
             .max_connections(4)
+            .push_sender(Recorder)
             .connect()
             .await
             .unwrap(),
@@ -686,3 +1007,119 @@ async fn postgres(case: &str) -> Option<a2a_rs::adapter::storage::SqlxTaskStorag
 
 #[cfg(feature = "postgres")]
 parity_suite!(postgres_store, postgres);
+
+/// The webhooks a build from before migration 010 stored, whose id was the
+/// whole key, are kept and called. After it another task can have one of the
+/// same name.
+///
+/// Called by any store on the database, whichever set the webhook, and by none
+/// once any of them deleted it. Each used to call only those it had been given
+/// itself, so a restarted agent called nobody.
+#[cfg(feature = "sqlx-storage")]
+async fn webhooks_belong_to_the_database(url: &str, label: &str, old_table: &'static str) {
+    let open = async || {
+        a2a_rs::adapter::storage::SqlxTaskStorage::builder(url)
+            .max_connections(4)
+            .push_sender(Recorder)
+            .connect()
+            .await
+            .unwrap()
+    };
+    let hook = |name: &str| format!("https://{label}.example/kept/{name}");
+
+    let first = open().await;
+    for task in ["old", "new"] {
+        first.create(&tid(task), &cid("ctx-kept")).await.unwrap();
+    }
+    let raw = sqlx::AnyPool::connect(url).await.unwrap();
+    for statement in ["DROP TABLE push_notification_configs", old_table] {
+        sqlx::raw_sql(statement).execute(&raw).await.unwrap();
+    }
+    // The placeholder is the one thing the two dialects spell apart, and both
+    // read this one.
+    sqlx::query(
+        "INSERT INTO push_notification_configs (id, task_id, url, token, authentication) \
+         VALUES ('main', 'old', $1, 'mine', '{\"scheme\":\"Bearer\",\"credentials\":\"c\"}')",
+    )
+    .bind(hook("old"))
+    .execute(&raw)
+    .await
+    .unwrap();
+
+    // Opened twice, since the migrations run each time.
+    open().await;
+    let second = open().await;
+    let kept = first
+        .get_config(&get_webhook("old", Some("main")))
+        .await
+        .unwrap();
+    assert_eq!((kept.url, kept.token), (hook("old"), "mine".to_string()));
+    let authentication = kept.authentication.as_option().unwrap();
+    assert_eq!(authentication.scheme, "Bearer", "[{label}]");
+    assert_eq!(authentication.credentials, "c", "[{label}]");
+
+    first
+        .set_config(&webhook("new", "main", &hook("new")))
+        .await
+        .unwrap();
+    for state in [TaskState::Working, TaskState::Completed] {
+        for task in ["old", "new"] {
+            let event = status_event(task, state);
+            second.notifier().notify_status(task, &event).await.unwrap();
+        }
+        first
+            .delete_config(&delete_webhook("new", "main"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        sent_to(&hook("old")),
+        ["old: TASK_STATE_WORKING", "old: TASK_STATE_COMPLETED"],
+        "[{label}]"
+    );
+    assert_eq!(
+        sent_to(&hook("new")),
+        ["new: TASK_STATE_WORKING"],
+        "[{label}] deleted since"
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn webhooks_belong_to_the_sqlite_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}?mode=rwc", dir.path().join("a2a.db").display());
+    let old_table = include_str!("../migrations/sqlite/002_v030_push_configs.sql");
+    webhooks_belong_to_the_database(&url, "sqlite", old_table).await;
+
+    // The statement an older build sets a webhook with, as one does while both
+    // run or after going back to it.
+    let raw = sqlx::AnyPool::connect(&url).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT OR REPLACE INTO push_notification_configs (id, task_id, url) \
+         VALUES ('main', 'old', 'https://moved.example'), ('main', 'new', 'https://new.example')",
+    )
+    .execute(&raw)
+    .await
+    .unwrap();
+    let storage = a2a_rs::adapter::storage::SqlxTaskStorage::new(&url)
+        .await
+        .unwrap();
+    for (task, url) in [
+        ("old", "https://moved.example"),
+        ("new", "https://new.example"),
+    ] {
+        let expected = ("main".to_string(), url.to_string());
+        assert_eq!(webhooks_of(&storage, task).await, [expected]);
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn webhooks_belong_to_the_postgres_database() {
+    let Some(url) = database::fresh_database("a2a_webhooks").await else {
+        return;
+    };
+    let old_table = include_str!("../migrations/postgres/002_v030_push_configs.sql");
+    webhooks_belong_to_the_database(&url, "postgres", old_table).await;
+}

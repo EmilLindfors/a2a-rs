@@ -151,24 +151,6 @@ impl Dialect {
         }
     }
 
-    /// Write a push notification config, replacing one already stored under the
-    /// same id.
-    pub(super) fn upsert_push_config(self) -> &'static str {
-        match self {
-            Self::Sqlite => {
-                "INSERT OR REPLACE INTO push_notification_configs \
-                 (id, task_id, url, token, authentication) VALUES (?, ?, ?, ?, ?)"
-            }
-            Self::Postgres => {
-                "INSERT INTO push_notification_configs \
-                 (id, task_id, url, token, authentication) VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (id) DO UPDATE SET \
-                 task_id = EXCLUDED.task_id, url = EXCLUDED.url, token = EXCLUDED.token, \
-                 authentication = EXCLUDED.authentication"
-            }
-        }
-    }
-
     /// Open a transaction that reads what it is about to write.
     ///
     /// SQLite's plain `BEGIN` takes the write lock at the first write. Two
@@ -499,6 +481,40 @@ impl Dialect {
                 "SELECT 1 AS found FROM information_schema.columns \
                  WHERE table_name = 'push_notification_configs' AND column_name = 'webhook_url'"
             }
+        }
+    }
+
+    /// Is a push config still found by its id alone?
+    pub(super) fn push_config_key_probe(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "SELECT 1 AS found FROM pragma_table_info('push_notification_configs') \
+                 WHERE name = 'task_id' AND pk = 0"
+            }
+            Self::Postgres => {
+                "SELECT 1 AS found FROM pg_index WHERE indisprimary AND indnatts = 1 \
+                 AND indrelid = 'push_notification_configs'::regclass"
+            }
+        }
+    }
+
+    /// The migration for a database that [`push_config_key_probe`] finds. Not
+    /// one of [`migrations`](Self::migrations): SQLite can only change a primary
+    /// key by copying the table, which is not something to do at every startup.
+    ///
+    /// [`push_config_key_probe`]: Self::push_config_key_probe
+    pub(super) fn push_config_key(self) -> Migration {
+        Migration {
+            name: "010_push_config_key",
+            sql: match self {
+                Self::Sqlite => {
+                    include_str!("../../../migrations/sqlite/010_push_config_key.sql")
+                }
+                Self::Postgres => {
+                    include_str!("../../../migrations/postgres/010_push_config_key.sql")
+                }
+            },
+            tolerates_existing_column: false,
         }
     }
 

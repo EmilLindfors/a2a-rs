@@ -22,9 +22,7 @@ use std::{
 };
 
 #[cfg(feature = "sqlx-storage")]
-use crate::adapter::business::push_notification::{
-    PushNotificationRegistry, PushNotificationSender,
-};
+use crate::adapter::business::push_notification::{PushNotificationSender, call_each};
 
 #[cfg(feature = "sqlx-storage")]
 #[cfg(feature = "http-client")]
@@ -37,8 +35,9 @@ use crate::adapter::business::push_notification::NoopPushNotificationSender;
 use crate::domain::{
     A2AError, Access, Artifact, Caller, ContextClaim, ContextId, ContextState, Conversation,
     Digest, ListTasksParams, ListTasksResult, Message, ReadRefresh, Remembered, RetentionPolicy,
-    Seq, SequencedMessage, StateKey, StateScope, Swept, Task, TaskId, TaskPushNotificationConfig,
-    TaskState, TaskStateExt, TaskStatus, VersionedTask,
+    Seq, SequencedMessage, StateKey, StateScope, Swept, Task, TaskArtifactUpdateEvent, TaskId,
+    TaskPushNotificationConfig, TaskState, TaskStateExt, TaskStatus, TaskStatusUpdateEvent,
+    VersionedTask,
 };
 #[cfg(feature = "sqlx-storage")]
 use crate::port::{
@@ -65,8 +64,8 @@ pub struct SqlxTaskStorage {
     /// Which SQL the queries are rendered in. Fixed at connect time from the
     /// same URL the pool was opened with.
     dialect: Dialect,
-    /// Push notification registry (config store + delivery backend)
-    push_notification_registry: Arc<PushNotificationRegistry>,
+    /// What calls the webhooks stored here. See [`StoredWebhooks`].
+    push_sender: Arc<dyn PushNotificationSender>,
     /// How many events per task the stream log keeps; `None` keeps all of them.
     event_log_capacity: Option<u64>,
     /// Whether a read of a principal's `user:` bag counts as keeping it alive.
@@ -393,21 +392,18 @@ impl SqlxStorageBuilder {
         let (pool, dialect) = SqlxTaskStorage::connect(&self.url, &self.pool).await?;
         SqlxTaskStorage::run_additional_migrations(&pool, &self.additional_migrations).await?;
 
-        let push_registry = match self.push_sender {
-            Some(sender) => PushNotificationRegistry::from_shared(sender),
-            None => {
-                #[cfg(feature = "http-client")]
-                let sender = HttpPushNotificationSender::try_new()?;
-                #[cfg(not(feature = "http-client"))]
-                let sender = NoopPushNotificationSender::default();
-                PushNotificationRegistry::new(sender)
-            }
+        let push_sender = match self.push_sender {
+            Some(sender) => sender,
+            #[cfg(feature = "http-client")]
+            None => Arc::new(HttpPushNotificationSender::try_new()?),
+            #[cfg(not(feature = "http-client"))]
+            None => Arc::new(NoopPushNotificationSender),
         };
 
         Ok(SqlxTaskStorage {
             pool,
             dialect,
-            push_notification_registry: Arc::new(push_registry),
+            push_sender,
             event_log_capacity: self.event_log_capacity,
             read_refresh: self.read_refresh,
             claim_cache: self
@@ -682,6 +678,7 @@ impl SqlxTaskStorage {
         // creates the one that replaces it.
         Self::drop_legacy_push_configs(pool.clone(), dialect).await?;
         Self::run_migration(pool.clone(), push_configs).await?;
+        Self::key_push_configs_by_task(pool.clone(), dialect).await?;
         for migration in rest {
             Self::run_migration(pool.clone(), migration).await?;
         }
@@ -808,6 +805,21 @@ impl SqlxTaskStorage {
         Ok(())
     }
 
+    /// Make a push config's id its own within its task, on a database where it
+    /// still has to be unique across all of them.
+    async fn key_push_configs_by_task(pool: AnyPool, dialect: Dialect) -> Result<(), A2AError> {
+        let by_id = sqlx::query(dialect.push_config_key_probe())
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| {
+                A2AError::DatabaseError(format!("Failed to inspect the push config key: {e}"))
+            })?;
+        match by_id {
+            Some(_) => Self::run_migration(pool, dialect.push_config_key()).await,
+            None => Ok(()),
+        }
+    }
+
     /// Run additional migrations provided by the application
     async fn run_additional_migrations(
         pool: &AnyPool,
@@ -886,6 +898,60 @@ impl SqlxTaskStorage {
             .try_get("version")
             .map_err(|e| A2AError::DatabaseError(format!("Failed to get version: {}", e)))?;
         Ok(VersionedTask::new(Self::row_to_task(row)?, version as u64))
+    }
+
+    /// The push configs of a task in the order of their ids, or the one that is
+    /// asked for.
+    async fn push_configs(
+        &self,
+        task_id: &str,
+        id: Option<&str>,
+    ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
+        let failed =
+            |e: sqlx::Error| A2AError::DatabaseError(format!("Failed to read push configs: {e}"));
+
+        let all = self.sql(
+            "SELECT id, url, token, authentication FROM push_notification_configs \
+             WHERE task_id = ? ORDER BY id",
+        );
+        let one = self.sql(
+            "SELECT id, url, token, authentication FROM push_notification_configs \
+             WHERE task_id = ? AND id = ?",
+        );
+        let rows = match id {
+            None => sqlx::query(all).bind(task_id),
+            Some(id) => sqlx::query(one).bind(task_id).bind(id),
+        }
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+
+        let mut configs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get("id").map_err(failed)?;
+            let token: Option<String> = row.try_get("token").map_err(failed)?;
+            let authentication: Option<String> = row.try_get("authentication").map_err(failed)?;
+            // Without its credentials the webhook would refuse every call, and
+            // nothing would say why.
+            let authentication = authentication
+                .map(|json| serde_json::from_str(&json))
+                .transpose()
+                .map_err(|e| {
+                    A2AError::DatabaseError(format!(
+                        "Failed to parse the authentication of push config {id} of task \
+                         {task_id}: {e}"
+                    ))
+                })?;
+            configs.push(TaskPushNotificationConfig {
+                id,
+                task_id: task_id.to_string(),
+                url: row.try_get("url").map_err(failed)?,
+                token: token.unwrap_or_default(),
+                authentication: ::buffa::MessageField::from(authentication),
+                ..Default::default()
+            });
+        }
+        Ok(configs)
     }
 
     /// A task as its own row holds it, which is without its artifacts and its
@@ -1239,14 +1305,14 @@ impl SqlxTaskStorage {
         Ok(())
     }
 
-    /// Hand out this store's push-notification registry as an
-    /// [`AsyncPushNotifier`].
+    /// What delivers task updates to the webhooks in this store, for wiring in
+    /// at the composition edge.
     ///
-    /// The returned notifier shares the same config registry the store writes to
-    /// via [`AsyncNotificationManager::set_config`], so a config registered on
-    /// the store is immediately visible to the notifier at the composition edge.
+    /// The webhooks are read from the database for every update. It makes no
+    /// difference which process set one, or whether that process is still
+    /// running, and one that is deleted is not called again.
     pub fn push_notifier(&self) -> Arc<dyn AsyncPushNotifier> {
-        self.push_notification_registry.clone()
+        Arc::new(StoredWebhooks(self.clone()))
     }
 
     /// The connection cap the pool was opened with — what
@@ -1659,116 +1725,26 @@ impl AsyncNotificationManager for SqlxTaskStorage {
     async fn get_config(
         &self,
         params: &crate::domain::GetTaskPushNotificationConfigParams,
-    ) -> Result<crate::domain::TaskPushNotificationConfig, A2AError> {
-        // When a specific config id is supplied, filter by it; otherwise fall
-        // back to the task's config (single-config-per-task convenience, matching
-        // the in-memory adapter and the v1.0.0 single-config helpers).
-        // Note: push_notification_config_id filtering requires migration 002 to be applied.
-        let by_id = self.sql(
-            "SELECT id, task_id, url, token, authentication FROM push_notification_configs \
-             WHERE task_id = ? AND id = ?",
-        );
-        let by_task = self.sql(
-            "SELECT id, task_id, url, token, authentication FROM push_notification_configs \
-             WHERE task_id = ? ORDER BY id LIMIT 1",
-        );
-        let row = match params.push_notification_config_id.as_ref() {
-            Some(config_id) => sqlx::query(by_id).bind(&params.id).bind(config_id),
-            None => sqlx::query(by_task).bind(&params.id),
-        }
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| A2AError::DatabaseError(format!("Failed to get push config: {}", e)))?;
-
-        if let Some(row) = row {
-            let id: String = row
-                .try_get("id")
-                .map_err(|e| A2AError::DatabaseError(format!("Failed to get config id: {}", e)))?;
-            let url: String = row
-                .try_get("url")
-                .map_err(|e| A2AError::DatabaseError(format!("Failed to get url: {}", e)))?;
-            let token: Option<String> = row.try_get("token").ok();
-            let auth_json: Option<String> = row.try_get("authentication").ok();
-
-            let auth_info = if let Some(auth_str) = auth_json {
-                serde_json::from_str(&auth_str).ok()
-            } else {
-                None
-            };
-
-            Ok(crate::domain::TaskPushNotificationConfig {
-                task_id: params.id.clone(),
-                id,
-                url,
-                token: token.unwrap_or_default(),
-                authentication: auth_info.into(),
-                tenant: "".to_string(),
-                ..Default::default()
-            })
-        } else {
-            Err(A2AError::TaskNotFound(format!(
-                "Push notification config not found for task {}{}",
-                params.id,
-                params
-                    .push_notification_config_id
-                    .as_ref()
-                    .map(|id| format!(" with id {}", id))
-                    .unwrap_or_default()
-            )))
-        }
+    ) -> Result<TaskPushNotificationConfig, A2AError> {
+        self.push_configs(&params.id, params.push_notification_config_id.as_deref())
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| params.not_found())
     }
 
     async fn list_configs(
         &self,
         params: &crate::domain::ListTaskPushNotificationConfigsParams,
-    ) -> Result<Vec<crate::domain::TaskPushNotificationConfig>, A2AError> {
-        // Query all configs for the task
-        let sql = self.sql(
-            "SELECT id, task_id, url, token, authentication FROM push_notification_configs \
-             WHERE task_id = ?",
-        );
-        let rows = sqlx::query(sql)
-            .bind(&params.id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to list push configs: {}", e)))?;
-
-        let configs: Vec<crate::domain::TaskPushNotificationConfig> = rows
-            .iter()
-            .filter_map(|row| {
-                let id: String = row.try_get("id").ok()?;
-                let url: String = row.try_get("url").ok()?;
-                let token: Option<String> = row.try_get("token").ok().flatten();
-                let auth_json: Option<String> = row.try_get("authentication").ok().flatten();
-
-                let auth_info = if let Some(auth_str) = auth_json {
-                    serde_json::from_str(&auth_str).ok()
-                } else {
-                    None
-                };
-
-                Some(crate::domain::TaskPushNotificationConfig {
-                    task_id: params.id.clone(),
-                    id,
-                    url,
-                    token: token.unwrap_or_default(),
-                    authentication: auth_info.into(),
-                    tenant: "".to_string(),
-                    ..Default::default()
-                })
-            })
-            .collect();
-
-        Ok(configs)
+    ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
+        self.push_configs(&params.id, None).await
     }
 
     async fn delete_config(
         &self,
         params: &crate::domain::DeleteTaskPushNotificationConfigParams,
     ) -> Result<(), A2AError> {
-        // Delete the specific config when an id is supplied; otherwise delete all
-        // configs for the task (single-config-per-task convenience, matching the
-        // in-memory adapter).
+        // Without an id, every config of the task goes.
         let all_for_task = self.sql("DELETE FROM push_notification_configs WHERE task_id = ?");
         let one = self.sql("DELETE FROM push_notification_configs WHERE task_id = ? AND id = ?");
         let query = if params.push_notification_config_id.is_empty() {
@@ -1791,41 +1767,71 @@ impl AsyncNotificationManager for SqlxTaskStorage {
         &self,
         config: &TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        // Generate ID if not provided
-        let config_id = if config.id.is_empty() {
-            uuid::Uuid::new_v4().to_string()
-        } else {
-            config.id.clone()
-        };
-
-        // Serialize authentication if present
-        let auth_json = config
+        let mut config = config.clone();
+        if config.id.is_empty() {
+            config.id = uuid::Uuid::new_v4().to_string();
+        }
+        let authentication = config
             .authentication
             .as_option()
-            .map(|auth| serde_json::to_string(auth).unwrap_or_default());
+            .map(serde_json::to_string)
+            .transpose()?;
 
-        // Store in database (using new schema with id, token, authentication)
-        sqlx::query(self.dialect.upsert_push_config())
-            .bind(&config_id)
+        let upsert = self.sql(
+            "INSERT INTO push_notification_configs (id, task_id, url, token, authentication) \
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT (task_id, id) DO UPDATE SET \
+             url = excluded.url, token = excluded.token, authentication = excluded.authentication",
+        );
+        sqlx::query(upsert)
+            .bind(&config.id)
             .bind(&config.task_id)
             .bind(&config.url)
             .bind(&config.token)
-            .bind(auth_json)
+            .bind(authentication)
             .execute(&self.pool)
             .await
-            .map_err(|e| {
-                A2AError::DatabaseError(format!("Failed to set push notification config: {}", e))
+            .map_err(|e| match e.as_database_error() {
+                Some(refusal) if refusal.is_foreign_key_violation() => {
+                    A2AError::TaskNotFound(config.task_id.clone())
+                }
+                _ => A2AError::DatabaseError(format!("Failed to set push config: {e}")),
             })?;
+        Ok(config)
+    }
+}
 
-        // Register with the push notification registry
-        self.push_notification_registry
-            .register(&config.task_id, config.clone())
-            .await?;
+/// Delivers to the webhooks a [`SqlxTaskStorage`] holds.
+///
+/// Kept apart from the store, which is persistence only, and handed out by
+/// [`push_notifier`](SqlxTaskStorage::push_notifier).
+#[cfg(feature = "sqlx-storage")]
+struct StoredWebhooks(SqlxTaskStorage);
 
-        // Return config with ID set
-        let mut result_config = config.clone();
-        result_config.id = config_id;
-        Ok(result_config)
+#[cfg(feature = "sqlx-storage")]
+#[async_trait]
+impl AsyncPushNotifier for StoredWebhooks {
+    async fn notify_status(
+        &self,
+        task_id: &str,
+        event: &TaskStatusUpdateEvent,
+    ) -> Result<(), A2AError> {
+        let configs = self.0.push_configs(task_id, None).await?;
+        call_each(&configs, |config| {
+            self.0.push_sender.send_status_update(config, event)
+        })
+        .await
+    }
+
+    async fn notify_artifact(
+        &self,
+        task_id: &str,
+        event: &TaskArtifactUpdateEvent,
+    ) -> Result<(), A2AError> {
+        let configs = self.0.push_configs(task_id, None).await?;
+        call_each(&configs, |config| {
+            self.0.push_sender.send_artifact_update(config, event)
+        })
+        .await
     }
 }
 
@@ -1835,7 +1841,7 @@ impl Clone for SqlxTaskStorage {
         Self {
             pool: self.pool.clone(),
             dialect: self.dialect,
-            push_notification_registry: self.push_notification_registry.clone(),
+            push_sender: self.push_sender.clone(),
             event_log_capacity: self.event_log_capacity,
             read_refresh: self.read_refresh,
             claim_cache: self.claim_cache.clone(),

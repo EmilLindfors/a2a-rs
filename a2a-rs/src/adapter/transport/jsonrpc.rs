@@ -160,7 +160,11 @@ impl JsonRpcAdapter {
         }
     }
 
-    /// Inject a real push notifier (required for webhook delivery).
+    /// Inject what delivers to webhooks, usually the store's `push_notifier()`.
+    ///
+    /// The message handler has one of its own for the updates it makes. This one
+    /// is for what the adapter does itself, which is cancel a task: without it a
+    /// webhook does not hear of that.
     pub fn with_push_notifier(
         self,
         push_notifier: impl crate::port::AsyncPushNotifier + 'static,

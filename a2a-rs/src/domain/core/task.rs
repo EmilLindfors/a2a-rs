@@ -282,6 +282,20 @@ pub struct GetTaskPushNotificationConfigParams {
     pub metadata: Option<Map<String, Value>>,
 }
 
+#[cfg(feature = "server")]
+impl GetTaskPushNotificationConfigParams {
+    /// The answer when a task has no such config. `TaskNotFound` is what the
+    /// protocol specifies for it, there being no error of its own.
+    pub(crate) fn not_found(&self) -> A2AError {
+        let id = self.push_notification_config_id.as_deref();
+        A2AError::TaskNotFound(format!(
+            "Push notification config not found for task {}{}",
+            self.id,
+            id.map(|id| format!(" with id {id}")).unwrap_or_default()
+        ))
+    }
+}
+
 /// Parameters for listing all push notification configs for a task.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListTaskPushNotificationConfigsParams {

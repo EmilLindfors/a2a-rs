@@ -26,9 +26,7 @@ use crate::{
             GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
             ListTaskPushNotificationConfigsRequest, ListTaskPushNotificationConfigsResponse,
             ListTasksRequest, ListTasksResponse, SendMessageRequest, SendMessageResponse,
-            StreamResponse, SubscribeToTaskRequest,
-            TaskArtifactUpdateEvent as GenTaskArtifactUpdateEvent, TaskState,
-            TaskStatusUpdateEvent as GenTaskStatusUpdateEvent, send_message_response,
+            StreamResponse, SubscribeToTaskRequest, TaskState, send_message_response,
             stream_response,
         },
     },
@@ -131,7 +129,11 @@ impl ConnectRpcAdapter {
         }
     }
 
-    /// Builder-style method to inject a custom push notifier.
+    /// Inject what delivers to webhooks, usually the store's `push_notifier()`.
+    ///
+    /// The message handler has one of its own for the updates it makes. This one
+    /// is for what the adapter does itself, which is cancel a task: without it a
+    /// webhook does not hear of that.
     pub fn with_push_notifier(
         self,
         push_notifier: impl crate::port::AsyncPushNotifier + 'static,
@@ -161,63 +163,14 @@ fn map_err(e: A2AError) -> ::connectrpc::ConnectError {
     super::connect_wire::to_connect_error(&e)
 }
 
-/// Helper to map domain metadata to protobuf Struct
-fn map_metadata(
-    opt: Option<serde_json::Map<String, serde_json::Value>>,
-) -> ::buffa::MessageField<::buffa_types::google::protobuf::Struct> {
-    if let Some(map) = opt {
-        let val = serde_json::Value::Object(map);
-        if let Ok(struc) = serde_json::from_value::<::buffa_types::google::protobuf::Struct>(val) {
-            return ::buffa::MessageField::some(struc);
-        }
-    }
-    ::buffa::MessageField::none()
-}
-
-fn map_status_update(
-    evt: crate::domain::events::TaskStatusUpdateEvent,
-) -> GenTaskStatusUpdateEvent {
-    GenTaskStatusUpdateEvent {
-        task_id: evt.task_id,
-        context_id: evt.context_id,
-        status: ::buffa::MessageField::some(evt.status),
-        metadata: map_metadata(evt.metadata),
-        ..Default::default()
-    }
-}
-
-fn map_artifact_update(
-    evt: crate::domain::events::TaskArtifactUpdateEvent,
-) -> GenTaskArtifactUpdateEvent {
-    GenTaskArtifactUpdateEvent {
-        task_id: evt.task_id,
-        context_id: evt.context_id,
-        artifact: ::buffa::MessageField::some(evt.artifact),
-        append: evt.append.unwrap_or(false),
-        last_chunk: evt.last_chunk.unwrap_or(false),
-        metadata: map_metadata(evt.metadata),
-        ..Default::default()
-    }
-}
-
 /// Map a domain [`UpdateEvent`] onto its wire [`StreamResponse`].
 ///
 /// Shared with the JSON-RPC adapter so both transports map streaming updates
 /// through one path.
 pub(super) fn map_update_event(evt: UpdateEvent) -> StreamResponse {
     match evt {
-        UpdateEvent::StatusUpdate(event) => StreamResponse {
-            payload: Some(stream_response::Payload::StatusUpdate(Box::new(
-                map_status_update(event),
-            ))),
-            ..Default::default()
-        },
-        UpdateEvent::ArtifactUpdate(event) => StreamResponse {
-            payload: Some(stream_response::Payload::ArtifactUpdate(Box::new(
-                map_artifact_update(event),
-            ))),
-            ..Default::default()
-        },
+        UpdateEvent::StatusUpdate(event) => event.into(),
+        UpdateEvent::ArtifactUpdate(event) => event.into(),
     }
 }
 

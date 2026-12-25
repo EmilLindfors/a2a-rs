@@ -33,10 +33,12 @@ fn validate_push_notification_url(config: &TaskPushNotificationConfig) -> Result
                     });
                 }
             } else if scheme != "https" {
-                let is_localhost = parsed_url
-                    .host_str()
-                    .map(|h| h == "localhost" || h == "127.0.0.1" || h == "::1")
-                    .unwrap_or(false);
+                let is_localhost = match parsed_url.host() {
+                    Some(url::Host::Domain(name)) => name == "localhost",
+                    Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                    Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                    None => false,
+                };
 
                 if scheme != "http" || !is_localhost {
                     return Err(A2AError::ValidationError {
@@ -69,18 +71,23 @@ fn validate_push_notification_url(config: &TaskPushNotificationConfig) -> Result
 pub trait AsyncNotificationManager: Send + Sync {
     /// Create or replace a push-notification config, returning it with any
     /// server-assigned ID populated.
+    ///
+    /// An id is a config's own within its task: two tasks may each have one
+    /// called the same. A task the store does not have is
+    /// [`A2AError::TaskNotFound`].
     async fn set_config(
         &self,
         config: &TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError>;
 
-    /// Get a push-notification config for a task.
+    /// Get a push-notification config for a task. One that is not there is
+    /// [`A2AError::TaskNotFound`], which is what the protocol specifies for it.
     async fn get_config(
         &self,
         params: &GetTaskPushNotificationConfigParams,
     ) -> Result<TaskPushNotificationConfig, A2AError>;
 
-    /// List all push-notification configs for a task.
+    /// List all push-notification configs for a task, in the order of their ids.
     async fn list_configs(
         &self,
         params: &ListTaskPushNotificationConfigsParams,
@@ -122,7 +129,7 @@ pub trait AsyncNotificationManagerExt: AsyncNotificationManager {
 
 impl<T: AsyncNotificationManager + ?Sized> AsyncNotificationManagerExt for T {}
 
-/// Out-of-band delivery of task updates to a task's configured push endpoint.
+/// Out-of-band delivery of task updates to a task's configured push endpoints.
 ///
 /// This is the **delivery** half of push notifications, deliberately separate
 /// from the config-CRUD capability ([`AsyncNotificationManager`]) and from the
@@ -138,17 +145,19 @@ impl<T: AsyncNotificationManager + ?Sized> AsyncNotificationManagerExt for T {}
 /// mutation that triggered it.
 #[async_trait]
 pub trait AsyncPushNotifier: Send + Sync {
-    /// Deliver a status update to the task's configured push endpoint, if any.
+    /// Deliver a status update to every push endpoint configured for the task.
     ///
     /// A task with no registered config is not an error — implementations
-    /// return `Ok(())`.
+    /// return `Ok(())`. One endpoint failing is, and does not keep the update
+    /// from the others.
     async fn notify_status(
         &self,
         task_id: &str,
         event: &TaskStatusUpdateEvent,
     ) -> Result<(), A2AError>;
 
-    /// Deliver an artifact update to the task's configured push endpoint, if any.
+    /// Deliver an artifact update to every push endpoint configured for the
+    /// task.
     async fn notify_artifact(
         &self,
         task_id: &str,
@@ -224,8 +233,21 @@ mod tests {
     }
 
     #[test]
+    fn http_reaches_this_machine_under_every_name_it_has() {
+        for url in [
+            "http://localhost:8080/wake",
+            "http://127.0.0.1:8080/wake",
+            "http://[::1]:8080/wake",
+        ] {
+            validate_push_notification_url(&config(url)).expect(url);
+        }
+    }
+
+    #[test]
     fn http_outside_localhost_and_other_schemes_are_refused() {
         assert!(validate_push_notification_url(&config("http://example.com/wake")).is_err());
+        assert!(validate_push_notification_url(&config("http://localhost.example.com/")).is_err());
+        assert!(validate_push_notification_url(&config("http://[2001:db8::1]/wake")).is_err());
         assert!(validate_push_notification_url(&config("ftp://127.0.0.1/wake")).is_err());
         assert!(validate_push_notification_url(&config("iroh:///wake")).is_err());
     }

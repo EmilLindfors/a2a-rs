@@ -294,6 +294,28 @@ impl TaskService {
         Ok((task_id, context_id, message))
     }
 
+    /// Set the push config a message brought for its task.
+    ///
+    /// It has to be in place before the handler runs, or the first updates
+    /// reach nobody, and a store takes one only for a task it holds. The handler
+    /// is what creates a task, so for a new one that is done here instead. It is
+    /// done only once the store has asked for it: a config that is refused, or a
+    /// server that does no push notifications, leaves no task behind.
+    async fn set_push_config_for(
+        &self,
+        id: &TaskId,
+        context_id: &ContextId,
+        mut config: TaskPushNotificationConfig,
+    ) -> Result<(), A2AError> {
+        config.task_id = id.to_string();
+        let mut set = self.notification_manager.set_validated(&config).await;
+        if let Err(A2AError::TaskNotFound(_)) = set {
+            self.task_lifecycle.create(id, context_id).await?;
+            set = self.notification_manager.set_validated(&config).await;
+        }
+        set.map(drop)
+    }
+
     /// Process a message for a task, optionally configuring push notifications
     /// and limiting the returned history.
     ///
@@ -322,10 +344,8 @@ impl TaskService {
         let ctx = ctx.clone().with_context(context_id.as_str());
         let task_id = id.as_str();
 
-        if let Some(mut push_config) = opts.push_config {
-            push_config.task_id = task_id.to_string();
-            self.notification_manager
-                .set_validated(&push_config)
+        if let Some(push_config) = opts.push_config {
+            self.set_push_config_for(&id, &context_id, push_config)
                 .await?;
         }
 
@@ -419,10 +439,8 @@ impl TaskService {
         let ctx = ctx.clone().with_context(context_id.as_str());
         let task_id = id.as_str();
 
-        if let Some(mut push_config) = push_config {
-            push_config.task_id = task_id.to_string();
-            self.notification_manager
-                .set_validated(&push_config)
+        if let Some(push_config) = push_config {
+            self.set_push_config_for(&id, &context_id, push_config)
                 .await?;
         }
 
@@ -556,7 +574,11 @@ impl TaskService {
         &self,
         params: &ListTaskPushNotificationConfigsParams,
     ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
-        self.notification_manager.list_configs(params).await
+        let configs = self.notification_manager.list_configs(params).await?;
+        if configs.is_empty() {
+            self.require_task(&params.id).await?;
+        }
+        Ok(configs)
     }
 
     /// Delete a push-notification config.
@@ -564,7 +586,17 @@ impl TaskService {
         &self,
         params: &DeleteTaskPushNotificationConfigParams,
     ) -> Result<(), A2AError> {
-        self.notification_manager.delete_config(params).await
+        self.notification_manager.delete_config(params).await?;
+        self.require_task(&params.id).await
+    }
+
+    /// Tell a task without webhooks from one that is not there, which a store
+    /// asked only for the webhooks answers the same way.
+    async fn require_task(&self, id: &str) -> Result<(), A2AError> {
+        match self.task_lifecycle.exists(&id.parse()?).await? {
+            true => Ok(()),
+            false => Err(A2AError::TaskNotFound(id.to_string())),
+        }
     }
 
     /// Fetch the authenticated extended agent card.
