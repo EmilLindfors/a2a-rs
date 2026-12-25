@@ -336,9 +336,9 @@ impl<L: AsyncEventLog + Clone + 'static> AsyncStreamingHandler for StreamingFano
         let task = self.channel(task_id);
         let mut channel = task.channel.lock().await;
         let receiver = channel.subscribe();
-        let replay = match from_event_id {
-            Some(from) => self.log.replay(task_id, from).await?,
-            None => Default::default(),
+        let missed = match from_event_id {
+            Some(from) => Some(self.log.replay(task_id, from).await?),
+            None => None,
         };
         drop(channel);
         let reader = Reader {
@@ -351,17 +351,18 @@ impl<L: AsyncEventLog + Clone + 'static> AsyncStreamingHandler for StreamingFano
         // updates older than the task snapshot the service sends first, which for
         // an appending artifact means duplicated content. Stream live instead and
         // let the snapshot be the client's state.
-        let replay = if replay.complete {
-            replay.events
-        } else {
-            #[cfg(feature = "tracing")]
-            tracing::warn!(
-                task_id = %task_id,
-                from_event_id = ?from_event_id,
-                dropped = replay.events.len(),
-                "event log no longer covers the requested resume point; streaming live from the task snapshot"
-            );
-            Vec::new()
+        let replay = match missed {
+            Some(missed) if !missed.complete => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    task_id = %task_id,
+                    from_event_id = ?from_event_id,
+                    dropped = missed.events.len(),
+                    "event log no longer covers the requested resume point; streaming live from the task snapshot"
+                );
+                Vec::new()
+            }
+            missed => missed.unwrap_or_default().events,
         };
 
         let live = futures::stream::unfold(reader, |mut reader| async move {
