@@ -545,6 +545,26 @@ Headers only. An API key in a query parameter is a credential in every access
 log and referrer, and the middleware does not read one; `with_extractors` is
 the escape hatch for an embedder who has decided otherwise.
 
+Amended 2026-12-25: a key is read from where the scheme says it is, a cookie and
+the query included. `with_extractors` was in a private module, so nobody could
+use the hatch, and `ApiKeyAuthenticator::cookie` and `::query` put a card up that
+says where the key goes over a server that did not look there. That is the
+failure this note is about. Whoever calls `query` has decided, and its
+documentation says what a key in a URL costs. The query is read for a scheme that
+says `query` and for no other, because `OAuth2Extractor` finds an `access_token`
+there. An HTTP scheme is read by its name, so an embedder's authenticator for
+Basic can be reached, and `none`, which `NoopAuthenticator` declares, asks for
+nothing.
+
+**The log says why a caller was refused, the answer what to present.** (2026-12-25)
+
+A 401 is the same for a wrong token and for an authorization server that is down.
+The client can do nothing with the difference, and is told only which scheme to
+use, in `WWW-Authenticate`. The operator can, and the middleware used to drop what
+the authenticator said, so nobody could tell the two apart. It is a warning in the
+log now. The authenticators' errors name no credential, and
+`auth_refusal_log_test` holds them to that.
+
 **Two authenticators for one OIDC provider, because the credential differs.**
 (2026-08-17)
 

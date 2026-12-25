@@ -374,6 +374,11 @@ they were written with. Released sections below are untouched.
 
 - **The in-memory store keeps the whole conversation (`a2a-rs`)**: a message set with `update_status_checked`, and the one a cancellation leaves, were on the task and missing from `AsyncConversationStore::load`. A versioned update did not count as a use of its context either, so a sweep could delete one that was in use. SQL storage did both.
 
+- **A credential is read from where the agent card says it is (`a2a-rs`)**: the server looked for an API key in headers only, and for every HTTP scheme it looked for a bearer token. `ApiKeyAuthenticator::cookie` and `ApiKeyAuthenticator::query` refused every request, and so did an authenticator of your own for HTTP Basic. `NoopAuthenticator`, which allows everyone, refused a request without a bearer token.
+  - A key in a URL ends up in access logs, as the documentation of `query` says now. An OAuth2 token in a URL is still not read.
+
+- **A 401 says what to present, and the log says why (`a2a-rs`)**: it carries `WWW-Authenticate`, which HTTP requires, with `error="invalid_token"` for a bearer token that was refused. What the authenticator said was dropped, so an authorization server that was down looked like a wrong token to the operator too. It is logged as a warning.
+
 - **An OpenID Connect provider need not sign with RS256 (`a2a-rs`)**: `OpenIdConnectAuthenticator` accepts the algorithms the provider's metadata lists. It accepted RS256 alone, whatever the provider signed with.
   - The provider's keys are fetched once after a rotation, however many callers come with a new token at the same time. A provider that is down is asked once a minute, and not for every token signed with an unknown key.
   - A provider or an authorization server that does not answer is given up on after ten seconds. A request waited for it for good.
