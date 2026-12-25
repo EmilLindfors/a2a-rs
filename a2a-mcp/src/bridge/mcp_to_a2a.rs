@@ -805,6 +805,15 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
         }
     }
 
+    /// Whether a message asks something of the MCP server, or answers what the
+    /// server asked on its task, rather than being the inner handler's.
+    fn is_for_server(&self, message: &Message) -> bool {
+        self.is_awaiting_input(&message.task_id)
+            || Self::extract_tool_call(message).is_some()
+            || Self::extract_prompt_call(message).is_some()
+            || Self::extract_resource_read(message).is_some()
+    }
+
     /// Extract a typed prompt-call envelope from a message, if present.
     fn extract_prompt_call(message: &Message) -> Option<McpPromptCall> {
         let metadata_struct = message.metadata.as_option()?;
@@ -1608,6 +1617,31 @@ impl Listed {
 impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> AsyncMessageHandler
     for McpToA2ABridge<H>
 {
+    /// The inner handler's check, except that a message for the MCP server may
+    /// have no parts: what it asks for is in its metadata.
+    async fn validate_message(
+        &self,
+        message: &Message,
+    ) -> std::result::Result<(), a2a_rs::domain::error::A2AError> {
+        if message.parts.is_empty() && self.is_for_server(message) {
+            return Ok(());
+        }
+        self.inner_handler.validate_message(message).await
+    }
+
+    /// The inner handler's change, made to a message for the MCP server too:
+    /// its parts end up in the same history. One without parts has nothing to
+    /// change, and the inner handler may count on there being some.
+    async fn transform_message(
+        &self,
+        message: Message,
+    ) -> std::result::Result<Message, a2a_rs::domain::error::A2AError> {
+        if message.parts.is_empty() {
+            return Ok(message);
+        }
+        self.inner_handler.transform_message(message).await
+    }
+
     async fn process_message(
         &self,
         task_id: &str,

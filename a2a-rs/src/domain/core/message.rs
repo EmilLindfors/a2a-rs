@@ -6,6 +6,9 @@ pub use crate::domain::generated::{Artifact, Message, Part, Role, part};
 // `Role::User` and `Role::Agent` are generated aliases for `ROLE_USER` and
 // `ROLE_AGENT`.
 
+/// What is wrong with a part that has no content.
+const EMPTY_PART: &str = "Part must contain content (text, raw, url, or data)";
+
 impl Part {
     /// Create a text part
     #[inline]
@@ -74,9 +77,7 @@ impl Part {
     pub fn validate(&self) -> Result<(), A2AError> {
         match &self.content {
             Some(_) => Ok(()),
-            None => Err(A2AError::InvalidParams(
-                "Part must contain content (text, raw, url, or data)".to_string(),
-            )),
+            None => Err(A2AError::InvalidParams(EMPTY_PART.to_string())),
         }
     }
 
@@ -328,11 +329,25 @@ impl Message {
         Ok(())
     }
 
-    /// Validate a message
+    /// Validate a message: it has at least one part, and every part has content.
+    ///
+    /// The error names the field, so a client can tell which part it was.
     pub fn validate(&self) -> Result<(), A2AError> {
-        for part in &self.parts {
-            part.validate()?;
+        let invalid = |field: String, message: &str| {
+            Err(A2AError::ValidationError {
+                field,
+                message: message.to_string(),
+            })
+        };
+        if self.parts.is_empty() {
+            return invalid(
+                "message.parts".to_string(),
+                "Message must contain at least one part",
+            );
         }
-        Ok(())
+        match self.parts.iter().position(|part| part.content.is_none()) {
+            None => Ok(()),
+            Some(empty) => invalid(format!("message.parts[{empty}]"), EMPTY_PART),
+        }
     }
 }

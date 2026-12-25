@@ -8,6 +8,7 @@
 #![cfg(feature = "jsonrpc-server")]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use axum::Router;
@@ -32,6 +33,7 @@ type Refusal = fn() -> A2AError;
 struct Agent {
     storage: InMemoryTaskStorage,
     refusal: Option<Refusal>,
+    asked: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -42,6 +44,7 @@ impl AsyncMessageHandler for Agent {
         message: &Message,
         ctx: &RequestContext,
     ) -> Result<Task, A2AError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
         if let Some(refusal) = self.refusal {
             return Err(refusal());
         }
@@ -60,6 +63,7 @@ impl Agent {
         Self {
             storage: InMemoryTaskStorage::new(),
             refusal,
+            asked: Arc::default(),
         }
     }
 
@@ -305,6 +309,45 @@ async fn a_field_that_is_wrong_is_named() {
             "type.googleapis.com/google.rpc.BadRequest"
         );
         assert_eq!(details[0]["fieldViolations"][0]["field"], "history_length");
+    }
+}
+
+/// A message without parts, or with one that says nothing, used to reach the
+/// agent. The first line of many of them is `message.parts[0]`.
+#[tokio::test]
+async fn a_message_that_says_nothing_does_not_reach_the_agent() {
+    for (parts, field) in [
+        (json!([]), "message.parts"),
+        (
+            json!([{ "text": "hello" }, { "mediaType": "text/plain" }]),
+            "message.parts[1]",
+        ),
+    ] {
+        let agent = Agent::new(None);
+        let mut params = message();
+        params["message"]["parts"] = parts;
+
+        let sent = agent
+            .jsonrpc(&envelope("SendMessage", params.clone()))
+            .await;
+        assert_eq!(sent["error"]["code"], -32602, "{sent}");
+        let streamed = agent
+            .jsonrpc(&envelope("SendStreamingMessage", params.clone()))
+            .await;
+        assert_eq!(streamed["error"]["code"], -32602, "{streamed}");
+        let (status, _, rest) = agent
+            .rest(Method::POST, "/message:send", &params.to_string())
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{rest}");
+
+        for details in [
+            &sent["error"]["data"],
+            &streamed["error"]["data"],
+            &rest["error"]["details"],
+        ] {
+            assert_eq!(details[0]["fieldViolations"][0]["field"], field);
+        }
+        assert_eq!(agent.asked.load(Ordering::SeqCst), 0);
     }
 }
 

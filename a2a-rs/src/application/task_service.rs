@@ -294,6 +294,18 @@ impl TaskService {
         Ok((task_id, context_id, message))
     }
 
+    /// Take in a client's message: the handler's own checks and changes, with
+    /// the ids written onto it in between.
+    ///
+    /// This comes before anything is stored, so a message that is refused leaves
+    /// no task and no webhook behind.
+    async fn take_in(&self, message: Message) -> Result<(TaskId, ContextId, Message), A2AError> {
+        self.message_handler.validate_message(&message).await?;
+        let (task_id, context_id, message) = self.stamp_ids(message).await?;
+        let message = self.message_handler.transform_message(message).await?;
+        Ok((task_id, context_id, message))
+    }
+
     /// Set the push config a message brought for its task.
     ///
     /// It has to be in place before the handler runs, or the first updates
@@ -340,7 +352,7 @@ impl TaskService {
         ctx: &RequestContext,
         opts: SendOptions,
     ) -> Result<Task, A2AError> {
-        let (id, context_id, message) = self.stamp_ids(message).await?;
+        let (id, context_id, message) = self.take_in(message).await?;
         let ctx = ctx.clone().with_context(context_id.as_str());
         let task_id = id.as_str();
 
@@ -435,7 +447,7 @@ impl TaskService {
         push_config: Option<TaskPushNotificationConfig>,
         history_limit: Option<u32>,
     ) -> Result<(Task, UpdateStream), A2AError> {
-        let (id, context_id, message) = self.stamp_ids(message).await?;
+        let (id, context_id, message) = self.take_in(message).await?;
         let ctx = ctx.clone().with_context(context_id.as_str());
         let task_id = id.as_str();
 

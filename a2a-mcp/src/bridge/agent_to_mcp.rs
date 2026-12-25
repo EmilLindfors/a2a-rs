@@ -198,7 +198,9 @@ where
         // agent, so there is no A2A principal to name here.
         let ctx =
             a2a_rs::port::RequestContext::anonymous().with_context(context_id.unwrap_or_default());
-        self.handler.process_message(task_id, message, &ctx).await
+        self.handler
+            .handle_message_flow(task_id, message.clone(), &ctx)
+            .await
     }
 
     async fn subscribe(
