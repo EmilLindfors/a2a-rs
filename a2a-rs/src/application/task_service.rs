@@ -460,9 +460,9 @@ impl TaskService {
         }
 
         // A handler that answered synchronously has already settled the task,
-        // and nothing will broadcast for it again — the same case `subscribe`
-        // short-circuits. Waiting for a settling event here hangs the response.
-        let updates = if task.status.state.is_terminal() {
+        // and nothing will broadcast for it again until someone sends another
+        // message. Waiting for a settling event here hangs the response.
+        let updates = if task.status.state.is_settled() {
             ready_queued(update_stream)
         } else {
             until_settled(update_stream)
@@ -491,14 +491,19 @@ impl TaskService {
         self.cancel_and_broadcast(id).await
     }
 
-    /// Subscribe to a task's update stream, returning the current task (if it
-    /// exists) and the stream of subsequent updates.
+    /// Subscribe to a task's update stream, returning the current task and the
+    /// stream of subsequent updates.
     ///
     /// `from_event_id` carries a client's `Last-Event-ID` for resumption: when
     /// set, the handler replays buffered events with a greater id before
     /// streaming live updates.
     ///
-    /// The stream ends once the task settles (see [`until_settled`]).
+    /// The stream ends once the task settles (see [`until_settled`]). A task
+    /// that is already terminal gets the replay it was resumed for and ends
+    /// there (see [`ready_queued`]), since nothing further is coming.
+    ///
+    /// Subscribing to a task that does not exist is an
+    /// [`A2AError::TaskNotFound`].
     ///
     /// Subscribing to a task that is *already* terminal is an
     /// [`A2AError::UnsupportedOperation`], which is what `a2a.proto` specifies
@@ -526,31 +531,28 @@ impl TaskService {
         &self,
         task_id: &str,
         from_event_id: Option<u64>,
-    ) -> Result<(Option<Task>, UpdateStream), A2AError> {
+    ) -> Result<(Task, UpdateStream), A2AError> {
         let id: TaskId = task_id.parse()?;
 
-        let initial_task = match self.task_lifecycle.get(&id, None).await {
-            Ok(task) => Some(task),
-            Err(A2AError::TaskNotFound(_)) => None,
-            Err(e) => return Err(e),
-        };
+        // Listen first and read the task second. The other way round, a task
+        // that finishes in between is seen working by a caller that then waits
+        // for an end that has already been announced.
+        let update_stream = self
+            .streaming_handler
+            .start_task_streaming(task_id, from_event_id)
+            .await?;
+        let task = self.task_lifecycle.get(&id, None).await?;
 
-        if from_event_id.is_none()
-            && let Some(task) = &initial_task
-            && task.status.state.is_terminal()
-        {
+        if !task.status.state.is_terminal() {
+            return Ok((task, until_settled(update_stream)));
+        }
+        if from_event_id.is_none() {
             return Err(A2AError::UnsupportedOperation(format!(
                 "Task {} has already finished in state {:?}; subscribe is for tasks still running, use GetTask for its result",
                 task_id, task.status.state
             )));
         }
-
-        let update_stream = self
-            .streaming_handler
-            .start_task_streaming(task_id, from_event_id)
-            .await?;
-
-        Ok((initial_task, until_settled(update_stream)))
+        Ok((task, ready_queued(update_stream)))
     }
 
     /// Create or replace a push-notification config (validated).

@@ -23,7 +23,7 @@ use a2a_rs::domain::generated::{
     A2aService, StreamResponse, SubscribeToTaskRequest, SubscribeToTaskRequestView,
 };
 use a2a_rs::domain::{Message, SendCompletion, TaskState, TaskStatus, TaskStatusUpdateEvent};
-use a2a_rs::port::AsyncStreamingHandler;
+use a2a_rs::port::{AsyncStreamingHandler, AsyncTaskLifecycle};
 use a2a_rs::{StreamItem, Transport};
 
 const TASK: &str = "task-resume";
@@ -68,6 +68,21 @@ async fn subscribe(
         .await
         .unwrap()
         .body
+}
+
+/// A task that is being worked on, with the one update that says so.
+async fn working_task(handler: &TestBusinessHandler) {
+    let id = TASK.parse().unwrap();
+    let storage = handler.storage();
+    storage.create(&id, &"ctx".parse().unwrap()).await.unwrap();
+    storage
+        .update_status(&id, TaskState::Working, None)
+        .await
+        .unwrap();
+    handler
+        .broadcast_status_update(TASK, status_update(TaskState::Working))
+        .await
+        .unwrap();
 }
 
 /// Put a task on the wire and broadcast `Working` then `Completed` into its
@@ -116,10 +131,7 @@ async fn a_client_that_does_not_ask_gets_unstamped_events() {
     let handler = TestBusinessHandler::with_storage(InMemoryTaskStorage::new());
     let adapter = adapter(&handler);
 
-    handler
-        .broadcast_status_update(TASK, status_update(TaskState::Working))
-        .await
-        .unwrap();
+    working_task(&handler).await;
 
     let request = SubscribeToTaskRequest {
         id: TASK.to_string(),
@@ -128,7 +140,8 @@ async fn a_client_that_does_not_ask_gets_unstamped_events() {
     let mut headers = http::HeaderMap::new();
     headers.insert("last-event-id", http::HeaderValue::from_static("0"));
 
-    let mut stream = subscribe(&adapter, &request, headers).await;
+    // The first response is the task itself.
+    let mut stream = subscribe(&adapter, &request, headers).await.skip(1);
 
     let response = tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
@@ -149,10 +162,7 @@ async fn a_client_that_asks_gets_an_id_on_every_update() {
     let handler = TestBusinessHandler::with_storage(InMemoryTaskStorage::new());
     let adapter = adapter(&handler);
 
-    handler
-        .broadcast_status_update(TASK, status_update(TaskState::Working))
-        .await
-        .unwrap();
+    working_task(&handler).await;
 
     let request = SubscribeToTaskRequest {
         id: TASK.to_string(),
@@ -162,7 +172,8 @@ async fn a_client_that_asks_gets_an_id_on_every_update() {
     headers.insert("last-event-id", http::HeaderValue::from_static("0"));
     headers.insert("a2a-rs-event-ids", http::HeaderValue::from_static("1"));
 
-    let mut stream = subscribe(&adapter, &request, headers).await;
+    // The first response is the task itself.
+    let mut stream = subscribe(&adapter, &request, headers).await.skip(1);
 
     let response = tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await

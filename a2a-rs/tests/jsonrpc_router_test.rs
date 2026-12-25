@@ -25,12 +25,14 @@ use futures::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use a2a_rs::adapter::business::{Responder, ResponderMessageHandler};
 use a2a_rs::adapter::streaming::InMemoryStreamingHandler;
 use a2a_rs::adapter::{
     InMemoryTaskStorage, JsonRpcAdapter, SimpleAgentInfo, jsonrpc_router, rest_router,
 };
 use a2a_rs::domain::{
-    A2AError, ContextId, TaskArtifactUpdateEvent, TaskId, TaskState, TaskStatusUpdateEvent,
+    A2AError, ContextId, Message, Task, TaskArtifactUpdateEvent, TaskId, TaskState,
+    TaskStatusUpdateEvent,
 };
 use a2a_rs::port::streaming_handler::{SeqEvent, Subscriber};
 use a2a_rs::port::{AsyncStreamingHandler, AsyncTaskLifecycle};
@@ -530,6 +532,17 @@ async fn stream_without_a_task_id_gets_a_server_assigned_one() {
     );
 }
 
+/// Answers every message by leaving its task in this state.
+struct Leaves(TaskState);
+
+#[async_trait]
+impl Responder for Leaves {
+    async fn respond(&self, _: &Message, _: &Task) -> Result<(Message, TaskState), A2AError> {
+        let reply = Message::agent_text("there you are".to_string(), "m2".to_string());
+        Ok((reply, self.0))
+    }
+}
+
 /// A live streaming backend plus a handler that answers synchronously.
 ///
 /// The task is `COMPLETED` before the stream is handed over, so no settling
@@ -538,37 +551,53 @@ async fn stream_without_a_task_id_gets_a_server_assigned_one() {
 /// therefore stayed open forever; the official `a2acli` hung on exactly this
 /// until its own timeout fired. Reading the body to completion is the
 /// assertion.
+///
+/// A question is as much of an answer: the agent has stopped until it hears
+/// back, which happens in another request.
 #[tokio::test]
 async fn a_synchronously_answered_stream_ends() {
-    let handler = TestBusinessHandler::with_storage(InMemoryTaskStorage::new());
-    let agent_info =
-        SimpleAgentInfo::new("router-test".to_string(), "http://localhost".to_string());
-    let a = Arc::new(
-        JsonRpcAdapter::with_handler(handler, agent_info)
-            .with_streaming_handler(InMemoryStreamingHandler::new()),
-    );
+    for (state, name) in [
+        (TaskState::Completed, "TASK_STATE_COMPLETED"),
+        (TaskState::InputRequired, "TASK_STATE_INPUT_REQUIRED"),
+    ] {
+        let storage = InMemoryTaskStorage::new();
+        // The handler's streaming backend is not the adapter's, so what it
+        // announces is heard by nobody.
+        let handler = ResponderMessageHandler::new(
+            storage.clone(),
+            InMemoryStreamingHandler::new(),
+            storage.push_notifier(),
+            Leaves(state),
+        );
+        let agent_info =
+            SimpleAgentInfo::new("router-test".to_string(), "http://localhost".to_string());
+        let a = Arc::new(
+            JsonRpcAdapter::new(handler, storage.clone(), storage, agent_info)
+                .with_streaming_handler(InMemoryStreamingHandler::new()),
+        );
 
-    // `a` is deliberately still held while the body is read. Dropping the
-    // adapter drops the streaming handler, which drops the broadcast sender,
-    // which ends the receiver — so a test that lets the router own the only
-    // reference passes whatever the stream logic does. A served agent outlives
-    // its responses, and that is the case that hung.
-    let resp = rest_router(a.clone())
-        .oneshot(post("/message:stream", &send_message_body("s11")))
+        // `a` is deliberately still held while the body is read. Dropping the
+        // adapter drops the streaming handler, which drops the broadcast sender,
+        // which ends the receiver — so a test that lets the router own the only
+        // reference passes whatever the stream logic does. A served agent outlives
+        // its responses, and that is the case that hung.
+        let resp = rest_router(a.clone())
+            .oneshot(post("/message:stream", &send_message_body("s11")))
+            .await
+            .unwrap();
+        let body = tokio::time::timeout(
+            Duration::from_secs(2),
+            to_bytes(resp.into_body(), 64 * 1024),
+        )
         .await
-        .unwrap();
-    let body = tokio::time::timeout(
-        Duration::from_secs(2),
-        to_bytes(resp.into_body(), 64 * 1024),
-    )
-    .await
-    .expect("the stream has to end on its own")
-    .expect("body");
-    drop(a);
+        .unwrap_or_else(|_| panic!("{name}: the stream has to end on its own"))
+        .expect("body");
+        drop(a);
 
-    let text = String::from_utf8_lossy(&body);
-    assert!(
-        text.contains("TASK_STATE_COMPLETED"),
-        "the task snapshot still has to be delivered: {text}"
-    );
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains(name),
+            "the task snapshot still has to be delivered: {text}"
+        );
+    }
 }

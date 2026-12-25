@@ -279,6 +279,14 @@ Real work, unscheduled. Each reshapes a surface and warrants its own pass.
         travels from the transport to the message handler, and a `tenant` field
         on it costs no new parameter. The task, notification and storage ports
         still take none.
+- [ ] **A stream cut before its first update cannot be resumed.** The task that
+      opens a stream carries no event id, so a client that loses the connection
+      while the agent is still thinking has nothing to send as `Last-Event-ID`.
+      It gets the task as it is now, and an artifact that was only streamed and
+      never kept is gone. The server knows the newest id when it opens the
+      stream and could put it on the task: an SSE `id:` for the JSON-RPC and
+      REST bindings, metadata over ConnectRPC. Done when a stream that is cut
+      right after the task resumes with everything since.
 - [ ] **A webhook that does not answer holds up the task.** Delivery is awaited
       where an update is announced, so every update waits for the slowest of
       the task's webhooks: 7 s for one that refuses the connection, 127 s for

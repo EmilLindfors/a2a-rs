@@ -400,6 +400,25 @@ caller, and all of them would do the same with it: show what the agent said. The
 `id` stays empty because any other would be made up, and a caller would go and
 ask the agent about it.
 
+**Listen first, then read the task.** (2026-12-25)
+
+`subscribe` read the task and then opened its stream. A task that finished in
+between was read as working, and its last event went out before anyone was
+listening, so the caller waited for an end that had already been announced. The
+other order can deliver an update that the task it read already shows, which a
+reader has to cope with in any case: a streamed message replays everything since
+it was sent after the task it returns. Twice is better than never.
+
+**A subscription that is refused is over, unless the task is.** (2026-12-25)
+
+`subscribe_resilient` treated every failure as a dropped connection. Most
+refusals would only be repeated, so they are passed on. One is news instead: an
+agent refuses a subscription to a finished task, and a client that has been
+following that task is waiting to hear exactly that. So `UnsupportedOperation`
+after a disconnect fetches the task and ends the stream with it. On the first
+attempt it is passed on, since a caller that subscribes to a finished task has
+made a mistake and `Transport::subscribe_to_task` says so too.
+
 **A database belongs to one agent.** (2026-08-16)
 
 The schema has no agent column and no tenant column — tasks are keyed by a

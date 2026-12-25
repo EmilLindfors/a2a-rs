@@ -410,12 +410,12 @@ impl JsonRpcAdapter {
                     .service
                     .send_streaming_message(message, &ctx, opts.push_config, opts.history_limit)
                     .await?;
-                Ok(chain_initial_task(Some(task), updates))
+                Ok(chain_initial_task(task, updates))
             }
             methods::SUBSCRIBE_TO_TASK => {
                 let req: SubscribeToTaskRequest = parse_params(params)?;
-                let (initial, updates) = self.service.subscribe(&req.id, from_event_id).await?;
-                Ok(chain_initial_task(initial, updates))
+                let (task, updates) = self.service.subscribe(&req.id, from_event_id).await?;
+                Ok(chain_initial_task(task, updates))
             }
             unknown => Err(A2AError::MethodNotFound(unknown.to_string())),
         }
@@ -865,23 +865,18 @@ fn decode_send_message(
     Ok((message, ctx, opts))
 }
 
-/// Build the SSE stream: initial task snapshot (if present) followed by the
-/// mapped update events. Mirrors `connectrpc.rs`'s `stream::once(task).chain(...)`.
+/// Build the SSE stream: initial task snapshot followed by the mapped update
+/// events. Mirrors `connectrpc.rs`'s `stream::once(task).chain(...)`.
 fn chain_initial_task(
-    initial: Option<crate::domain::Task>,
+    task: crate::domain::Task,
     updates: crate::application::UpdateStream,
 ) -> StreamResponseStream {
+    let head = StreamResponse {
+        payload: Some(stream_response::Payload::Task(Box::new(task))),
+        ..Default::default()
+    };
     let mapped = updates.map(|item| item.map(|seq| (Some(seq.id), map_update_event(seq.event))));
-    match initial {
-        Some(task) => {
-            let head = StreamResponse {
-                payload: Some(stream_response::Payload::Task(Box::new(task))),
-                ..Default::default()
-            };
-            Box::pin(futures::stream::once(async move { Ok((None, head)) }).chain(mapped))
-        }
-        None => Box::pin(mapped),
-    }
+    Box::pin(futures::stream::once(async move { Ok((None, head)) }).chain(mapped))
 }
 
 /// Assemble a `ListTasksRequest`-shaped JSON object from REST query parameters,

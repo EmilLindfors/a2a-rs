@@ -753,6 +753,23 @@ async fn an_interrupted_task_says_how_to_answer() {
     assert!(asked.ok(), "an interrupted task must still exit 0");
 }
 
+/// A task that finished while the connection was down ends the stream as a
+/// whole task rather than as the updates that led there. The answer is in it,
+/// and `stream` printed its id and state only.
+#[tokio::test]
+async fn stream_prints_the_answer_in_a_finished_task() {
+    let agent = spawn_agent(Agent::Answers(TaskState::Completed), None).await;
+    run(&agent.base, &["send", "hello", "--task-id", "t-missed"]).await;
+
+    let stdout = run(
+        &agent.base,
+        &["stream", "t-missed", "--last-event-id", "7", "--resilient"],
+    )
+    .await;
+    assert!(stdout.contains("[completed]"), "stream output: {stdout}");
+    assert!(stdout.contains(FIXED_REPLY), "stream output: {stdout}");
+}
+
 /// `list` is how you find a task whose id you no longer have.
 #[tokio::test]
 async fn list_finds_tasks_and_filters_by_state() {

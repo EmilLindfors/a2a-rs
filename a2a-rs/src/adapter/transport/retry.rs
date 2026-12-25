@@ -33,12 +33,13 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 
 use crate::domain::core::task::TaskStateExt;
+use crate::domain::error::{INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND};
 use crate::domain::{
     A2AError, ListTasksParams, ListTasksResult, Message, RetryPolicy, SendCompletion, Task,
     TaskPushNotificationConfig,
@@ -47,6 +48,11 @@ use crate::port::{StreamEvent, StreamItem, Transport};
 
 type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, A2AError>> + Send>>;
 
+/// How long to wait for the next missed update of a task that has finished.
+/// They follow the task at once, so this is only ever spent on an agent that has
+/// none and leaves the stream open.
+const REPLAY_WAIT: Duration = Duration::from_secs(5);
+
 /// Subscribe to a task's updates with automatic reconnect + backoff.
 ///
 /// The returned stream forwards [`StreamEvent`]s until the task reaches a
@@ -54,7 +60,16 @@ type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, A2AError>> + Se
 /// inner stream errors or ends without a terminal status) it sleeps per `policy`
 /// and re-subscribes, passing the last seen id as `Last-Event-ID` so a resumable
 /// server replays the missed tail. After `policy.max_retries` consecutive failed
-/// reconnects it yields a final error and ends.
+/// reconnects it yields a final error, which says why the last one failed, and
+/// ends.
+///
+/// An agent that turns the subscription down is not asked again: its answer,
+/// such as [`A2AError::TaskNotFound`], is the one error the stream yields.
+///
+/// If the task finished during a disconnect, the stream still ends with it. A
+/// resumable server sends the finished task and then the updates that were
+/// missed. Any other refuses to subscribe anyone to a finished task, and the
+/// task is then fetched with [`Transport::get_task`].
 pub fn subscribe_resilient(
     transport: Arc<dyn Transport>,
     task_id: impl Into<String>,
@@ -63,90 +78,186 @@ pub fn subscribe_resilient(
     policy: RetryPolicy,
 ) -> EventStream {
     let task_id = task_id.into();
-    let seed = seed_for(&task_id);
-
-    struct State {
-        transport: Arc<dyn Transport>,
-        task_id: String,
-        history_length: Option<u32>,
-        policy: RetryPolicy,
-        seed: u64,
-        last_event_id: Option<u64>,
-        attempt: u32,
-        inner: Option<EventStream>,
-        done: bool,
-    }
-
-    let state = State {
+    let subscription = Subscription {
         transport,
+        seed: seed_for(&task_id),
         task_id,
         history_length,
         policy,
-        seed,
         last_event_id,
+        started: last_event_id.is_some(),
         attempt: 0,
+        failure: None,
         inner: None,
+        finished: false,
         done: false,
     };
+    Box::pin(futures::stream::unfold(
+        subscription,
+        |mut subscription| async move {
+            let item = subscription.next().await?;
+            Some((item, subscription))
+        },
+    ))
+}
 
-    Box::pin(futures::stream::unfold(state, |mut st| async move {
-        loop {
-            if st.done {
-                return None;
+/// What one [`subscribe_resilient`] stream carries from item to item.
+struct Subscription {
+    transport: Arc<dyn Transport>,
+    task_id: String,
+    history_length: Option<u32>,
+    policy: RetryPolicy,
+    seed: u64,
+    last_event_id: Option<u64>,
+    /// Whether the agent has sent the caller anything about this task yet.
+    started: bool,
+    /// Failed attempts since it last did.
+    attempt: u32,
+    /// Why the last attempt failed.
+    failure: Option<A2AError>,
+    /// The connection, while there is one.
+    inner: Option<EventStream>,
+    /// The task is over, and all that is still to come is what was missed.
+    finished: bool,
+    done: bool,
+}
+
+impl Subscription {
+    async fn next(&mut self) -> Option<Result<StreamEvent, A2AError>> {
+        while !self.done {
+            if self.attempt > self.policy.max_retries {
+                return self.end(Err(self.gave_up()));
             }
+            let failure = match self.receive().await {
+                Ok(event) => return Some(Ok(event)),
+                Err(_) if self.finished => break,
+                Err(failure) => failure,
+            };
+            self.inner = None;
 
-            // (Re)connect when we have no live inner stream.
-            if st.inner.is_none() {
-                if st.attempt > st.policy.max_retries {
-                    st.done = true;
-                    return Some((
-                        Err(A2AError::Internal(format!(
-                            "subscription to '{}' failed after {} retries",
-                            st.task_id, st.policy.max_retries
-                        ))),
-                        st,
-                    ));
+            // Refused because the task has finished, which is news to a caller
+            // that has been following it.
+            let refused_as_finished = matches!(failure, A2AError::UnsupportedOperation(_))
+                && (self.started || self.attempt > 0);
+            let failure = if refused_as_finished {
+                match self.fetch().await {
+                    Ok(task) if is_terminal(&task.item) => return self.end(Ok(task)),
+                    // It has not, so the refusal is about something else.
+                    Ok(_) => failure,
+                    Err(e) => e,
                 }
-                if st.attempt > 0 {
-                    let delay = st.policy.backoff(st.attempt, st.seed);
+            } else {
+                failure
+            };
+
+            if is_refusal(&failure) {
+                return self.end(Err(failure));
+            }
+            self.attempt += 1;
+            self.failure = Some(failure);
+        }
+        None
+    }
+
+    /// The next event off the connection, opening one first if there is none.
+    async fn receive(&mut self) -> Result<StreamEvent, A2AError> {
+        let inner = match &mut self.inner {
+            Some(inner) => inner,
+            None => {
+                if self.attempt > 0 {
+                    let delay = self.policy.backoff(self.attempt, self.seed);
                     tokio::time::sleep(delay).await;
                 }
-                let resume = st.last_event_id.map(|n| n.to_string());
-                match st
+                let resume = self.last_event_id.map(|n| n.to_string());
+                let stream = self
                     .transport
-                    .subscribe_to_task(&st.task_id, st.history_length, resume.as_deref())
-                    .await
-                {
-                    Ok(stream) => st.inner = Some(stream),
-                    Err(_) => {
-                        st.attempt += 1;
-                        continue;
-                    }
-                }
+                    .subscribe_to_task(&self.task_id, self.history_length, resume.as_deref())
+                    .await?;
+                self.inner.insert(stream)
             }
+        };
 
-            // Pull the next event from the live inner stream.
-            match st.inner.as_mut().unwrap().next().await {
-                Some(Ok(event)) => {
-                    // Any progress resets the backoff counter.
-                    st.attempt = 0;
-                    if let Some(id) = event.event_id {
-                        st.last_event_id = Some(id);
-                    }
-                    if is_terminal(&event.item) {
-                        st.done = true;
-                    }
-                    return Some((Ok(event), st));
-                }
-                // Stream errored or ended without a terminal status: reconnect.
-                Some(Err(_)) | None => {
-                    st.inner = None;
-                    st.attempt += 1;
-                    continue;
-                }
+        let next = if self.finished {
+            tokio::time::timeout(REPLAY_WAIT, inner.next())
+                .await
+                .unwrap_or(None)
+        } else {
+            inner.next().await
+        };
+        let event = next.unwrap_or_else(|| {
+            Err(A2AError::Internal(
+                "the stream ended before the task did".to_string(),
+            ))
+        })?;
+
+        // Any progress resets the backoff counter.
+        self.attempt = 0;
+        self.started = true;
+        self.last_event_id = event.event_id.or(self.last_event_id);
+        if is_terminal(&event.item) {
+            // A resumed stream opens with the task as it is now, and the updates
+            // that led there come after it.
+            let resumed = self.last_event_id.is_some();
+            if resumed && matches!(event.item, StreamItem::Task(_)) {
+                self.finished = true;
+            } else {
+                self.done = true;
             }
         }
-    }))
+        Ok(event)
+    }
+
+    /// The task as the agent has it now.
+    async fn fetch(&mut self) -> Result<StreamEvent, A2AError> {
+        let task = self
+            .transport
+            .get_task(&self.task_id, self.history_length)
+            .await?;
+        Ok(StreamEvent::untagged(StreamItem::Task(task)))
+    }
+
+    /// Make `item` the last thing the caller hears.
+    fn end(
+        &mut self,
+        item: Result<StreamEvent, A2AError>,
+    ) -> Option<Result<StreamEvent, A2AError>> {
+        self.done = true;
+        Some(item)
+    }
+
+    fn gave_up(&self) -> A2AError {
+        let retries = self.policy.max_retries;
+        let cause = self.failure.as_ref().map(|e| format!(": {e}"));
+        A2AError::Internal(format!(
+            "subscription to '{}' failed after {retries} retries{}",
+            self.task_id,
+            cause.unwrap_or_default()
+        ))
+    }
+}
+
+/// Whether the agent turned the request down, in which case it would do so again.
+///
+/// Anything else is worth another try. A dropped connection, a timeout and a
+/// proxy's 502 are all `Internal` by the time they get here, and so is a failure
+/// inside the agent.
+fn is_refusal(error: &A2AError) -> bool {
+    match error {
+        A2AError::Internal(_)
+        | A2AError::Io(_)
+        | A2AError::DatabaseError(_)
+        | A2AError::JsonParse(_)
+        | A2AError::InvalidAgentResponse(_) => false,
+        // A code without a variant of its own. A2A keeps -32001 to -32099 for
+        // its errors; -32000 is any server's, for anything.
+        A2AError::JsonRpc { code, .. } => {
+            matches!(
+                *code,
+                -32099..=-32001 | INVALID_REQUEST | INVALID_PARAMS | METHOD_NOT_FOUND
+            )
+        }
+        _ => true,
+    }
 }
 
 /// Whether a stream item represents a terminal task state (ends the stream).

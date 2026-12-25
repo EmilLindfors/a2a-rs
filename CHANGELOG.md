@@ -291,6 +291,20 @@ they were written with. Released sections below are untouched.
   - Deleting a webhook succeeds when the agent answers `null`.
   - A refusal that is not JSON-RPC, such as a proxy's 401, is reported with its status and what it said, not as JSON that did not parse.
 
+- **A subscription with nothing left to say stayed open for good (`a2a-rs`)**:
+  - Subscribing to a task that does not exist is `TaskNotFound`. The stream opened and said nothing, so a wrong id looked like a slow agent.
+  - A task that finished while the subscription was being opened was seen working, and its end had already been announced to nobody. `TaskService::subscribe` listens before it reads the task.
+  - Resuming on a finished task ends after the replay. With no replay, as after a restart without a durable log, nothing ended it.
+  - A streamed message ends when its handler leaves the task at a question it did not announce, as it does when the task is finished.
+  - `TaskService::subscribe` returns the `Task` where it returned an `Option` of one.
+
+- **`subscribe_resilient` retried what could not succeed, and missed the end of a task (`a2a-rs`, `a2acli`)**:
+  - An answer the agent would only repeat, such as `TaskNotFound`, is passed on at once. It was asked for sixteen times over two minutes, and then replaced by "failed after 15 retries".
+  - The error it gives up with says why the last attempt failed.
+  - A task that finishes during a disconnect ends the stream. An agent has to refuse a subscription to a finished task, so the client retried that refusal until it gave up; it now fetches the task.
+  - Resuming against this crate's server, the updates that were missed follow the finished task. They were dropped.
+  - `a2acli stream` prints what a task says and its artifacts, where it printed only the state.
+
 - **AP2 mandate, checkout and receipt verification fail closed (`a2a-ap2`)**: `CheckoutMandateChain::verify` now checks the merchant signature over `checkout_jwt`, the `checkout_hash` and the open-mandate constraints instead of trusting an unverified JWT; chains reject trailing KB-JWTs and non-terminal final hops, and single-token verification enforces `expected_aud` and `expected_nonce`; withheld payload disclosures are rejected; selective presentation keeps only selected paths, including nested constraint array elements; `SdMetadata.sd_keys` applies to any object payload; schema validation runs on chain parsing, `MandateClient::verify` and receipt verification; recurrence frequency is enforced, budget limits round to minor units without overflow, line-item constraints require exact quantities, and receipts bind to the final SD-JWT's `sd_hash` under its `_sd_alg`. The payment flow example signs receipts with a payment-processor key.
 
 - **A model can leave an optional tool argument out (`a2a-llm`)**: the OpenAI-compatible provider sends each optional property of a tool's schema as also accepting `null`, and removes that `null` from the call before the tool sees it. Some models fill every property they are shown, so an optional `enum` got a member nobody asked for: `openai/gpt-6-luna` on OpenRouter set strata's `time_grain` on four calls of four when told to leave it out, and sent `null` on four of four once it could. A `null` the tool's own schema admits is passed through.

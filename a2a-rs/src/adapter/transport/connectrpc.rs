@@ -314,7 +314,7 @@ impl A2aService for ConnectRpcAdapter {
         let from_event_id = resume::parse_last_event_id(ctx.headers());
         let stamp_ids = resume::wants_event_ids(ctx.headers());
 
-        let (initial_task, update_stream) = self
+        let (task, update_stream) = self
             .service
             .subscribe(&req.id, from_event_id)
             .await
@@ -322,19 +322,13 @@ impl A2aService for ConnectRpcAdapter {
 
         use futures::StreamExt;
 
-        let mapped_stream = wire_stream(update_stream, stamp_ids);
-
-        if let Some(task) = initial_task {
-            let initial_response = StreamResponse {
-                payload: Some(stream_response::Payload::Task(Box::new(task))),
-                ..Default::default()
-            };
-            let chained_stream =
-                futures::stream::once(async { Ok(initial_response) }).chain(mapped_stream);
-            ::connectrpc::Response::stream_ok(chained_stream)
-        } else {
-            ::connectrpc::Response::stream_ok(mapped_stream)
-        }
+        let initial_response = StreamResponse {
+            payload: Some(stream_response::Payload::Task(Box::new(task))),
+            ..Default::default()
+        };
+        let chained_stream = futures::stream::once(async { Ok(initial_response) })
+            .chain(wire_stream(update_stream, stamp_ids));
+        ::connectrpc::Response::stream_ok(chained_stream)
     }
 
     async fn create_task_push_notification_config(
