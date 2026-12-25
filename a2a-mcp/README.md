@@ -214,8 +214,10 @@ all name the same task on both sides.
   has no per-call opt-in, so when to stop blocking is the server's policy.
 - Past the grace the call keeps running detached. Each change is a
   `notifications/tasks` carrying the same `DetailedTask` `tasks/get` would
-  return, and a failure after the response marks the task failed rather than
-  leaving it reading `Working`.
+  return.
+- The task ends as the call would have. A tool that fails is `completed`, with
+  a result whose `isError` is set. A call that the agent does not answer is
+  `failed`, with the error, rather than left reading `working`.
 - A task that stops to ask something stays `InputRequired`; the bridge does
   not raise an elicitation of its own. `tasks/update` carries the answer,
   which becomes the next A2A message on that task, and driving resumes.

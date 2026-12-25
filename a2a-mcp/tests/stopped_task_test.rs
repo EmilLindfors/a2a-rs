@@ -21,15 +21,18 @@ use rmcp::model::{
     TaskPayload, UpdateTaskParams, UrlElicitationCapability,
 };
 use rmcp::service::{
-    ClientLifecycleMode, NotificationContext, RunningService, serve_client_with_lifecycle,
+    ClientLifecycleMode, NotificationContext, RunningService, ServiceError,
+    serve_client_with_lifecycle,
 };
 use rmcp::{ClientHandler, ErrorData, RoleClient, ServiceExt};
+use serde_json::{Value, to_value};
 
 const WORKS: TaskState = TaskState::Working;
 const ASKS: TaskState = TaskState::InputRequired;
 const AUTH: TaskState = TaskState::AuthRequired;
 const DONE: TaskState = TaskState::Completed;
 const FAILS: TaskState = TaskState::Failed;
+const REJECTS: TaskState = TaskState::Rejected;
 
 /// A state, and what the agent says with it.
 type Says = (TaskState, &'static str);
@@ -97,7 +100,9 @@ impl AsyncMessageHandler for Scripted {
             heard.len() - 1
         };
         drop(self.busy.lock().await);
-        let (updates, returned) = self.turns[turn];
+        let Some(&(updates, returned)) = self.turns.get(turn) else {
+            return Err(A2AError::Internal("nobody is there".to_string()));
+        };
         for says in updates {
             update(&self.streaming, task_id, turn, *says).await;
         }
@@ -330,7 +335,7 @@ async fn a_question_is_answered_by_making_the_call_again() {
         else {
             panic!("one question for the user: {requests:?}");
         };
-        let asked = serde_json::to_value(&asked.params).unwrap();
+        let asked = to_value(&asked.params).unwrap();
         assert_eq!(asked["message"], "Which fjord?");
         assert_eq!(asked["requestedSchema"]["required"][0], "answer");
         assert_eq!(question.request_state.as_deref(), Some("task-1"));
@@ -442,7 +447,7 @@ async fn a_prompt_asks_as_a_tool_does() {
         let prompt = GetPromptRequestParams::new("fjord_depth")
             .with_arguments(arguments.as_object().unwrap().clone());
         let prompt = client.get_prompt(prompt).await.unwrap();
-        let said = serde_json::to_value(&prompt.messages[1].content).unwrap();
+        let said = to_value(&prompt.messages[1].content).unwrap();
         assert_eq!(said["text"], "1308 metres");
         let asked = client.service().asked.lock().unwrap().clone();
         assert_eq!(asked, ["Which fjord?"]);
@@ -531,7 +536,7 @@ async fn asked(client: &RunningService<RoleClient, Client>, answered: &[&str]) -
                     .into_iter()
                     .find(|(key, _)| !answered.contains(&key.as_str()))
             {
-                let request = serde_json::to_value(&request).unwrap();
+                let request = to_value(&request).unwrap();
                 break (key, request["params"]["message"].as_str().unwrap().into());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -585,4 +590,45 @@ async fn each_question_of_a_task_has_its_own_key() {
     let heard = agent.heard.lock().unwrap().clone();
     let heard: Vec<_> = heard.iter().map(|(_, text)| text.as_str()).collect();
     assert_eq!(heard, ["How deep is it?", "The deep one", "Sognefjord"]);
+}
+
+/// How long an agent takes to fail does not change what its failure is. What it
+/// says is the tool's result, and an error is for a call that got no answer.
+#[tokio::test]
+async fn a_task_fails_as_a_call_does() {
+    const FAILS_IT: &[Turn] = &[(&[], (FAILS, "No boat"))];
+    const REFUSES: &[Turn] = &[(&[], (REJECTS, "Not at night"))];
+    const SILENT: &[Turn] = &[];
+    for turns in [FAILS_IT, REFUSES, SILENT] {
+        let (client, _agent) =
+            connect(turns, true, WithDiscover, ClientCapabilities::default()).await;
+        let in_a_call = client.call_tool_once(how_deep()).await;
+
+        let tasks = ClientCapabilities::builder().enable_tasks().build();
+        let (client, agent) = connect(turns, true, WithDiscover, tasks).await;
+        let busy = agent.busy.lock().await;
+        let answer = client.call_tool_once(how_deep()).await.unwrap();
+        assert!(matches!(answer, CallToolResponse::Task(_)), "{answer:?}");
+        drop(busy);
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let task = client.get_task(GetTaskParams::new("task-1")).await.unwrap();
+                match task.task.payload {
+                    TaskPayload::Working => tokio::time::sleep(Duration::from_millis(5)).await,
+                    ended => break ended,
+                }
+            }
+        });
+
+        match (in_a_call, ended.await.expect("the task ends")) {
+            (Ok(CallToolResponse::Complete(expected)), TaskPayload::Completed { result }) => {
+                assert_eq!(expected.is_error, Some(true));
+                assert_eq!(to_value(expected).unwrap(), Value::Object(result));
+            }
+            (Err(ServiceError::McpError(expected)), TaskPayload::Failed { error }) => {
+                assert_eq!(to_value(expected).unwrap(), Value::Object(error));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }

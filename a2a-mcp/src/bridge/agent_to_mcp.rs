@@ -50,6 +50,10 @@ use tracing::{debug, error, info, warn};
 /// an authorization check.
 pub const SKILL_ID_METADATA_KEY: &str = "a2a_rs_skill_id";
 
+/// The metadata key of the message with which the bridge itself says, in its copy
+/// of a task, that the call to the agent failed.
+const CALL_ERROR_METADATA_KEY: &str = "a2a_rs_call_error";
+
 /// Makes a task's id from the id of the skill the call is for.
 type MakeTaskId = dyn Fn(&str) -> String + Send + Sync;
 
@@ -762,34 +766,6 @@ impl Drive {
 }
 
 impl AgentToMcpBridge {
-    fn map_task_state(
-        state: &buffa::enumeration::EnumValue<a2a_rs::domain::TaskState>,
-    ) -> rmcp::model::TaskStatus {
-        match state {
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Submitted)
-            | buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Working) => {
-                rmcp::model::TaskStatus::Working
-            }
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::InputRequired) => {
-                rmcp::model::TaskStatus::InputRequired
-            }
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Completed) => {
-                rmcp::model::TaskStatus::Completed
-            }
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Failed)
-            | buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Rejected) => {
-                rmcp::model::TaskStatus::Failed
-            }
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Canceled) => {
-                rmcp::model::TaskStatus::Cancelled
-            }
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::AuthRequired) => {
-                rmcp::model::TaskStatus::InputRequired
-            }
-            _ => rmcp::model::TaskStatus::Working,
-        }
-    }
-
     /// The conversation `task` is in, if the agent named one.
     fn context_of(task: &Task) -> Option<&str> {
         Some(task.context_id.as_str()).filter(|id| !id.is_empty())
@@ -1006,53 +982,64 @@ impl AgentToMcpBridge {
 
     /// The A2A task as the tasks extension's `DetailedTask`: the state
     /// mapped, and what the state implies carried with it — the tool result
-    /// for a completed task, the failure for a failed one, the question for
-    /// one waiting on input.
+    /// for a task that has ended, the question for one waiting on input.
+    ///
+    /// A tool that failed has a result that says so, as it has in a call that
+    /// waits. The extension keeps `failed` for a request that ended in a JSON-RPC
+    /// error, which is a call the agent did not answer.
     fn convert_to_mcp_task(
         &self,
         task: &a2a_rs::domain::Task,
     ) -> std::result::Result<DetailedTask, McpError> {
         use a2a_rs::domain::TaskState;
+        use buffa::enumeration::EnumValue::Known;
+
+        fn object(value: impl serde::Serialize) -> JsonObject {
+            serde_json::to_value(value)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default()
+        }
+
+        let payload = match task.status.state {
+            Known(TaskState::Failed) if Self::is_call_error(task) => {
+                let message = Self::status_text(task).unwrap_or_default();
+                TaskPayload::Failed {
+                    error: object(McpError::internal_error(message, None)),
+                }
+            }
+            Known(TaskState::Completed | TaskState::Failed | TaskState::Rejected) => {
+                let result = TaskResultConverter::task_to_result(task, self.output_schema_of(task))
+                    .map_err(|e| e.to_mcp_error())?;
+                TaskPayload::Completed {
+                    result: object(result),
+                }
+            }
+            Known(TaskState::Canceled) => TaskPayload::Cancelled,
+            Known(TaskState::InputRequired | TaskState::AuthRequired) => {
+                TaskPayload::InputRequired {
+                    input_requests: Self::input_requests_for(task),
+                }
+            }
+            _ => TaskPayload::Working,
+        };
+
         let updated_at_dt = task.status.timestamp_utc().unwrap_or_else(chrono::Utc::now);
         let updated_at = updated_at_dt.to_rfc3339();
-
-        let status = Self::map_task_state(&task.status.state);
+        let status = payload.status();
         let mut mcp_task =
             rmcp::model::Task::new(task.id.clone(), status, updated_at.clone(), updated_at);
         if let Some(text) = Self::status_text(task) {
             mcp_task = mcp_task.with_status_message(text);
         }
-
-        let payload = match task.status.state {
-            buffa::enumeration::EnumValue::Known(TaskState::Completed) => {
-                let result = TaskResultConverter::task_to_result(task, self.output_schema_of(task))
-                    .map_err(|e| e.to_mcp_error())?;
-                let result = serde_json::to_value(result)
-                    .ok()
-                    .and_then(|v| v.as_object().cloned())
-                    .unwrap_or_default();
-                TaskPayload::Completed { result }
-            }
-            buffa::enumeration::EnumValue::Known(TaskState::Failed | TaskState::Rejected) => {
-                let message = Self::status_text(task).unwrap_or_else(|| "Task failed".to_string());
-                let error = serde_json::json!({
-                    "code": ErrorCode::INTERNAL_ERROR.0,
-                    "message": message,
-                });
-                TaskPayload::Failed {
-                    error: error.as_object().cloned().unwrap_or_default(),
-                }
-            }
-            buffa::enumeration::EnumValue::Known(TaskState::Canceled) => TaskPayload::Cancelled,
-            buffa::enumeration::EnumValue::Known(
-                TaskState::InputRequired | TaskState::AuthRequired,
-            ) => TaskPayload::InputRequired {
-                input_requests: Self::input_requests_for(task),
-            },
-            _ => TaskPayload::Working,
-        };
-
         Ok(DetailedTask::new(mcp_task, payload))
+    }
+
+    /// Whether [`Self::fail_task`] ended a task, and not the agent.
+    fn is_call_error(task: &Task) -> bool {
+        let says = task.status.message.as_option();
+        says.and_then(|message| message.metadata.as_option())
+            .is_some_and(|metadata| metadata.fields.contains_key(CALL_ERROR_METADATA_KEY))
     }
 
     /// The answer to a task's `InputRequired`, asked of the MCP client's user
@@ -1528,11 +1515,16 @@ impl AgentToMcpBridge {
         if TaskResultConverter::is_task_final(&task) {
             return;
         }
-        let message = Message::builder()
+        let mut message = Message::builder()
             .role(Role::Agent)
             .parts(vec![Part::text(reason.to_string())])
             .message_id(uuid::Uuid::new_v4().to_string())
             .build();
+        message.metadata = serde_json::from_value(serde_json::json!({
+            CALL_ERROR_METADATA_KEY: true,
+        }))
+        .map(::buffa::MessageField::some)
+        .expect("a boolean is a valid Struct member");
         task.status = ::buffa::MessageField::some(a2a_rs::domain::TaskStatus::new(
             a2a_rs::domain::TaskState::Failed,
             Some(message),
@@ -1554,20 +1546,19 @@ impl AgentToMcpBridge {
     /// the bridge itself polls at as the one to poll it at.
     async fn as_task(&self, task_id: &str) -> CreateTaskResult {
         let cached = self.tasks_cache.lock().await.get(task_id).cloned();
-        let now = chrono::Utc::now().to_rfc3339();
-        let (status, message) = match &cached {
-            Some(task) => (
-                Self::map_task_state(&task.status.state),
-                Self::status_text(task),
+        let task = cached
+            .and_then(|task| self.convert_to_mcp_task(&task).ok())
+            .map(|detailed| detailed.task)
+            .unwrap_or_else(|| {
+                let now = chrono::Utc::now().to_rfc3339();
+                let status = rmcp::model::TaskStatus::Working;
+                rmcp::model::Task::new(task_id.to_string(), status, now.clone(), now)
+            });
+        CreateTaskResult::new(
+            task.with_poll_interval_ms(
+                u64::try_from(POLL_INTERVAL.as_millis()).unwrap_or(u64::MAX),
             ),
-            None => (rmcp::model::TaskStatus::Working, None),
-        };
-        let mut task = rmcp::model::Task::new(task_id.to_string(), status, now.clone(), now)
-            .with_poll_interval_ms(u64::try_from(POLL_INTERVAL.as_millis()).unwrap_or(u64::MAX));
-        if let Some(message) = message {
-            task = task.with_status_message(message);
-        }
-        CreateTaskResult::new(task)
+        )
     }
 
     /// The task as it now stands: cached, so `tasks/get` answers from it, and
