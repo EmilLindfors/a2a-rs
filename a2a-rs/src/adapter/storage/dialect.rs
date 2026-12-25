@@ -47,6 +47,20 @@ impl Dialect {
         }
     }
 
+    /// How a transaction that reads a row before it writes it begins.
+    ///
+    /// SQLite's plain `BEGIN` asks for the write lock at the first write. After
+    /// a read, while another connection writes, the answer is `SQLITE_BUSY` at
+    /// once: waiting out the busy timeout cannot help a transaction whose
+    /// snapshot is already old. `BEGIN IMMEDIATE` asks before the read, and
+    /// there it does wait. PostgreSQL locks rows, and has nothing to ask for.
+    pub(super) fn begin_read_then_write(self) -> &'static str {
+        match self {
+            Self::Sqlite => "BEGIN IMMEDIATE",
+            Self::Postgres => "BEGIN",
+        }
+    }
+
     /// Rewrite `?` placeholders into `$1..$n` for PostgreSQL.
     ///
     /// The queries in this adapter are written in SQLite's spelling and none of

@@ -2168,9 +2168,13 @@ impl AsyncContextStateStore for SqlxTaskStorage {
         // require, and the `WITH prev AS (…) … RETURNING (SELECT …)` form it
         // would take on PostgreSQL has no SQLite spelling — `RETURNING` there
         // can only name the row that was modified.
-        let mut tx = self.pool.begin().await.map_err(|e| {
-            A2AError::DatabaseError(format!("Failed to open a state transaction: {}", e))
-        })?;
+        let mut tx = self
+            .pool
+            .begin_with(self.dialect.begin_read_then_write())
+            .await
+            .map_err(|e| {
+                A2AError::DatabaseError(format!("Failed to open a state transaction: {}", e))
+            })?;
 
         let read = self
             .sql("SELECT value FROM context_state WHERE scope = ? AND scope_key = ? AND name = ?");
