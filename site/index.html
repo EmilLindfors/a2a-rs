@@ -431,7 +431,7 @@
       <div class="tabpanel" role="tabpanel" id="tab-agent" aria-labelledby="t-agent">
         <span class="no-js-label">Agent</span>
 <pre><code data-lang="rust">use a2a_rs::adapter::business::Responder;
-use a2a_rs::domain::{A2AError, Message, Part, Role, Task, TaskState};
+use a2a_rs::domain::{A2AError, Message, Task, TaskState};
 
 /// Reply with the message in capitals, and finish the task.
 struct Shout;
@@ -441,16 +441,11 @@ impl Responder for Shout {
     async fn respond(
         &amp;self,
         message: &amp;Message,
-        task: &amp;Task,
+        _task: &amp;Task,
     ) -&gt; Result&lt;(Message, TaskState), A2AError&gt; {
         let text: Vec&lt;&amp;str&gt; = message.parts.iter().filter_map(|p| p.get_text()).collect();
-        let reply = Message::builder()
-            .role(Role::Agent)
-            .parts(vec![Part::text(text.join(" ").to_uppercase())])
-            .message_id(uuid::Uuid::new_v4().to_string())
-            .task_id(task.id.clone())
-            .context_id(message.context_id.clone())
-            .build();
+        let louder = text.join(" ").to_uppercase();
+        let reply = Message::agent_text(louder, uuid::Uuid::new_v4().to_string());
         Ok((reply, TaskState::Completed))
     }
 }</code></pre>

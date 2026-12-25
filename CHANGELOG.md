@@ -368,6 +368,8 @@ they were written with. Released sections below are untouched.
   - `returnImmediately` waited for the reply, a blocking send went on past the 25 seconds it has, and a stream opened when there was nothing left to stream. Each does what it says.
   - A task that was cancelled meanwhile became `Completed` with the reply. It stays cancelled, and the responder is dropped when it happens.
   - `AsyncMessageHandler::outlives_request` is new, and `false` unless a handler says otherwise. A handler that answers `true` gets the same treatment, and promises what its documentation says. Others are waited for as before.
+- **A `Responder`'s reply is part of its task (`a2a-rs`)**: the message a responder returns names the task and the context it was asked on, whatever the responder put there. A reply made with `Message::agent_text` named neither, and one passed on from another agent named that agent's task.
+
 - **A blocking send takes 25 seconds in all (`a2a-rs`)**: they were counted from when the agent had accepted the message, so one that took ten seconds for that ran into the client's own timeout.
 
 - **The in-memory store keeps the whole conversation (`a2a-rs`)**: a message set with `update_status_checked`, and the one a cancellation leaves, were on the task and missing from `AsyncConversationStore::load`. A versioned update did not count as a use of its context either, so a sweep could delete one that was in use. SQL storage did both.

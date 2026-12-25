@@ -34,7 +34,7 @@ use crate::{
     application::{
         HasPushNotifier, HasStreaming, HasTaskLifecycle, TaskStatusBroadcast, UpdateStream,
     },
-    domain::{A2AError, ContextId, Message, Part, Role, Task, TaskId, TaskState},
+    domain::{A2AError, ContextId, Message, Task, TaskId, TaskState},
     port::{
         AsyncMessageHandler, AsyncPushNotifier, AsyncStreamingHandler, AsyncTaskLifecycle,
         RequestContext, UpdateEvent,
@@ -53,6 +53,9 @@ use crate::{
 #[async_trait]
 pub trait Responder: Send + Sync {
     /// Produce the reply message and the resulting task state.
+    ///
+    /// [`Message::agent_text`] makes a reply of a text. The reply becomes part of
+    /// the task: the task and context it names are set to this task's.
     ///
     /// An error ends the task as `Failed`, with the error's text for a message, and
     /// goes to the client if that is still waiting. To refuse a message and keep the
@@ -77,7 +80,7 @@ impl Responder for EchoResponder {
     async fn respond(
         &self,
         message: &Message,
-        task: &Task,
+        _task: &Task,
     ) -> Result<(Message, TaskState), A2AError> {
         let echoed = message
             .parts
@@ -86,13 +89,8 @@ impl Responder for EchoResponder {
             .collect::<Vec<_>>()
             .join(" ");
 
-        let reply = Message::builder()
-            .role(Role::Agent)
-            .parts(vec![Part::text(format!("Echo: {}", echoed))])
-            .message_id(uuid::Uuid::new_v4().to_string())
-            .task_id(task.id.clone())
-            .context_id(message.context_id.clone())
-            .build();
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let reply = Message::agent_text(format!("Echo: {echoed}"), message_id);
 
         // An echo has fully processed the message the moment it has the reply,
         // so `Completed` is the only honest state. `Working` with the answer
@@ -211,21 +209,19 @@ impl ResponderMessageHandler {
         if task.status.state == TaskState::Canceled {
             return self.task_lifecycle.get(id, None).await;
         }
-        match answer {
-            Ok((reply, state)) => self.update_and_broadcast(id, state, Some(reply)).await,
+        let (mut said, state, answered) = match answer {
+            Ok((reply, state)) => (reply, state, Ok(())),
             Err(error) => {
-                let reason = Message::builder()
-                    .role(Role::Agent)
-                    .parts(vec![Part::text(error.to_string())])
-                    .message_id(uuid::Uuid::new_v4().to_string())
-                    .task_id(id.to_string())
-                    .context_id(task.context_id)
-                    .build();
-                self.update_and_broadcast(id, TaskState::Failed, Some(reason))
-                    .await?;
-                Err(error)
+                let message_id = uuid::Uuid::new_v4().to_string();
+                let reason = Message::agent_text(error.to_string(), message_id);
+                (reason, TaskState::Failed, Err(error))
             }
-        }
+        };
+        // What is said on a task is part of it, whoever said it first.
+        said.task_id = task.id;
+        said.context_id = task.context_id;
+        let task = self.update_and_broadcast(id, state, Some(said)).await?;
+        answered.map(|()| task)
     }
 }
 
@@ -308,14 +304,11 @@ mod tests {
         async fn respond(
             &self,
             _message: &Message,
-            task: &Task,
+            _task: &Task,
         ) -> Result<(Message, TaskState), A2AError> {
-            let reply = Message::builder()
-                .role(Role::Agent)
-                .parts(vec![Part::text("done".to_string())])
-                .message_id("fixed-1".to_string())
-                .task_id(task.id.clone())
-                .build();
+            // As another agent gave it, on a task of its own.
+            let mut reply = Message::agent_text("done".to_string(), "fixed-1".to_string());
+            reply.task_id = "another".to_string();
             Ok((reply, TaskState::Completed))
         }
     }
@@ -335,14 +328,14 @@ mod tests {
 
         // The responder chose the terminal state...
         assert_eq!(task.status.state, TaskState::Completed);
-        // ...and its reply landed in history (after the appended user message).
-        let replied = task.history.iter().any(|m| {
-            m.parts
-                .iter()
-                .filter_map(|p| p.get_text())
-                .any(|t| t == "done")
-        });
-        assert!(replied, "responder reply should be in task history");
+        // ...and its reply landed in history (after the appended user message), as
+        // part of this task.
+        let reply = task.history.last().unwrap();
+        assert_eq!(reply.parts[0].get_text(), Some("done"));
+        assert_eq!(
+            (&reply.task_id, &reply.context_id),
+            (&task.id, &task.context_id)
+        );
     }
 
     /// The reference responder has to reach a terminal state. A client that
