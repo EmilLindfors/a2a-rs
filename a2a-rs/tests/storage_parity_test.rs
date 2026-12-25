@@ -24,14 +24,14 @@ use std::time::Duration;
 
 use a2a_rs::PushNotificationSender;
 use a2a_rs::domain::{
-    A2AError, DeleteTaskPushNotificationConfigParams, GetTaskPushNotificationConfigParams,
-    ListTaskPushNotificationConfigsParams, ListTasksParams, ListTasksResult, Message, Task,
-    TaskArtifactUpdateEvent, TaskPushNotificationConfig, TaskState, TaskStatus,
-    TaskStatusUpdateEvent,
+    A2AError, Caller, DeleteTaskPushNotificationConfigParams, GetTaskPushNotificationConfigParams,
+    ListTaskPushNotificationConfigsParams, ListTasksParams, ListTasksResult, Message,
+    RetentionPolicy, Task, TaskArtifactUpdateEvent, TaskPushNotificationConfig, TaskState,
+    TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_rs::port::{
-    AsyncNotificationManager, AsyncPushNotifier, AsyncTaskArtifacts, AsyncTaskLifecycle,
-    AsyncTaskQuery, AsyncTaskVersioning,
+    AsyncConversationStore, AsyncNotificationManager, AsyncPushNotifier, AsyncRetention,
+    AsyncTaskArtifacts, AsyncTaskLifecycle, AsyncTaskQuery, AsyncTaskVersioning,
 };
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 
@@ -395,6 +395,48 @@ async fn a_write_answers_with_the_status_it_wrote(storage: &impl AsyncTaskLifecy
     for (wrote, answered) in futures::future::join_all(writes).await {
         assert_eq!(answered, Some(wrote), "[{label}]");
     }
+}
+
+/// What is said on a task is part of its context's conversation, however the
+/// status that says it was set, and shows that the context is in use.
+async fn a_status_is_part_of_the_conversation<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncTaskVersioning + AsyncConversationStore + AsyncRetention,
+{
+    let context = cid("ctx-conversation");
+    let (dive, swim) = (tid("dive"), tid("swim"));
+    storage.create(&dive, &context).await.unwrap();
+    storage.create(&swim, &context).await.unwrap();
+    storage
+        .update_status(&dive, TaskState::Working, Some(agent_says("diving")))
+        .await
+        .unwrap();
+    storage.cancel(&swim).await.unwrap();
+
+    a_moment().await;
+    let before = Utc::now();
+    a_moment().await;
+    let version = storage.version(&dive).await.unwrap();
+    let done = Some(agent_says("1308 metres"));
+    storage
+        .update_status_checked(&dive, version, TaskState::Completed, done)
+        .await
+        .unwrap();
+
+    // Before the conversation is read, which would claim the context.
+    let week = TimeDelta::days(7);
+    let policy =
+        RetentionPolicy::keep_everything().delete_contexts_idle_for(week.to_std().unwrap());
+    let swept = storage.sweep(&policy, before + week).await.unwrap();
+    assert_eq!(swept.contexts, 0, "[{label}] it was written to since");
+
+    let conversation = storage.load(&context, Caller::Agent, None).await.unwrap();
+    let said = conversation.tail.iter();
+    let said: Vec<_> = said
+        .map(|said| said.message.parts[0].get_text().unwrap())
+        .collect();
+    let expected = ["diving", "Task swim canceled.", "1308 metres"];
+    assert_eq!(said, expected, "[{label}]");
 }
 
 /// Long enough for the next status to carry a later time than the last one on
@@ -946,6 +988,7 @@ macro_rules! parity_suite {
                 a_versioned_write_loses_no_update,
                 a_cancel_does_not_undo_a_task_that_finished,
                 a_write_answers_with_the_status_it_wrote,
+                a_status_is_part_of_the_conversation,
                 a_listing_is_newest_status_first,
                 paging_returns_every_task_once,
                 a_time_filter_includes_its_own_time,

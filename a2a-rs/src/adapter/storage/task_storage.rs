@@ -61,9 +61,9 @@ pub struct InMemoryTaskStorage {
     ///
     /// The lock order is `tasks` → `versions` → `conversations` → `digests` →
     /// `context_owners` → `context_state` → `context_touched` →
-    /// `principal_touched`. `update_status` takes the first three in that order
-    /// and [`sweep`](AsyncRetention::sweep) takes all of them; every other
-    /// caller takes one at a time.
+    /// `principal_touched`. Whatever sets a status holds the first while it takes
+    /// each of the others it needs, and [`sweep`](AsyncRetention::sweep) takes all
+    /// of them; every other caller takes one at a time.
     pub(crate) conversations: Arc<Mutex<HashMap<String, Vec<SequencedMessage>>>>,
     /// Appended digests, keyed by context id. Newest wins on load, by watermark
     /// rather than by position, since two concurrent compactions can append out
@@ -203,6 +203,28 @@ impl InMemoryTaskStorage {
             .entry(context_id.to_string())
             .or_default()
             .push(SequencedMessage { seq, message });
+    }
+
+    /// Set the status of `task`, and all that follows from it: its next version,
+    /// the message in its context's conversation, and the context not being idle.
+    ///
+    /// Every way to set a status comes through here, with `task` borrowed from the
+    /// locked `tasks`. Each used to do its own part of this, and two of them left
+    /// the conversation out.
+    async fn set_status(
+        &self,
+        task: &mut Task,
+        state: TaskState,
+        message: Option<Message>,
+    ) -> VersionedTask {
+        task.update_status(state, message.clone());
+        let version = self.bump_version(&task.id).await;
+        // Only messages: a status that carries none has nothing to record.
+        if let Some(message) = message {
+            self.append_to_conversation(&task.context_id, message).await;
+        }
+        self.touch_context(&task.context_id).await;
+        VersionedTask::new(task.clone(), version)
     }
 
     /// Record that `context_id` was written to, for the retention sweep.
@@ -555,27 +577,10 @@ impl AsyncTaskLifecycle for InMemoryTaskStorage {
             .get_mut(task_id)
             .ok_or_else(|| A2AError::TaskNotFound(task_id.to_string()))?;
 
-        let context_id = task.context_id.clone();
-        let logged = message.clone();
-
-        // Update the task status with the optional message
-        task.update_status(state, message);
-        let updated = task.clone();
-        self.bump_version(task_id).await;
-
-        // The same message goes onto the context's conversation log, which is
-        // what a later turn reads back as history. Only messages: a status
-        // transition carrying none has nothing to record.
-        if let Some(message) = logged {
-            self.append_to_conversation(&context_id, message).await;
-        }
-        drop(tasks_guard);
-        self.touch_context(&context_id).await;
-
         // Persistence only: announcing the change to streaming subscribers is
         // the orchestration layer's job (see `TaskStatusBroadcast`), not a side
         // effect of the mutator.
-        Ok(updated)
+        Ok(self.set_status(task, state, message).await.task)
     }
 
     async fn exists(&self, id: &TaskId) -> Result<bool, A2AError> {
@@ -605,20 +610,18 @@ impl AsyncTaskLifecycle for InMemoryTaskStorage {
         let task_id = id.as_str();
         let mut tasks_guard = self.tasks.lock().await;
 
-        let Some(task) = tasks_guard.get(task_id) else {
+        let Some(task) = tasks_guard.get_mut(task_id) else {
             return Err(A2AError::TaskNotFound(task_id.to_string()));
         };
-
-        let mut updated_task = task.clone();
 
         // Anything that has not finished can be canceled — a queued
         // (`Submitted`) task most of all, and an `InputRequired` one, where
         // cancelling is how a client says "never mind". See
         // `TaskState::is_cancelable`.
-        if !updated_task.status.state.is_cancelable() {
+        if !task.status.state.is_cancelable() {
             return Err(A2AError::TaskNotCancelable(format!(
                 "Task {} has already finished in state {:?} and cannot be canceled",
-                task_id, updated_task.status.state
+                task_id, task.status.state
             )));
         }
 
@@ -631,21 +634,15 @@ impl AsyncTaskLifecycle for InMemoryTaskStorage {
             ))],
             message_id: uuid::Uuid::new_v4().to_string(),
             task_id: task_id.to_string(),
-            context_id: updated_task.context_id.clone(),
+            context_id: task.context_id.clone(),
             ..Default::default()
         };
 
-        // Update the status with the cancellation message to track in history
-        updated_task.update_status(TaskState::Canceled, Some(cancel_message));
-        let context_id = updated_task.context_id.clone();
-        tasks_guard.insert(task_id.to_string(), updated_task.clone());
-        self.bump_version(task_id).await;
-        drop(tasks_guard);
-        self.touch_context(&context_id).await;
-
         // Persistence only: the orchestration layer announces the cancellation
         // to streaming subscribers (see `TaskStatusBroadcast`).
-        Ok(updated_task)
+        let state = TaskState::Canceled;
+        let canceled = self.set_status(task, state, Some(cancel_message)).await;
+        Ok(canceled.task)
     }
 }
 
@@ -702,14 +699,14 @@ impl AsyncTaskVersioning for InMemoryTaskStorage {
         message: Option<Message>,
     ) -> Result<VersionedTask, A2AError> {
         let task_id = id.as_str();
-        // Lock order: tasks, then versions — the compare-and-swap holds both so
-        // the check and the bump are atomic against every other mutator.
+        // Every mutator holds `tasks` until it has bumped the version, so the one
+        // checked here is the one `set_status` goes on from.
         let mut tasks_guard = self.tasks.lock().await;
         let task = tasks_guard
             .get_mut(task_id)
             .ok_or_else(|| A2AError::TaskNotFound(task_id.to_string()))?;
-        let mut versions = self.versions.lock().await;
-        let current = versions.get(task_id).copied().unwrap_or(0);
+        let current = self.versions.lock().await.get(task_id).copied();
+        let current = current.unwrap_or(0);
         if current != expected {
             return Err(A2AError::VersionConflict {
                 id: task_id.to_string(),
@@ -717,10 +714,7 @@ impl AsyncTaskVersioning for InMemoryTaskStorage {
                 actual: current,
             });
         }
-        task.update_status(state, message);
-        let new_version = current + 1;
-        versions.insert(task_id.to_string(), new_version);
-        Ok(VersionedTask::new(task.clone(), new_version))
+        Ok(self.set_status(task, state, message).await)
     }
 }
 
