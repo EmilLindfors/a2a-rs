@@ -31,6 +31,10 @@ a2a-client/leptos/
 # Terraform provider bundles its own copy under internal/schema/.
 a2a-agents/schema.json
 
+# Cargo reads one lockfile per workspace, the root one. A member's own is a
+# leftover nothing builds from, but Dependabot still reports on it.
+/*/Cargo.lock
+
 # Embedded git repos (a2a-mcp uses a local clone of the MCP Rust SDK)
 a2a-mcp/rust-sdk/
 
