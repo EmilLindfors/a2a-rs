@@ -418,3 +418,116 @@ async fn subscribing_is_a_post_as_well_as_a_get() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(reason(&answer["error"]["details"]).0, "TASK_NOT_FOUND");
 }
+
+/// The versions a client may name, and whether ours is the one. A patch release
+/// does not count, and naming none is taken for ours.
+const VERSIONS: [(&str, bool); 7] = [
+    ("1.0", true),
+    ("1.0.1", true),
+    ("", true),
+    ("0.3", false),
+    ("1.1", false),
+    ("2.0", false),
+    ("latest", false),
+];
+
+/// §3.6: a request says which version of the protocol it is written in, in a
+/// header or in the query, and one this server does not speak is refused.
+#[tokio::test]
+async fn a_version_this_server_does_not_speak_is_refused() {
+    let agent = Agent::new(None);
+    agent.has_task("t1").await;
+    let get_task = envelope("GetTask", json!({ "id": "t1" }));
+
+    for (version, spoken) in VERSIONS {
+        let query = format!("?A2A-Version={version}");
+        for (query, header) in [("", Some(version)), (query.as_str(), None)] {
+            let request = |method: Method, path: &str, body: String| {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(format!("{path}{query}"));
+                if let Some(version) = header {
+                    request = request.header("A2A-Version", version);
+                }
+                request.body(Body::from(body)).unwrap()
+            };
+            let (_, _, rpc) = agent
+                .call(request(Method::POST, "/", get_task.clone()))
+                .await;
+            let (status, _, rest) = agent
+                .call(request(Method::GET, "/tasks/t1", String::new()))
+                .await;
+
+            assert_eq!(rpc["id"], 7, "{version:?} gave {rpc}");
+            if spoken {
+                assert_eq!(rpc["result"]["id"], "t1", "{version:?} gave {rpc}");
+                assert_eq!(status, StatusCode::OK, "{version:?} gave {rest}");
+            } else {
+                assert_eq!(rpc["error"]["code"], -32009, "{version:?} gave {rpc}");
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{version:?} gave {rest}");
+                assert_eq!(
+                    reason(&rest["error"]["details"]).0,
+                    "VERSION_NOT_SUPPORTED",
+                    "{version:?} gave {rest}"
+                );
+            }
+        }
+    }
+}
+
+/// The same over ConnectRPC, for a call with one answer and for a stream, whose
+/// refusal comes in the last frame of an answer that is a 200.
+#[cfg(feature = "http-server")]
+#[tokio::test]
+async fn connectrpc_refuses_the_same_versions() {
+    use a2a_rs::adapter::{ConnectRpcAdapter, HttpServer};
+
+    let agent = Agent::new(None);
+    agent.has_task("t1").await;
+    let info = SimpleAgentInfo::new("refusals".to_string(), "http://localhost".to_string());
+    let adapter = ConnectRpcAdapter::new(
+        agent.clone(),
+        agent.storage.clone(),
+        agent.storage.clone(),
+        info.clone(),
+    );
+    let router = HttpServer::new(adapter, info, "unused".to_string()).router();
+    let call = async |method: &str, media_type: &str, version: &str, body: Vec<u8>| {
+        let request = Request::post(format!("/lf.a2a.v1.A2AService/{method}"))
+            .header(CONTENT_TYPE, media_type)
+            .header("A2A-Version", version)
+            .body(Body::from(body))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+
+    let body = br#"{"id":"t1"}"#.to_vec();
+    // A frame of a Connect stream is a byte of flags and the length before it.
+    let mut frame = vec![0, 0, 0, 0, body.len() as u8];
+    frame.extend(&body);
+    for (version, spoken) in VERSIONS {
+        let (status, answer) = call("GetTask", "application/json", version, body.clone()).await;
+        assert_eq!(status.is_success(), spoken, "{version:?} gave {answer}");
+        assert_eq!(
+            answer.contains("-32009"),
+            !spoken,
+            "{version:?} gave {answer}"
+        );
+
+        let (_, answer) = call(
+            "SubscribeToTask",
+            "application/connect+json",
+            version,
+            frame.clone(),
+        )
+        .await;
+        assert_eq!(
+            answer.contains("-32009"),
+            !spoken,
+            "{version:?} gave {answer}"
+        );
+    }
+}

@@ -434,6 +434,15 @@ the nine errors are then the same 400 `FAILED_PRECONDITION`. What tells them
 apart is `ErrorInfo.reason`, and another SDK's client goes by nothing else, so a
 reason spelled our own way is an error it does not know.
 
+**A request that names no version is taken for one in ours.** (2026-12-25)
+
+The specification has a server read it as 0.3 (§3.6.2), and one that speaks only
+1.0 would then refuse it. Every release of this crate so far leaves the header
+out, as does everyone with a `curl` command, and all of them speak 1.0. Refusing
+them would break each deployed client on the day its agent is upgraded, to turn
+away 0.3 clients whose method names give them away anyway. It can change once
+clients that send the header are what is out there.
+
 **A database belongs to one agent.** (2026-08-16)
 
 The schema has no agent column and no tenant column — tasks are keyed by a

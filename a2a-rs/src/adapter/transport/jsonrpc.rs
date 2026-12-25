@@ -35,8 +35,9 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, Request, State},
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    middleware::{self, Next},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -78,6 +79,7 @@ use super::connectrpc::{
 // The complementary SSE `id:` field is emitted by `jsonrpc_sse` / `rest_sse` and
 // is inert for clients that don't use it.
 use super::resume::parse_last_event_id;
+use super::version::check_version;
 // Re-exported so existing `transport::jsonrpc::{methods, error_code, JsonRpc*}`
 // paths keep working now that these live in the shared wire module.
 pub use super::jsonrpc_wire::{
@@ -463,10 +465,16 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Caller {
 async fn jsonrpc_handler(
     State(adapter): State<Arc<JsonRpcAdapter>>,
     headers: HeaderMap,
+    RawQuery(query): RawQuery,
     Caller(caller): Caller,
     body: Bytes,
 ) -> Response {
-    let req = match read_envelope(&body) {
+    let read =
+        read_envelope(&body).and_then(|req| match check_version(&headers, query.as_deref()) {
+            Ok(()) => Ok(req),
+            Err(e) => Err((req.id, e)),
+        });
+    let req = match read {
         Ok(req) => req,
         Err((id, e)) => {
             return Json(JsonRpcResponse::err(id, a2a_to_jsonrpc(&e))).into_response();
@@ -555,7 +563,16 @@ pub fn rest_router(adapter: Arc<JsonRpcAdapter>) -> Router {
         )
         .route("/extendedAgentCard", get(rest_extended_card))
         .route("/card", get(rest_extended_card))
+        .route_layer(middleware::from_fn(rest_version))
         .with_state(adapter)
+}
+
+/// Turn away a request in a version of the protocol this server does not speak.
+async fn rest_version(request: Request, next: Next) -> Response {
+    match check_version(request.headers(), request.uri().query()) {
+        Ok(()) => next.run(request).await,
+        Err(e) => a2a_to_http(&e),
+    }
 }
 
 /// Convert a unary `Result<Value, A2AError>` into a REST HTTP response: 200 with
