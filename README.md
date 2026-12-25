@@ -13,9 +13,9 @@ An MIT-licensed Rust framework for building multi-agent systems on the
   behind them.
 - **The latest MCP:** a bridge in both directions on MCP 2026-07-28, and
   2025-11-25 for peers that still initialize.
-- **Three transports:** the spec's JSON-RPC 2.0 and HTTP+JSON bindings for
-  interop with the other A2A SDKs, and ConnectRPC as the default between two
-  a2a-rs peers.
+- **Four transports:** the spec's JSON-RPC 2.0, gRPC and HTTP+JSON bindings
+  for interop with the other A2A SDKs, and ConnectRPC as the default between
+  two a2a-rs peers.
 - **LLM providers and agent payments:** OpenAI-compatible endpoints, Gemini,
   decision models, and the Agent Payments Protocol (AP2).
 
@@ -30,7 +30,7 @@ Project site: <https://emillindfors.github.io/a2a-rs/>
 
 | Crate | Directory | What it is |
 |---|---|---|
-| [![a2a-rs](https://img.shields.io/crates/v/a2a-rs.svg?label=a2a-rs)](https://crates.io/crates/a2a-rs) | [a2a-rs](./a2a-rs/) | The protocol: domain types, ports, transports (ConnectRPC, JSON-RPC 2.0, HTTP+JSON), auth, in-memory and SQLx storage |
+| [![a2a-rs](https://img.shields.io/crates/v/a2a-rs.svg?label=a2a-rs)](https://crates.io/crates/a2a-rs) | [a2a-rs](./a2a-rs/) | The protocol: domain types, ports, transports (ConnectRPC, gRPC, JSON-RPC 2.0, HTTP+JSON), auth, in-memory and SQLx storage |
 | [![a2acli](https://img.shields.io/crates/v/a2acli.svg?label=a2acli)](https://crates.io/crates/a2acli) | [a2a-cli](./a2a-cli/) | Command-line client: `card`, `send`, `get`, `list`, `cancel`, `stream` |
 | [![a2a-mcp](https://img.shields.io/crates/v/a2a-mcp.svg?label=a2a-mcp)](https://crates.io/crates/a2a-mcp) | [a2a-mcp](./a2a-mcp/) | A2A ↔ MCP bridge in both directions on MCP 2026-07-28 and 2025-11-25, built on `rmcp` |
 | [![a2a-llm](https://img.shields.io/crates/v/a2a-llm.svg?label=a2a-llm)](https://crates.io/crates/a2a-llm) | [a2a-llm](./a2a-llm/) | Provider-neutral chat completions (OpenAI-compatible, Gemini) and decision models |
@@ -53,15 +53,17 @@ a2acli send "hello"     # send a message, wait for the reply
 a2acli list --state input-required
 ```
 
-`a2acli` negotiates the transport from the agent card (ConnectRPC first, JSON-RPC
-as the interop fallback), so it talks to agents written with other SDKs too. For
+`a2acli` negotiates the transport from the agent card (ConnectRPC first, then
+JSON-RPC, then gRPC), so it talks to agents written with other SDKs too. For
 an agent to point it at, run the quick start below.
 
 ### Build an agent
 
-```toml
-[dependencies]
-a2a-rs = { version = "0.10", features = ["http-server", "http-client"] }
+```bash
+cargo add a2a-rs --features http-server,http-client
+cargo add async-trait
+cargo add tokio --features full
+cargo add uuid --features v4
 ```
 
 An agent's business logic can be one `Responder`: given the message and the
@@ -75,7 +77,7 @@ use a2a_rs::adapter::{
     ConnectRpcAdapter, HttpServer, InMemoryStreamingHandler, InMemoryTaskStorage,
     SimpleAgentInfo,
 };
-use a2a_rs::domain::{A2AError, Message, Part, Role, Task, TaskState};
+use a2a_rs::domain::{A2AError, Message, Task, TaskState};
 
 struct Shout;
 
@@ -84,16 +86,11 @@ impl Responder for Shout {
     async fn respond(
         &self,
         message: &Message,
-        task: &Task,
+        _task: &Task,
     ) -> Result<(Message, TaskState), A2AError> {
         let text: Vec<&str> = message.parts.iter().filter_map(|p| p.get_text()).collect();
-        let reply = Message::builder()
-            .role(Role::Agent)
-            .parts(vec![Part::text(text.join(" ").to_uppercase())])
-            .message_id(uuid::Uuid::new_v4().to_string())
-            .task_id(task.id.clone())
-            .context_id(message.context_id.clone())
-            .build();
+        let louder = text.join(" ").to_uppercase();
+        let reply = Message::agent_text(louder, uuid::Uuid::new_v4().to_string());
         Ok((reply, TaskState::Completed))
     }
 }
@@ -111,8 +108,9 @@ let handler = ResponderMessageHandler::new(
 let card = SimpleAgentInfo::new("shout".to_string(), "http://127.0.0.1:8080".to_string())
     .with_description("Repeats what you say, louder".to_string())
     .with_streaming();
-let processor = ConnectRpcAdapter::new(handler, storage.clone(), storage, card.clone())
-    .with_streaming_handler(streaming);
+let processor = ConnectRpcAdapter::new(handler, storage.clone(), storage.clone(), card.clone())
+    .with_streaming_handler(streaming)
+    .with_push_notifier(storage.push_notifier());
 
 HttpServer::new(processor, card, "127.0.0.1:8080".to_string())
     .start()
@@ -143,8 +141,13 @@ Both halves run together in
 cargo run -p a2a-rs --example quickstart --features http-server,http-client
 ```
 
-An agent that acknowledges now and finishes later implements
-`AsyncMessageHandler` directly instead of `Responder`. The other examples in
+The reply may take a while. A client that hangs up or does not want to wait finds
+it on the task, a responder that returns an error ends the task as `Failed`, and
+one whose task is cancelled is stopped.
+
+An agent with more to say than one reply, such as progress or artifacts,
+implements `AsyncMessageHandler` directly instead of `Responder`. The other
+examples in
 [`a2a-rs/examples`](a2a-rs/examples) cover bearer auth, the JSON-RPC server
 and client, and SQLx storage.
 
@@ -157,9 +160,9 @@ Compile only what you use. The default is `server` + `tracing`.
 | `server` (default) | Server ports, `TaskService`, in-memory storage and streaming |
 | `tracing` (default) | Structured logging via `tracing` |
 | `client` | Client ports, without a transport |
-| `http-client` | ConnectRPC client over reqwest (`HttpClient`) |
+| `http-client` | ConnectRPC and gRPC client (`HttpClient`) |
 | `jsonrpc-client` | Spec JSON-RPC 2.0 + SSE client (`JsonRpcClient`), for third-party agents |
-| `http-server` | ConnectRPC server on Axum (`HttpServer`) |
+| `http-server` | ConnectRPC and gRPC server on Axum (`HttpServer`) |
 | `jsonrpc-server` | Spec JSON-RPC 2.0 and HTTP+JSON routers (`jsonrpc_router`, `rest_router`) |
 | `auth` | JWT, OAuth2 and OpenID Connect authenticators |
 | `sqlite` / `postgres` | SQLx task storage; enable both and the backend is picked from the URL at runtime |
@@ -174,9 +177,11 @@ The A2A v1.0.0 surface, wire-compatible with the spec:
 - `SendMessage` and `SendStreamingMessage`, blocking or returning immediately
 - `GetTask`, `ListTasks` (filtered and paged), `CancelTask`, `SubscribeToTask`
 - Push notification config: create, get, list, delete, with webhook delivery
-- `GetExtendedAgentCard`, agent card signatures, and the public card readable
-  without credentials on a guarded server
-- Security schemes: HTTP bearer, API key, OAuth2, OpenID Connect, mTLS
+- `GetExtendedAgentCard`, and the public card readable without credentials on a
+  guarded server
+- Authentication by HTTP bearer token, API key, OAuth2 and OpenID Connect. A
+  card can also describe mTLS and carry signatures, but checking a client's
+  certificate or a signature is up to you
 - Every task state, including `input-required` and `auth-required`, and
   artifacts that stay on the task
 
@@ -184,8 +189,8 @@ Beyond the spec, both opt-in and backward-compatible:
 
 - **ConnectRPC transport.** The spec names `JSONRPC`, `GRPC` and `HTTP+JSON`.
   a2a-rs adds ConnectRPC as the default between a2a-rs peers, advertised under
-  the non-spec `CONNECTRPC` binding. Use the JSON-RPC transport for third-party
-  interop.
+  the non-spec `CONNECTRPC` binding. `HttpServer` answers gRPC at the same
+  address. Third-party clients use that or the JSON-RPC transport.
 - **Gap-free stream resumption via `Last-Event-ID`** (W3C SSE, not an A2A
   feature). Spec clients ignore it and get the standard
   reconnect-from-current-state behaviour; gap-free resume only applies
@@ -229,14 +234,15 @@ MSRV job that holds it to that).
 
 ```bash
 cargo build --workspace
-cargo test --workspace --all-targets
+cargo test --workspace
 cargo clippy -p a2a-rs --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
 
-# The PostgreSQL backend needs a server; without A2A_TEST_POSTGRES_URL its
-# tests skip. CI runs them against a postgres:17 service.
+# The tests for `auth` and SQL storage need those features, and the PostgreSQL
+# ones a server too; without A2A_TEST_POSTGRES_URL they skip. CI runs them
+# against a postgres:17 service.
 A2A_TEST_POSTGRES_URL=postgres://postgres:a2a@localhost:5432/a2a \
-  cargo test -p a2a-rs --features full --test postgres_storage_test
+  cargo test -p a2a-rs --features full
 ```
 
 The suite has unit, integration, property-based and spec-compliance tests, and

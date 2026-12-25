@@ -12,6 +12,9 @@ pub mod sqlx_storage;
 #[cfg(feature = "sqlx-storage")]
 pub mod database_config;
 
+#[cfg(feature = "server")]
+mod page;
+
 /// Where the two SQL backends disagree. Internal to the storage adapter: which
 /// dialect is in use follows from the URL, and nothing outside picks one.
 #[cfg(feature = "sqlx-storage")]

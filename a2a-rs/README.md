@@ -4,167 +4,198 @@
 [![Documentation](https://docs.rs/a2a-rs/badge.svg)](https://docs.rs/a2a-rs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A Rust implementation of the Agent-to-Agent (A2A) Protocol v1.0.0, providing a type-safe, idiomatic way to build agent communication systems.
+The [Agent2Agent (A2A) protocol](https://a2a-protocol.org/) 1.0 in Rust: its types, a client, a
+server, and the storage behind them.
 
-## Features
+- **Client and server** for JSON-RPC 2.0, gRPC and ConnectRPC, and a server for HTTP+JSON
+- **Streaming** that resumes without a gap, and webhooks with retries
+- **Authentication** by bearer token, API key, JWT, OAuth2 introspection and OpenID Connect
+- **Storage** in memory, SQLite or PostgreSQL
+- **Ports and adapters**: storage, streaming, webhooks and authentication are traits, and an agent's
+  own logic knows none of them
 
-- 🚀 **A2A Protocol v1.0.0** - Implements the A2A specification (see [Spec compliance](#spec-compliance) for the small, documented divergences), including:
-  - Enhanced push notification management with listing and deletion
-  - Task listing with comprehensive filtering and pagination
-  - Authenticated extended card support
-  - Protocol extensions framework
-  - Multi-transport support: spec-compliant JSON-RPC 2.0 and HTTP+JSON, plus ConnectRPC (see [Spec compliance](#spec-compliance))
-- 🔄 **Multiple Transport Options** - HTTP support
-- 📡 **Streaming Updates** - Real-time task and artifact updates
-- 🔐 **Authentication & Security** - JWT, OAuth2, OpenID Connect support with agent card signatures
-- 💾 **Persistent Storage** - SQLx integration for task persistence
-- 🎯 **Async-First Design** - Built on Tokio with async/await throughout
-- 🧩 **Modular Architecture** - Use only the features you need
-- ✅ **Type Safety** - Leverages Rust's type system for protocol compliance
+## Talk to an agent
 
-## Quick Start
-
-Add to your `Cargo.toml`:
-
-```toml
-[dependencies]
-a2a-rs = "0.1.0"
-
-# For HTTP client
-a2a-rs = { version = "0.1.0", features = ["http-client"] }
-
-# For HTTP server
-a2a-rs = { version = "0.1.0", features = ["http-server"] }
-
-# Full feature set
-a2a-rs = { version = "0.1.0", features = ["full"] }
+```bash
+cargo add a2a-rs --features http-client,jsonrpc-client
+cargo add tokio --features full
 ```
 
-### Client Example
-
-```rust
-use a2a_rs::{HttpClient, Message};
-use a2a_rs::Transport;
+```rust,no_run
 use a2a_rs::domain::SendCompletion;
+use a2a_rs::{Message, auto_connect};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = HttpClient::new("https://api.example.com".to_string());
+    // The agent's card says which transport it speaks.
+    let agent = auto_connect("http://127.0.0.1:8080").await?;
 
-    let message = Message::user_text("Hello, agent!".to_string(), "msg-123".to_string());
-    // `WhenSettled` is the A2A default: the server holds the response until the
-    // task finishes, so `task` carries the agent's reply rather than an ack.
-    // Pass `WhenCreated` to get the task id back immediately and follow it yourself.
-    let task = client
-        .send_task_message("task-123", &message, None, None, SendCompletion::WhenSettled)
+    // Without a task id the agent makes a new task. `WhenSettled` waits until it
+    // has finished the task or needs something for it.
+    let message = Message::user_text("hello, agent".to_string(), "message-1".to_string());
+    let task = agent
+        .send_task_message(None, &message, None, None, SendCompletion::WhenSettled)
         .await?;
 
-    println!("Task created: {:?}", task);
+    println!("task {} is {:?}", task.id, task.status.state);
+    for part in &task.status.message.parts {
+        println!("{}", part.get_text().unwrap_or_default());
+    }
     Ok(())
 }
 ```
 
-### Server Example
+`agent` is a `Transport`, which also gets, lists and cancels tasks, subscribes to them and sets up
+webhooks. `RetryingTransport` wraps one so that a subscription goes on after a lost connection.
 
-```rust
-use a2a_rs::{HttpServer, Message, Task, A2AError};
-use a2a_rs::port::{AsyncTaskHandler, AgentInfoProvider};
+## Build an agent
 
-struct MyAgent;
+```bash
+cargo add a2a-rs --features http-server
+cargo add async-trait
+cargo add tokio --features full
+cargo add uuid --features v4
+```
+
+```rust,no_run
+use a2a_rs::adapter::business::{Responder, ResponderMessageHandler};
+use a2a_rs::adapter::{
+    ConnectRpcAdapter, HttpServer, InMemoryStreamingHandler, InMemoryTaskStorage, SimpleAgentInfo,
+};
+use a2a_rs::domain::{A2AError, Message, Task, TaskState};
+
+/// The agent: reply with the message in capitals, and finish the task.
+struct Shout;
 
 #[async_trait::async_trait]
-impl AsyncTaskHandler for MyAgent {
-    async fn handle_message(
+impl Responder for Shout {
+    async fn respond(
         &self,
-        task_id: &str,
         message: &Message,
-        session_id: Option<&str>,
-    ) -> Result<Task, A2AError> {
-        // Process the message and return updated task
-        Ok(Task::new(task_id.to_string()))
+        _task: &Task,
+    ) -> Result<(Message, TaskState), A2AError> {
+        let text: Vec<&str> = message.parts.iter().filter_map(|p| p.get_text()).collect();
+        let louder = text.join(" ").to_uppercase();
+        let reply = Message::agent_text(louder, uuid::Uuid::new_v4().to_string());
+        Ok((reply, TaskState::Completed))
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let server = HttpServer::new(
-        MyAgent,
-        AgentInfo::default(),
-        "127.0.0.1:8080".to_string(),
+    let storage = InMemoryTaskStorage::new();
+    let streaming = InMemoryStreamingHandler::new();
+    let handler = ResponderMessageHandler::new(
+        storage.clone(),
+        streaming.clone(),
+        storage.push_notifier(),
+        Shout,
     );
-    
-    server.start().await?;
+
+    let card = SimpleAgentInfo::new("shout".to_string(), "http://127.0.0.1:8080".to_string())
+        .with_description("Repeats what you say, louder".to_string())
+        .with_streaming();
+    let processor = ConnectRpcAdapter::new(handler, storage.clone(), storage.clone(), card.clone())
+        .with_streaming_handler(streaming)
+        .with_push_notifier(storage.push_notifier());
+
+    HttpServer::new(processor, card, "127.0.0.1:8080".to_string())
+        .start()
+        .await?;
     Ok(())
 }
 ```
 
-## Architecture
+`ResponderMessageHandler` keeps the task: it creates it, appends to its history and announces every
+change to subscribers and webhooks. An agent that reports progress or makes artifacts implements
+`AsyncMessageHandler` instead of `Responder`.
 
-This library follows a hexagonal architecture pattern:
+### For clients of other SDKs
 
-- **Domain**: Core business logic and types
-- **Ports**: Trait definitions for external dependencies
-- **Adapters**: Concrete implementations for different transports and storage
+`HttpServer` speaks ConnectRPC, which other SDKs do not, and gRPC at the same address. Agents list
+gRPC on the card with `SimpleAgentInfo::add_interface`. For JSON-RPC 2.0 and HTTP+JSON there are the
+Axum routers `jsonrpc_router` and `rest_router`, as in
+[`jsonrpc_server.rs`](https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-rs/examples/jsonrpc_server.rs).
+
+### Before strangers can reach it
+
+- **Name an authenticator.** Without one, anyone who reaches the agent can use it and read every
+  task. `HttpServer::with_auth` takes a `BearerTokenAuthenticator` or `ApiKeyAuthenticator`, and with
+  the `auth` feature a `JwtAuthenticator`, `OAuth2Authenticator` or `OpenIdConnectAuthenticator`.
+  `with_auth` in `a2a_rs::adapter` puts any of them in front of the JSON-RPC and REST routers.
+- **Let in only those who may see each other's tasks.** Every caller can read, continue and cancel
+  any task it knows of, and list them all. Only what the agent remembers of a context, the
+  conversation and its state, is kept for the caller who started it.
+- **Refuse webhooks into your network.** A client may name any address for its webhooks, and it is
+  the agent that calls it. Give the storage `HttpPushNotificationSender::public_only`.
+
+## Storage
+
+`InMemoryTaskStorage` forgets everything when the process ends. `SqlxTaskStorage` takes its place
+and keeps tasks, history, artifacts, webhooks and conversations in SQLite or PostgreSQL. See
+[SQLx storage](https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-rs/docs/SQLx_Storage.md).
+
+## Feature flags
+
+The default is `server` and `tracing`. Every feature builds on its own.
+
+| Feature | What it adds |
+|---|---|
+| `server` | Server ports, `TaskService`, in-memory storage and streaming |
+| `tracing` | Structured logging via `tracing` |
+| `client` | Client ports, without a transport |
+| `http-client` | ConnectRPC and gRPC client (`HttpClient`) |
+| `jsonrpc-client` | JSON-RPC 2.0 client (`JsonRpcClient`) |
+| `http-server` | ConnectRPC and gRPC server on Axum (`HttpServer`) |
+| `jsonrpc-server` | JSON-RPC 2.0 and HTTP+JSON routers (`jsonrpc_router`, `rest_router`) |
+| `auth` | JWT, OAuth2 and OpenID Connect authenticators |
+| `sqlite`, `postgres` | SQLx task storage. With both, the URL decides |
+| `full` | All of the above |
 
 ## Spec compliance
 
-`a2a-rs` targets **A2A Protocol v1.0.0** and is wire-compatible with the
-specification: the domain types, transports, and `StreamResponse`/JSON-RPC
-payloads follow the spec, so off-the-shelf A2A clients and servers interoperate.
-There are a couple of small, deliberate divergences, all backward-compatible:
+`a2a-rs` implements A2A 1.0, and agents and clients of other SDKs work with it. What has been run
+against which SDK is in the
+[`a2acli` README](https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-cli/README.md#what-has-been-crossed).
 
-- **`Last-Event-ID` stream resumption is an opt-in enhancement, not a spec
-  feature.** The A2A spec reconnects a dropped stream by re-issuing the subscribe
-  call (resuming from the task's *current* state). On top of that, `a2a-rs` adds
-  gap-free resumption using the **W3C SSE-standard** `id:` field and
-  `Last-Event-ID` header (`RetryingTransport` / `WebA2AClient::subscribe_resilient`
-  on the client; buffered replay on the server). This is fully interoperable —
-  spec clients ignore the `id:` field and never send the header, getting standard
-  reconnect-from-current-state behavior — but **gap-free resume only works
-  a2a-rs ↔ a2a-rs**, not against third-party agents. For strictly spec-shaped
-  streaming, use `WebA2AClient::subscribe` (or `subscribe_to_task` with
-  `last_event_id = None`).
-- **ConnectRPC is offered as an additional transport.** The spec names three
-  transport bindings — `JSONRPC`, `GRPC`, and `HTTP+JSON`. `a2a-rs` adds
-  **ConnectRPC** as the in-tree default (advertised in the agent card under the
-  non-spec `CONNECTRPC` binding), alongside a spec-compliant **JSON-RPC 2.0**
-  transport and HTTP+JSON/REST. For interop with third-party A2A agents use the
-  JSON-RPC transport (`JsonRpcClient` / `jsonrpc_router`); ConnectRPC is the
-  preferred path a2a-rs ↔ a2a-rs.
-- **JSON-RPC method names follow the proto RPC names** (`SubscribeToTask`,
-  `SendStreamingMessage`, …) rather than the canonical JSON-RPC strings
-  (`tasks/resubscribe`, `message/stream`); the request/response bodies are
-  spec-shaped ProtoJSON.
+Two things go beyond the specification, and a client that does not know them never notices:
 
-## Feature Flags
+- **ConnectRPC** is a transport of its own, listed on the card as `CONNECTRPC`. Two `a2a-rs` peers
+  prefer it.
+- **A stream resumes where it broke off** when the client sends `Last-Event-ID`. The specification
+  has a client subscribe again and start from the task as it is by then.
 
-- `client` - Client-side functionality
-- `server` - Server-side functionality  
-- `http-client` - HTTP client implementation
-- `http-server` - HTTP server implementation
-- `auth` - Authentication support (JWT, OAuth2, OpenID Connect)
-- `sqlx-storage` - SQLx-based persistent storage
-- `sqlite` - SQLite storage (`sqlite::memory:`, `sqlite:tasks.db`)
-- `postgres` - PostgreSQL storage (`postgres://user:pass@host/db`)
-- `tracing` - Structured logging and tracing
-- `full` - All features enabled
+Where it differs:
+
+- A message may name a task that does not exist, and the agent makes one with that id. The
+  specification lets only the agent choose ids (§3.4.2).
+- A request without an `A2A-Version` header is read as 1.0. The specification has a server read it
+  as 0.3 (§3.6.2).
+- A message to a finished task reaches the agent, which decides what to do with it. The specification
+  has it refused with `UnsupportedOperationError` (§3.1.1).
+- An extension that the card marks as `required` is not enforced, and webhooks are taken even if the
+  card does not say that the agent sends them.
+- Agent card signatures and mTLS can be described on a card. Signing, verifying and client
+  certificates are up to you.
+- The REST paths that start with a tenant are not served.
 
 ## Examples
 
-See the [examples](examples/) directory for complete working examples:
+| Example | What it shows |
+|---|---|
+| [`quickstart`](https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-rs/examples/quickstart.rs) | The agent above, and a client that calls it |
+| [`http_client_server`](https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-rs/examples/http_client_server.rs) | Bearer authentication over ConnectRPC |
+| [`jsonrpc_server`](https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-rs/examples/jsonrpc_server.rs), [`jsonrpc_client`](https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-rs/examples/jsonrpc_client.rs) | JSON-RPC and HTTP+JSON, for any SDK |
+| [`sqlx_storage_demo`](https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-rs/examples/sqlx_storage_demo.rs), [`storage_comparison`](https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-rs/examples/storage_comparison.rs) | Tasks in a database |
+| [`builder_patterns`](https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-rs/examples/builder_patterns.rs) | Building messages and tasks |
+| [`v03_security_example`](https://github.com/EmilLindfors/a2a-rs/blob/master/a2a-rs/examples/v03_security_example.rs) | Security schemes on an agent card |
 
-- [HTTP Client/Server](examples/http_client_server.rs)
-- [SQLx Storage Demo](examples/sqlx_storage_demo.rs)
-- [Storage Comparison](examples/storage_comparison.rs)
+Run one from a clone of the repository:
 
-## Documentation
-
-Full API documentation is available on [docs.rs](https://docs.rs/a2a-rs).
+```bash
+cargo run -p a2a-rs --example quickstart --features full
+```
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
+[MIT](LICENSE)

@@ -1,8 +1,8 @@
 //! Converter between A2A Task/TaskStatus and MCP CallToolResult
 
 use crate::converters::MessageConverter;
-use crate::error::{A2aMcpError, Result};
-use a2a_rs::domain::{Message, Role, Task, TaskState};
+use crate::error::Result;
+use a2a_rs::domain::{Message, Role, Task, TaskState, TaskStateExt};
 use rmcp::model::{CallToolResult, ContentBlock};
 
 /// Converts between A2A Task and MCP CallToolResult
@@ -11,7 +11,12 @@ pub struct TaskResultConverter;
 impl TaskResultConverter {
     /// Convert A2A Task to MCP CallToolResult
     ///
-    /// Extracts the last agent message and any artifacts as the tool result.
+    /// Extracts the agent's last message and any artifacts as the tool result.
+    /// That message is the one in the task's status, or else the last one of the
+    /// agent's in the history: an agent may put its answer in either. A task
+    /// that has only artifacts is answered with those. What the user said is
+    /// never part of the result.
+    ///
     /// With an `output_schema` — the skill declared a structured result — a
     /// single data part in the agent's final message, or failing that in a
     /// single artifact, becomes the result's `structuredContent` beside the
@@ -27,21 +32,21 @@ impl TaskResultConverter {
         task: &Task,
         output_schema: Option<&serde_json::Value>,
     ) -> Result<CallToolResult> {
-        // Get history
-        let history = &task.history;
+        let is_suspended = task.status.state.is_interrupted();
+        let in_status = Self::status_message(task);
+        let in_history = task.history.iter().rev().find(|m| m.role == Role::Agent);
 
-        // Find the last agent message in the task
-        let agent_message = history
-            .iter()
-            .rev()
-            .find(|m| m.role == buffa::enumeration::EnumValue::Known(Role::ROLE_AGENT))
-            .or_else(|| history.last())
-            .ok_or_else(|| {
-                A2aMcpError::InvalidMessage("No messages in task history".to_string())
-            })?;
-
-        // Convert the message to MCP content
-        let mut content = MessageConverter::message_to_content(agent_message)?;
+        // What the agent asks comes last, next to how to answer it, and after
+        // whatever it said before that.
+        let question = in_status.filter(|_| is_suspended);
+        let answer = match question {
+            Some(question) => in_history.filter(|m| m.message_id != question.message_id),
+            None => in_status.or(in_history),
+        };
+        let mut content = match answer {
+            Some(message) => MessageConverter::message_to_content(message)?,
+            None => Vec::new(),
+        };
 
         // Add artifacts as additional content if available
         for artifact in &task.artifacts {
@@ -85,67 +90,64 @@ impl TaskResultConverter {
             }
         }
 
-        let is_input_required = task
-            .status
-            .as_option()
-            .map(|s| {
-                s.state
-                    == buffa::enumeration::EnumValue::Known(TaskState::TASK_STATE_INPUT_REQUIRED)
-            })
-            .unwrap_or(false);
+        use buffa::enumeration::EnumValue::Known;
+        let failure = match task.status.state {
+            Known(TaskState::Failed) => Some("The task failed."),
+            Known(TaskState::Rejected) => Some("The agent rejected the task."),
+            Known(TaskState::Canceled) => Some("The task was canceled."),
+            _ => None,
+        };
+        if let Some(failure) = failure
+            && content.is_empty()
+        {
+            content.push(ContentBlock::text(failure));
+        }
 
-        if is_input_required {
-            // The question the agent asked rides on the status, not in the
-            // history, so a suspended result that only read the history told
-            // the caller to answer without saying what.
-            let question = task
-                .status
-                .as_option()
-                .and_then(|s| s.message.as_option())
-                .filter(|q| q.message_id != agent_message.message_id);
+        if is_suspended {
             if let Some(question) = question {
                 content.extend(MessageConverter::message_to_content(question)?);
             }
-            let prompt = match Self::context(task) {
-                Some(context) => format!(
-                    "\n\n[Task suspended awaiting input. To continue, please call this tool again with `task_id`: '{}' and `context_id`: '{}', and provide the requested information in the `message` parameter.]",
-                    task.id, context
-                ),
-                None => format!(
-                    "\n\n[Task suspended awaiting input. To continue, please call this tool again with `task_id`: '{}' and provide the requested information in the `message` parameter.]",
-                    task.id
-                ),
+            let ids = match Self::context(task) {
+                Some(context) => {
+                    format!("`task_id`: '{}' and `context_id`: '{context}',", task.id)
+                }
+                None => format!("`task_id`: '{}'", task.id),
             };
-            content.push(ContentBlock::text(prompt));
+            content.push(ContentBlock::text(
+                if task.status.state == TaskState::AuthRequired {
+                    format!(
+                        "\n\n[Task suspended awaiting authorization. Once the user has given it, please call this tool again with {ids} and say so in the `message` parameter.]"
+                    )
+                } else {
+                    format!(
+                        "\n\n[Task suspended awaiting input. To continue, please call this tool again with {ids} and provide the requested information in the `message` parameter.]"
+                    )
+                },
+            ));
         } else if let Some(context) = Self::context(task) {
             content.push(ContentBlock::text(format!(
                 "[To continue this conversation, call this tool again with `context_id`: '{context}'.]"
             )));
         }
 
-        // Determine if the task completed successfully
-        let is_error = task
-            .status
-            .as_option()
-            .map(|s| {
-                matches!(
-                    s.state,
-                    buffa::enumeration::EnumValue::Known(TaskState::TASK_STATE_FAILED)
-                        | buffa::enumeration::EnumValue::Known(TaskState::TASK_STATE_REJECTED)
-                        | buffa::enumeration::EnumValue::Known(TaskState::TASK_STATE_CANCELED)
-                )
-            })
-            .unwrap_or(false);
-
-        let mut result = if is_error {
+        let mut result = if failure.is_some() {
             CallToolResult::error(content)
         } else {
             CallToolResult::success(content)
         };
         if output_schema.is_some() {
-            result.structured_content = Self::single_data_value(task, agent_message);
+            result.structured_content = Self::single_data_value(task, answer);
         }
         Ok(result)
+    }
+
+    /// What the agent says in the task's status.
+    ///
+    /// `None` for a message of the user's: an agent may set a task `Working` with
+    /// the message it took up, and that is not something it said.
+    pub(crate) fn status_message(task: &Task) -> Option<&Message> {
+        let message = task.status.message.as_option()?;
+        (message.role != Role::User).then_some(message)
     }
 
     /// The conversation `task` is in, if the agent named one.
@@ -156,7 +158,7 @@ impl TaskResultConverter {
     /// The one data part of `message`, or of the task's one artifact when the
     /// message has none. Two data parts is not "a structured result", it is
     /// two of them, and none is returned rather than the first.
-    fn single_data_value(task: &Task, message: &Message) -> Option<serde_json::Value> {
+    fn single_data_value(task: &Task, message: Option<&Message>) -> Option<serde_json::Value> {
         use a2a_rs::domain::generated::part;
         let data_parts = |parts: &[a2a_rs::domain::Part]| {
             let mut values = parts.iter().filter_map(|p| match &p.content {
@@ -169,10 +171,12 @@ impl TaskResultConverter {
                 None => first,
             }
         };
-        data_parts(&message.parts).or_else(|| match task.artifacts.as_slice() {
-            [artifact] => data_parts(&artifact.parts),
-            _ => None,
-        })
+        message
+            .and_then(|message| data_parts(&message.parts))
+            .or_else(|| match task.artifacts.as_slice() {
+                [artifact] => data_parts(&artifact.parts),
+                _ => None,
+            })
     }
 
     /// Create a simple success result from text
@@ -309,6 +313,95 @@ mod tests {
 
         let result = TaskResultConverter::task_to_result(&task, None).unwrap();
         assert!(result.is_error.unwrap_or(false));
+    }
+
+    fn message(role: Role, text: &str) -> Message {
+        Message::builder()
+            .role(role)
+            .parts(vec![Part::text(text.to_string())])
+            .message_id(text.to_string())
+            .build()
+    }
+
+    /// The texts of the result for a task the user started by asking "depth?",
+    /// and whether it is an error.
+    fn result_of(
+        state: TaskState,
+        status: Option<Message>,
+        said: &[Message],
+        artifact: Option<&str>,
+    ) -> (Vec<String>, bool) {
+        let mut history = vec![message(Role::User, "depth?")];
+        history.extend_from_slice(said);
+        let artifacts = artifact.map(|text| Artifact {
+            artifact_id: "a".to_string(),
+            parts: vec![Part::text(text.to_string())],
+            ..Default::default()
+        });
+        let task = Task::builder()
+            .id("t".to_string())
+            .context_id(String::new())
+            .status(TaskStatus::new(state, status))
+            .history(history)
+            .artifacts(artifacts.into_iter().collect())
+            .build();
+        let result = TaskResultConverter::task_to_result(&task, None).unwrap();
+        let texts = result.content.iter().filter_map(|c| c.as_text());
+        (
+            texts.map(|c| c.text.trim().to_string()).collect(),
+            result.is_error.unwrap_or(false),
+        )
+    }
+
+    /// The answer is what the agent said last, wherever it put it. An agent that
+    /// answered with its status, or with an artifact, had the caller's question
+    /// returned as the result.
+    #[test]
+    fn a_result_is_what_the_agent_said() {
+        let agent = |text| message(Role::Agent, text);
+        let note = [agent("diving")];
+
+        let (texts, error) = result_of(TaskState::Completed, Some(agent("1308 m")), &[], None);
+        assert_eq!((texts, error), (vec!["1308 m".to_string()], false));
+        let (texts, _) = result_of(TaskState::Completed, Some(agent("1308 m")), &note, None);
+        assert_eq!(texts, ["1308 m"]);
+        let (texts, _) = result_of(TaskState::Completed, None, &[], Some("1308 m"));
+        assert_eq!(texts, ["Artifact: 1308 m"]);
+
+        // Nothing of the agent's yet, and then nothing at all.
+        let taken_up = Some(message(Role::User, "depth?"));
+        assert_eq!(
+            result_of(TaskState::Working, taken_up, &[], None),
+            (Vec::new(), false)
+        );
+        let (texts, error) = result_of(TaskState::Failed, None, &[], None);
+        assert_eq!((texts, error), (vec!["The task failed.".to_string()], true));
+        let (texts, error) = result_of(TaskState::Canceled, Some(agent("no boat")), &[], None);
+        assert_eq!((texts, error), (vec!["no boat".to_string()], true));
+    }
+
+    /// A task that waits is answered with what the agent said and what it asks,
+    /// each once.
+    #[test]
+    fn a_suspended_result_ends_with_the_question() {
+        let agent = |text| message(Role::Agent, text);
+        let (note, question) = (agent("found two"), agent("which one?"));
+
+        let states = [TaskState::InputRequired, TaskState::AuthRequired];
+        for (state, said) in states
+            .into_iter()
+            .flat_map(|state| [(state, vec![note.clone()]), (state, vec![question.clone()])])
+        {
+            let (texts, error) = result_of(state, Some(question.clone()), &said, Some("a map"));
+            let expected: &[&str] = match said[0].message_id == question.message_id {
+                true => &["Artifact: a map", "which one?"],
+                false => &["found two", "Artifact: a map", "which one?"],
+            };
+            assert_eq!(texts[..texts.len() - 1], *expected);
+            let how = texts.last().unwrap();
+            assert!(how.starts_with("[Task suspended") && how.contains("`task_id`: 't'"));
+            assert!(!error);
+        }
     }
 
     #[test]

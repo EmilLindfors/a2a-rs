@@ -29,7 +29,7 @@ a2acli --url http://localhost:8137 card
 | Flag | Description |
 |---|---|
 | `-u, --url <URL>` (`--base-url`) | Agent base URL. Env: `A2A_URL`. |
-| `--transport <auto\|connectrpc\|jsonrpc>` | Wire transport. Default `auto` (negotiate from the agent card, ConnectRPC preferred, JSON-RPC 2.0 as interop fallback). |
+| `--transport <auto\|connectrpc\|jsonrpc\|grpc>` | Wire transport. Default `auto` (negotiate from the agent card: ConnectRPC, then JSON-RPC 2.0, then gRPC). With `grpc` the URL may be a bare `host:port`. |
 | `--auth <TOKEN>` | Bearer token. Env: `A2A_AUTH_TOKEN`. |
 | `--timeout <SECS>` | Timeout for a single request (not the whole wait for a reply — that is `send --wait-timeout`). |
 | `--json` | Emit raw JSON instead of human-readable output. |
@@ -130,9 +130,22 @@ gitignored for exactly this.
 | official `a2acli` → our `examples/jsonrpc_server` | HTTP+JSON | same set passes |
 | our `a2acli` → upstream `helloworld-server` | JSONRPC, negotiated from the card | `card`, `send`, `get`, `list`, `stream` pass |
 | our `a2acli` → upstream `helloworld-server` | JSONRPC, `--transport jsonrpc` | `send`, `list` pass |
-| either direction | GRPC | not crossed — upstream serves gRPC on `:50051`, we do not speak it |
+| either direction | GRPC | not crossed against this SDK; see the Python one below |
 
-`subscribe` and `cancel` are absent from the table because neither echo agent
+Run on 2026-12-25 against the official Python SDK 1.4.1 (`a2a-sdk` on PyPI). Its
+agent is a few lines on `DefaultRequestHandler`; ours is `jsonrpc_router`, or
+`HttpServer` for gRPC, over in-memory storage, with a handler that takes a second
+over its work:
+
+| Direction | Transport | Result |
+|---|---|---|
+| our `a2acli` → stock Python agent | JSONRPC, negotiated and forced | `card`, `send` (settled, `--no-wait`, a question, an answer that is a message), `get`, `list`, `cancel`, `stream` with and without `--resilient` pass |
+| official Python client → our agent | JSONRPC | every operation passes: send, stream, subscribe, get, list, cancel, the four on webhooks, the extended card. Each refusal is raised as its own exception, such as `TaskNotCancelableError` |
+| official Python client → our agent | HTTP+JSON | same set passes |
+| our `a2acli` → stock Python agent | GRPC, negotiated and forced | the same as over JSONRPC |
+| official Python client → our agent | GRPC | the same as over JSONRPC, each refusal as its own exception |
+
+`subscribe` and `cancel` are absent from the first table because neither echo agent
 leaves a task in a state where they apply: both answer synchronously, so a task
 is finished by the time either call reaches it, and both correctly return the
 spec's refusals (`-32004` unsupported-operation for subscribe, `-32002`
@@ -144,7 +157,7 @@ The official `a2acli` drops a JSON-RPC error on the *streaming* path. Such an
 error is HTTP 200 with a JSON body, and its SSE reader finds no frames, so the
 command prints nothing and exits 0. Visible two ways against our server: a
 `subscribe` on a finished task reports the refusal over HTTP+JSON (where the
-status is 501) and says nothing over JSON-RPC, and `stream` against a server
+status is not 200) and says nothing over JSON-RPC, and `stream` against a server
 with no streaming backend says nothing on either. Our client had the same bug
 until 2026-08-21 — see `CHANGELOG.md`.
 

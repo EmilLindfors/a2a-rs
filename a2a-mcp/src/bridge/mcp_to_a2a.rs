@@ -6,7 +6,10 @@ use crate::{
 };
 use a2a_llm::{ToolCall, ToolDefinition, ToolResult};
 use a2a_rs::{
-    domain::{AgentExtension, AgentSkill, Message, Part, Role, Task, TaskState, TaskStatus},
+    domain::{
+        AgentExtension, AgentSkill, Message, Part, Role, Task, TaskState, TaskStatus,
+        TaskStatusUpdateEvent,
+    },
     port::{AsyncMessageHandler, RequestContext},
 };
 use async_trait::async_trait;
@@ -216,6 +219,13 @@ impl rmcp::ClientHandler for ProgressClientHandler {
 ///
 /// Messages without this metadata key are forwarded unchanged to the inner
 /// [`AsyncMessageHandler`].
+///
+/// # The task of a call
+///
+/// A call to the server is one task, in the context of the message that asked for
+/// it. The bridge returns that task and stores it nowhere, so a client has it from
+/// the answer to `SendMessage` only: `GetTask`, `SubscribeToTask` and `CancelTask`
+/// do not find it. A client that hangs up cancels the call.
 #[derive(Clone)]
 pub struct McpToA2ABridge<H: AsyncMessageHandler> {
     /// The MCP client peer for calling tools and prompts
@@ -257,6 +267,71 @@ pub struct McpToA2ABridge<H: AsyncMessageHandler> {
 #[derive(Clone, Default)]
 pub struct ElicitationRouter {
     in_flight: Arc<std::sync::Mutex<HashMap<String, InFlight>>>,
+}
+
+/// The A2A task that the server is asked something for.
+#[derive(Debug, Clone)]
+struct AskingTask {
+    id: String,
+    /// The conversation the task is part of, and so is what the server says.
+    context_id: String,
+}
+
+impl AskingTask {
+    /// The task `message` is for. A server has written the context on it by now;
+    /// a caller that hands a message to the bridge itself may name none.
+    fn of(id: &str, message: &Message) -> Self {
+        Self::new(id, Some(message.context_id.clone()))
+    }
+
+    fn new(id: &str, context_id: Option<String>) -> Self {
+        Self {
+            id: id.to_string(),
+            context_id: context_id
+                .filter(|context_id| !context_id.is_empty())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        }
+    }
+
+    /// Something the agent says on this task.
+    fn reply(&self, text: String) -> Message {
+        Message::builder()
+            .role(Role::Agent)
+            .parts(vec![Part::text(text)])
+            .message_id(uuid::Uuid::new_v4().to_string())
+            .task_id(self.id.clone())
+            .context_id(self.context_id.clone())
+            .build()
+    }
+
+    /// One line of the server's while it works.
+    fn progress(&self, text: String) -> TaskStatusUpdateEvent {
+        TaskStatusUpdateEvent {
+            task_id: self.id.clone(),
+            context_id: self.context_id.clone(),
+            kind: "status-update".to_string(),
+            status: TaskStatus::new(TaskState::Working, Some(self.reply(text))),
+            metadata: None,
+        }
+    }
+
+    /// The task after `message`, with what the server `said` to it. The last of
+    /// that is the task's status too, for a client that asks for no history.
+    fn after(&self, message: &Message, state: TaskState, said: Vec<Message>) -> Task {
+        let mut history = vec![message.clone()];
+        history.extend(said.into_iter().map(|mut said| {
+            said.task_id = self.id.clone();
+            said.context_id = self.context_id.clone();
+            said
+        }));
+        let reply = history[1..].last().filter(|said| said.role == Role::Agent);
+        Task::builder()
+            .id(self.id.clone())
+            .context_id(self.context_id.clone())
+            .status(TaskStatus::new(state, reply.cloned()))
+            .history(history)
+            .build()
+    }
 }
 
 /// A `tools/call` open on the wire, and what has become of it since.
@@ -467,6 +542,8 @@ enum Resume {
     Task {
         mcp_task_id: String,
         poll_interval_ms: Option<u64>,
+        /// What the task has asked before, and been told.
+        answered: InputRequests,
     },
     /// The answer goes back to an elicitation the server raised while
     /// `tools/call` was still open. The call has been running all along; the
@@ -764,8 +841,9 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
 
         // A model's tool call has no task to park a question on: a server
         // that asks one gets no answer here, and the model is told so.
+        let task = AskingTask::new(task_id, None);
         match self
-            .call_mcp_tool(task_id, &params.name, args, None, None)
+            .call_mcp_tool(&task, &params.name, args, None, None)
             .await?
         {
             ToolOutcome::Complete(result) => Ok(LlmToolConverter::mcp_result_to_llm(&result)),
@@ -803,6 +881,15 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
                 None
             }
         }
+    }
+
+    /// Whether a message asks something of the MCP server, or answers what the
+    /// server asked on its task, rather than being the inner handler's.
+    fn is_for_server(&self, message: &Message) -> bool {
+        self.is_awaiting_input(&message.task_id)
+            || Self::extract_tool_call(message).is_some()
+            || Self::extract_prompt_call(message).is_some()
+            || Self::extract_resource_read(message).is_some()
     }
 
     /// Extract a typed prompt-call envelope from a message, if present.
@@ -849,7 +936,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
     /// comes back as `InputRequired` for the caller to turn into a task.
     async fn call_mcp_tool(
         &self,
-        task_id: &str,
+        task: &AskingTask,
         tool_name: &str,
         arguments: serde_json::Value,
         input_responses: Option<InputResponses>,
@@ -870,7 +957,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
         params.request_state = request_state;
 
         for round in 0..DEFAULT_MRTR_MAX_ROUNDS {
-            let response = match self.call_mcp_tool_once(task_id, params.clone()).await? {
+            let response = match self.call_mcp_tool_once(task, params.clone()).await? {
                 RoundOutcome::Answered(response) => response,
                 // The server asked mid-call. The question goes to the A2A
                 // side and the call stays open for its answer.
@@ -881,7 +968,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
                     });
                 }
             };
-            let result = match self.responded(task_id, tool_name, response).await? {
+            let result = match self.responded(task, tool_name, response).await? {
                 Responded::Outcome(outcome) => return Ok(outcome),
                 Responded::AskAgain(result) => result,
             };
@@ -913,7 +1000,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
     /// have to read one: the first call and the resumed one.
     async fn responded(
         &self,
-        task_id: &str,
+        task: &AskingTask,
         tool_name: &str,
         response: CallToolResponse,
     ) -> Result<Responded> {
@@ -930,9 +1017,10 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
                     created.task.task_id
                 );
                 self.watch_task(
-                    task_id,
+                    task,
                     created.task.task_id.clone(),
                     created.task.poll_interval_ms,
+                    InputRequests::new(),
                 )
                 .await
                 .map(Responded::Outcome)
@@ -955,13 +1043,14 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
     /// what a question mid-call means.
     async fn call_mcp_tool_once(
         &self,
-        task_id: &str,
+        task: &AskingTask,
         params: CallToolRequestParams,
     ) -> Result<RoundOutcome> {
+        let task_id = &task.id;
         let raised_rx = self.elicitations.opened(task_id);
 
         let round = self.clone();
-        let round_task = task_id.to_string();
+        let round_task = task.clone();
         let mut call = tokio::spawn(async move { round.one_round(&round_task, params).await });
 
         tokio::select! {
@@ -988,7 +1077,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
     /// runs.
     async fn one_round(
         &self,
-        task_id: &str,
+        task: &AskingTask,
         params: CallToolRequestParams,
     ) -> Result<CallToolResponse> {
         let tool_name = params.name.clone();
@@ -1006,32 +1095,21 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
             let actual_token = handle.progress_token.clone();
             let mut subscriber = self.progress_dispatcher.subscribe(actual_token).await;
             let sh = sh.clone();
-            let t_id = task_id.to_string();
+            let task = task.clone();
 
             let rx_task = tokio::spawn(async move {
                 use futures::StreamExt;
                 while let Some(notification) = subscriber.next().await {
-                    let msg_text = if let Some(total) = notification.total {
-                        format!("Progress: {}/{}", notification.progress, total)
-                    } else {
-                        format!("Progress: {}", notification.progress)
-                    };
+                    let mut msg_text = format!("Progress: {}", notification.progress);
+                    if let Some(total) = notification.total {
+                        msg_text.push_str(&format!("/{total}"));
+                    }
+                    if let Some(says) = &notification.message {
+                        msg_text.push_str(&format!(" ({says})"));
+                    }
 
-                    let progress_message = Message::builder()
-                        .role(Role::Agent)
-                        .parts(vec![Part::text(msg_text)])
-                        .message_id(uuid::Uuid::new_v4().to_string())
-                        .build();
-
-                    let update = a2a_rs::domain::TaskStatusUpdateEvent {
-                        task_id: t_id.clone(),
-                        context_id: uuid::Uuid::new_v4().to_string(),
-                        kind: "status-update".to_string(),
-                        status: TaskStatus::new(TaskState::Working, Some(progress_message)),
-                        metadata: None,
-                    };
-
-                    if let Err(e) = sh.broadcast_status_update(&t_id, update).await {
+                    let update = task.progress(msg_text);
+                    if let Err(e) = sh.broadcast_status_update(&task.id, update).await {
                         error!("Failed to broadcast progress status update: {:?}", e);
                     }
                 }
@@ -1088,11 +1166,18 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
     /// The server's `notifications/tasks` are not consumed: the bridge is
     /// seldom the session's client handler, and polling is how rmcp observes
     /// a task too.
+    ///
+    /// A server acknowledges an answer before its task has to show it, and
+    /// until then the task asks what is in `answered`, which nobody has to
+    /// answer again. A question is told by its key and what it asks, though a
+    /// key alone should do: a server that has one key for all its questions is
+    /// heard too.
     async fn watch_task(
         &self,
-        task_id: &str,
+        task: &AskingTask,
         mcp_task_id: String,
         poll_interval_ms: Option<u64>,
+        answered: InputRequests,
     ) -> Result<ToolOutcome> {
         let interval = std::time::Duration::from_millis(
             poll_interval_ms.unwrap_or(rmcp::task_manager::DEFAULT_POLL_INTERVAL_MS),
@@ -1114,23 +1199,27 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
                 .task;
             if detailed.task.status_message != last_status_message {
                 if let Some(text) = &detailed.task.status_message {
-                    self.broadcast_working(task_id, text.clone()).await;
+                    self.broadcast_working(task, text.clone()).await;
                 }
                 last_status_message = detailed.task.status_message.clone();
             }
             match detailed.payload {
                 TaskPayload::Working => {}
-                TaskPayload::InputRequired { input_requests } => {
-                    // The task is paused, not abandoned: the answer comes
-                    // through `tasks/update` on the next A2A message.
-                    guard.settled = true;
-                    return Ok(ToolOutcome::InputRequired {
-                        input_requests,
-                        resume: Resume::Task {
-                            mcp_task_id,
-                            poll_interval_ms,
-                        },
-                    });
+                TaskPayload::InputRequired { mut input_requests } => {
+                    input_requests.retain(|key, request| answered.get(key) != Some(request));
+                    if !input_requests.is_empty() || answered.is_empty() {
+                        // The task is paused, not abandoned: the answer comes
+                        // through `tasks/update` on the next A2A message.
+                        guard.settled = true;
+                        return Ok(ToolOutcome::InputRequired {
+                            input_requests,
+                            resume: Resume::Task {
+                                mcp_task_id,
+                                poll_interval_ms,
+                                answered,
+                            },
+                        });
+                    }
                 }
                 TaskPayload::Completed { result } => {
                     guard.settled = true;
@@ -1170,23 +1259,12 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
 
     /// Relay one line from the server as a `Working` status update on the
     /// A2A task, when there is a streaming handler to relay it through.
-    async fn broadcast_working(&self, task_id: &str, text: String) {
+    async fn broadcast_working(&self, task: &AskingTask, text: String) {
         let Some(sh) = &self.streaming_handler else {
             return;
         };
-        let message = Message::builder()
-            .role(Role::Agent)
-            .parts(vec![Part::text(text)])
-            .message_id(uuid::Uuid::new_v4().to_string())
-            .build();
-        let update = a2a_rs::domain::TaskStatusUpdateEvent {
-            task_id: task_id.to_string(),
-            context_id: uuid::Uuid::new_v4().to_string(),
-            kind: "status-update".to_string(),
-            status: TaskStatus::new(TaskState::Working, Some(message)),
-            metadata: None,
-        };
-        if let Err(e) = sh.broadcast_status_update(task_id, update).await {
+        let update = task.progress(text);
+        if let Err(e) = sh.broadcast_status_update(&task.id, update).await {
             error!("Failed to broadcast status update: {:?}", e);
         }
     }
@@ -1194,7 +1272,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
     /// The task for a tool call the server completed: the text as the
     /// agent's reply, each embedded or linked resource as an artifact,
     /// `isError` as `Failed`.
-    fn completed_task(task_id: &str, message: &Message, result: &CallToolResult) -> Task {
+    fn completed_task(task: &AskingTask, message: &Message, result: &CallToolResult) -> Task {
         let task_state = if result.is_error.unwrap_or(false) {
             TaskState::Failed
         } else {
@@ -1202,12 +1280,6 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
         };
 
         let message_text = MessageConverter::extract_text_from_content(&result.content);
-
-        let agent_message = Message::builder()
-            .role(Role::Agent)
-            .parts(vec![Part::text(message_text)])
-            .message_id(uuid::Uuid::new_v4().to_string())
-            .build();
 
         let mut artifacts = Vec::new();
         for content_item in &result.content {
@@ -1252,51 +1324,31 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
             }
         }
 
-        let task_builder = Task::builder()
-            .id(task_id.to_string())
-            .context_id(uuid::Uuid::new_v4().to_string())
-            .status(TaskStatus::new(task_state, None))
-            .history(vec![message.clone(), agent_message]);
-
-        if !artifacts.is_empty() {
-            task_builder.artifacts(artifacts).build()
-        } else {
-            task_builder.build()
-        }
+        let mut done = task.after(message, task_state, vec![task.reply(message_text)]);
+        done.artifacts = artifacts;
+        done
     }
 
     /// The task for a tool call the server paused: `InputRequired`, with the
     /// server's question as the status message. The next message on the
     /// task is the answer.
-    fn paused_task(task_id: &str, message: &Message, paused: &PausedCall) -> Task {
-        let question = Message::builder()
-            .role(Role::Agent)
-            .parts(vec![Part::text(render_questions(&paused.input_requests))])
-            .message_id(uuid::Uuid::new_v4().to_string())
-            .build();
-        Task::builder()
-            .id(task_id.to_string())
-            .context_id(uuid::Uuid::new_v4().to_string())
-            .status(TaskStatus::new(
-                TaskState::InputRequired,
-                Some(question.clone()),
-            ))
-            .history(vec![message.clone(), question])
-            .build()
+    fn paused_task(task: &AskingTask, message: &Message, paused: &PausedCall) -> Task {
+        let question = task.reply(render_questions(&paused.input_requests));
+        task.after(message, TaskState::InputRequired, vec![question])
     }
 
     /// A tool call's outcome as the task for it, holding the call when the
     /// server paused it.
     fn task_for(
         &self,
-        task_id: &str,
+        task: &AskingTask,
         message: &Message,
         tool: &str,
         arguments: &Value,
         outcome: ToolOutcome,
     ) -> Task {
         match outcome {
-            ToolOutcome::Complete(result) => Self::completed_task(task_id, message, &result),
+            ToolOutcome::Complete(result) => Self::completed_task(task, message, &result),
             ToolOutcome::InputRequired {
                 input_requests,
                 resume,
@@ -1307,27 +1359,13 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
                     resume,
                     input_requests,
                 };
-                let task = Self::paused_task(task_id, message, &paused);
-                self.paused
-                    .lock()
-                    .unwrap()
-                    .insert(task_id.to_string(), paused);
-                task
+                let asking = Self::paused_task(task, message, &paused);
+                self.paused.lock().unwrap().insert(task.id.clone(), paused);
+                asking
             }
             ToolOutcome::Cancelled => {
-                let note = Message::builder()
-                    .role(Role::Agent)
-                    .parts(vec![Part::text(format!(
-                        "tool '{tool}' was cancelled by the server"
-                    ))])
-                    .message_id(uuid::Uuid::new_v4().to_string())
-                    .build();
-                Task::builder()
-                    .id(task_id.to_string())
-                    .context_id(uuid::Uuid::new_v4().to_string())
-                    .status(TaskStatus::new(TaskState::Canceled, Some(note.clone())))
-                    .history(vec![message.clone(), note])
-                    .build()
+                let note = task.reply(format!("tool '{tool}' was cancelled by the server"));
+                task.after(message, TaskState::Canceled, vec![note])
             }
         }
     }
@@ -1338,14 +1376,14 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
     /// watched again.
     async fn resume_call(
         &self,
-        task_id: &str,
+        task: &AskingTask,
         paused: &PausedCall,
         responses: InputResponses,
     ) -> Result<ToolOutcome> {
         match &paused.resume {
             Resume::Retry { request_state } => {
                 self.call_mcp_tool(
-                    task_id,
+                    task,
                     &paused.tool,
                     paused.arguments.clone(),
                     (!responses.is_empty()).then_some(responses),
@@ -1356,6 +1394,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
             Resume::Task {
                 mcp_task_id,
                 poll_interval_ms,
+                answered,
             } => {
                 self.mcp_peer
                     .update_task(UpdateTaskParams::new(mcp_task_id.clone(), responses))
@@ -1365,13 +1404,12 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
                             "tasks/update for {mcp_task_id} failed: {e}"
                         ))
                     })?;
-                self.watch_task(task_id, mcp_task_id.clone(), *poll_interval_ms)
+                let mut answered = answered.clone();
+                answered.extend(paused.input_requests.clone());
+                self.watch_task(task, mcp_task_id.clone(), *poll_interval_ms, answered)
                     .await
             }
-            Resume::Elicitation => {
-                self.answer_elicitation(task_id, &paused.tool, responses)
-                    .await
-            }
+            Resume::Elicitation => self.answer_elicitation(task, &paused.tool, responses).await,
         }
     }
 
@@ -1379,10 +1417,11 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
     /// take up the call it has been holding open all along.
     async fn answer_elicitation(
         &self,
-        task_id: &str,
+        task: &AskingTask,
         tool_name: &str,
         mut responses: InputResponses,
     ) -> Result<ToolOutcome> {
+        let task_id = &task.id;
         let Some((answer, call)) = self.elicitations.take_parked(task_id) else {
             return Err(A2aMcpError::McpServer(format!(
                 "no call on task {task_id} is waiting for an answer"
@@ -1403,7 +1442,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
             A2aMcpError::McpServer(format!("the tool call did not finish: {join}"))
         })??;
 
-        match self.responded(task_id, tool_name, response).await? {
+        match self.responded(task, tool_name, response).await? {
             Responded::Outcome(outcome) => Ok(outcome),
             // The server asked again, this time through the result shape.
             Responded::AskAgain(result) => {
@@ -1608,12 +1647,38 @@ impl Listed {
 impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> AsyncMessageHandler
     for McpToA2ABridge<H>
 {
+    /// The inner handler's check, except that a message for the MCP server may
+    /// have no parts: what it asks for is in its metadata.
+    async fn validate_message(
+        &self,
+        message: &Message,
+    ) -> std::result::Result<(), a2a_rs::domain::error::A2AError> {
+        if message.parts.is_empty() && self.is_for_server(message) {
+            return Ok(());
+        }
+        self.inner_handler.validate_message(message).await
+    }
+
+    /// The inner handler's change, made to a message for the MCP server too:
+    /// its parts end up in the same history. One without parts has nothing to
+    /// change, and the inner handler may count on there being some.
+    async fn transform_message(
+        &self,
+        message: Message,
+    ) -> std::result::Result<Message, a2a_rs::domain::error::A2AError> {
+        if message.parts.is_empty() {
+            return Ok(message);
+        }
+        self.inner_handler.transform_message(message).await
+    }
+
     async fn process_message(
         &self,
         task_id: &str,
         message: &Message,
         ctx: &RequestContext,
     ) -> std::result::Result<Task, a2a_rs::domain::error::A2AError> {
+        let task = AskingTask::of(task_id, message);
         // Whatever this task was waiting on. A new tool call on the task
         // supersedes the question; any other message answers it.
         let paused = self.paused.lock().unwrap().remove(task_id);
@@ -1624,13 +1689,13 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> AsyncMessageHandler
         {
             info!("Detected MCP tool call request for tool: {}", tool_name);
             let outcome = self
-                .call_mcp_tool(task_id, &tool_name, arguments.clone(), None, None)
+                .call_mcp_tool(&task, &tool_name, arguments.clone(), None, None)
                 .await
                 .map_err(|e| {
                     error!("MCP tool call failed: {}", e);
                     e.to_a2a_error()
                 })?;
-            Ok(self.task_for(task_id, message, &tool_name, &arguments, outcome))
+            Ok(self.task_for(&task, message, &tool_name, &arguments, outcome))
         } else if let Some(paused) = paused {
             // The answer to a question the server asked on this task.
             info!(
@@ -1639,13 +1704,13 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> AsyncMessageHandler
             );
             let responses = answers_for(&paused.input_requests, message);
             let outcome = self
-                .resume_call(task_id, &paused, responses)
+                .resume_call(&task, &paused, responses)
                 .await
                 .map_err(|e| {
                     error!("MCP tool call failed after its input was answered: {}", e);
                     e.to_a2a_error()
                 })?;
-            Ok(self.task_for(task_id, message, &paused.tool, &paused.arguments, outcome))
+            Ok(self.task_for(&task, message, &paused.tool, &paused.arguments, outcome))
         } else if let Some(McpPromptCall {
             name: prompt_name,
             arguments,
@@ -1660,17 +1725,9 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> AsyncMessageHandler
             match self.call_mcp_prompt(&prompt_name, arguments).await {
                 Ok(result) => {
                     // Map the returned `PromptMessage`s to A2A messages
-                    let mut history = vec![message.clone()];
-                    for pm in &result.messages {
-                        history.push(prompt_message_to_a2a_message(pm));
-                    }
-
-                    Ok(Task::builder()
-                        .id(task_id.to_string())
-                        .context_id(uuid::Uuid::new_v4().to_string())
-                        .status(TaskStatus::new(TaskState::Completed, None))
-                        .history(history)
-                        .build())
+                    let said = result.messages.iter();
+                    let said = said.map(prompt_message_to_a2a_message).collect();
+                    Ok(task.after(message, TaskState::Completed, said))
                 }
                 Err(e) => {
                     error!("MCP prompt call failed: {}", e);
@@ -1680,12 +1737,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> AsyncMessageHandler
         } else if let Some(McpResourceRead { uri }) = Self::extract_resource_read(message) {
             info!("Detected MCP resource read request for: {}", uri);
             match self.read_resource_message(&uri, Role::Agent).await {
-                Ok(contents) => Ok(Task::builder()
-                    .id(task_id.to_string())
-                    .context_id(uuid::Uuid::new_v4().to_string())
-                    .status(TaskStatus::new(TaskState::Completed, None))
-                    .history(vec![message.clone(), contents])
-                    .build()),
+                Ok(contents) => Ok(task.after(message, TaskState::Completed, vec![contents])),
                 Err(e) => {
                     error!("MCP resource read failed: {}", e);
                     Err(e.to_a2a_error())

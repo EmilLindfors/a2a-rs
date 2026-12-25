@@ -29,6 +29,13 @@ struct FakeInner {
     scripts: Mutex<VecDeque<Option<Script>>>,
     calls: Mutex<u32>,
     seen_resume: Mutex<Vec<Option<String>>>,
+    /// What the agent says to a subscription there is no script for.
+    refusal: Option<fn() -> A2AError>,
+    /// What `get_task` finds.
+    task: Option<Task>,
+    /// Leave a stream open once its script has run, as an agent does that is
+    /// still waiting for something to say.
+    hold_open: bool,
 }
 
 #[derive(Clone, Default)]
@@ -41,6 +48,17 @@ impl FakeTransport {
         Self {
             inner: Arc::new(FakeInner {
                 scripts: Mutex::new(scripts.into()),
+                ..Default::default()
+            }),
+        }
+    }
+    /// An agent that turns every subscription down with `refusal`, once it has
+    /// run `scripts`.
+    fn refusing(scripts: Vec<Option<Script>>, refusal: fn() -> A2AError) -> Self {
+        Self {
+            inner: Arc::new(FakeInner {
+                scripts: Mutex::new(scripts.into()),
+                refusal: Some(refusal),
                 ..Default::default()
             }),
         }
@@ -99,7 +117,10 @@ impl Transport for FakeTransport {
         unimplemented!()
     }
     async fn get_task(&self, _: &str, _: Option<u32>) -> Result<Task, A2AError> {
-        unimplemented!()
+        self.inner
+            .task
+            .clone()
+            .ok_or_else(|| A2AError::Internal("connect failed".to_string()))
     }
     async fn cancel_task(&self, _: &str) -> Result<Task, A2AError> {
         unimplemented!()
@@ -147,8 +168,13 @@ impl Transport for FakeTransport {
             .lock()
             .unwrap()
             .push(last_event_id.map(|s| s.to_string()));
-        match self.inner.scripts.lock().unwrap().pop_front() {
-            Some(Some(script)) => Ok(Box::pin(futures::stream::iter(script))),
+        let script = self.inner.scripts.lock().unwrap().pop_front();
+        match (script, self.inner.refusal) {
+            (Some(Some(script)), _) if self.inner.hold_open => Ok(Box::pin(
+                futures::stream::iter(script).chain(futures::stream::pending()),
+            )),
+            (Some(Some(script)), _) => Ok(Box::pin(futures::stream::iter(script))),
+            (None, Some(refusal)) => Err(refusal()),
             _ => Err(A2AError::Internal("connect failed".to_string())),
         }
     }
@@ -198,6 +224,178 @@ async fn reconnect_threads_last_event_id() {
     assert!(matches!(items[1], StreamItem::Task(_)));
     // First connect carries no resume id; the reconnect echoes id 5.
     assert_eq!(fake.seen_resume(), vec![None, Some("5".to_string())]);
+}
+
+fn not_found() -> A2AError {
+    A2AError::TaskNotFound("t".to_string())
+}
+
+fn already_finished() -> A2AError {
+    A2AError::UnsupportedOperation("t has already finished".to_string())
+}
+
+fn completed(id: u64) -> StreamEvent {
+    let StreamItem::StatusUpdate(mut update) = working(id).item else {
+        unreachable!()
+    };
+    update.status = TaskStatus::new(TaskState::Completed, None);
+    StreamEvent::new(Some(id), StreamItem::StatusUpdate(update))
+}
+
+/// An agent that turns a subscription down would do so again. Asking fifteen
+/// more times took two minutes, and what came back at the end was not the
+/// agent's answer.
+#[tokio::test]
+async fn a_refusal_is_passed_on_and_not_retried() {
+    let fake = FakeTransport::refusing(vec![], not_found);
+    let items: Vec<_> =
+        subscribe_resilient(Arc::new(fake.clone()), "t", None, None, fast_policy(5))
+            .collect()
+            .await;
+
+    assert!(
+        matches!(items[..], [Err(A2AError::TaskNotFound(_))]),
+        "{items:?}"
+    );
+    assert_eq!(fake.calls(), 1);
+}
+
+/// ConnectRPC opens the stream first and refuses inside it.
+#[tokio::test]
+async fn a_refusal_inside_the_stream_is_passed_on_too() {
+    let fake = FakeTransport::with_scripts(vec![Some(vec![Err(not_found())])]);
+    let items: Vec<_> =
+        subscribe_resilient(Arc::new(fake.clone()), "t", None, None, fast_policy(5))
+            .collect()
+            .await;
+
+    assert!(
+        matches!(items[..], [Err(A2AError::TaskNotFound(_))]),
+        "{items:?}"
+    );
+    assert_eq!(fake.calls(), 1);
+}
+
+#[tokio::test]
+async fn giving_up_says_what_went_wrong() {
+    let fake = FakeTransport::with_scripts(vec![]);
+    let items: Vec<_> = subscribe_resilient(Arc::new(fake), "t", None, None, fast_policy(2))
+        .collect()
+        .await;
+
+    let [Err(error)] = &items[..] else {
+        panic!("{items:?}")
+    };
+    assert!(error.to_string().contains("connect failed"), "{error}");
+}
+
+/// The specification has an agent refuse a subscription to a task that has
+/// finished, so a task that does while the client is reconnecting ends with a
+/// refusal. The client asked to hear how it ends.
+#[tokio::test]
+async fn a_task_that_finished_during_the_gap_is_fetched() {
+    let StreamItem::Task(task) = terminal_task().item else {
+        unreachable!()
+    };
+    let mut fake = FakeTransport::refusing(vec![Some(vec![Ok(working(5))])], already_finished);
+    Arc::get_mut(&mut fake.inner).unwrap().task = Some(task);
+
+    let items: Vec<_> =
+        subscribe_resilient(Arc::new(fake.clone()), "t", None, None, fast_policy(5))
+            .collect()
+            .await;
+    let [Ok(first), Ok(last)] = &items[..] else {
+        panic!("{items:?}")
+    };
+    assert_eq!(first.event_id, Some(5));
+    assert!(matches!(last.item, StreamItem::Task(_)));
+    assert_eq!(fake.calls(), 2);
+}
+
+/// A task that had finished before anyone subscribed is a caller's mistake, not
+/// a gap, and is refused as it is without a retry policy.
+#[tokio::test]
+async fn a_task_that_had_already_finished_is_a_refusal() {
+    let fake = FakeTransport::refusing(vec![], already_finished);
+    let items: Vec<_> = subscribe_resilient(Arc::new(fake), "t", None, None, fast_policy(5))
+        .collect()
+        .await;
+    assert!(
+        matches!(items[..], [Err(A2AError::UnsupportedOperation(_))]),
+        "{items:?}"
+    );
+}
+
+/// A resumed stream opens with the task as it is now and goes on with what the
+/// client missed. When the task had finished meanwhile the snapshot was taken
+/// for the end, and everything after it was lost.
+#[tokio::test]
+async fn what_a_finished_task_sent_during_the_gap_is_delivered() {
+    let fake = FakeTransport::with_scripts(vec![
+        Some(vec![Ok(working(5))]),
+        Some(vec![Ok(terminal_task()), Ok(working(6)), Ok(completed(7))]),
+    ]);
+    let ids: Vec<_> = subscribe_resilient(Arc::new(fake.clone()), "t", None, None, fast_policy(5))
+        .map(|event| event.unwrap().event_id)
+        .collect()
+        .await;
+    assert_eq!(ids, [Some(5), None, Some(6), Some(7)]);
+    assert_eq!(fake.calls(), 2, "the task is over, so nothing reconnects");
+}
+
+/// An agent with nothing to replay may leave the stream open. The task is over
+/// all the same.
+#[tokio::test(start_paused = true)]
+async fn a_finished_task_ends_the_stream_even_if_the_agent_does_not() {
+    let mut fake = FakeTransport::with_scripts(vec![Some(vec![Ok(terminal_task())])]);
+    Arc::get_mut(&mut fake.inner).unwrap().hold_open = true;
+
+    let events = subscribe_resilient(Arc::new(fake), "t", None, Some(5), fast_policy(5)).count();
+    let count = tokio::time::timeout(Duration::from_secs(60), events)
+        .await
+        .expect("the stream ends");
+    assert_eq!(count, 1);
+}
+
+/// A connection that has died without a word looks like an agent that has
+/// nothing to say. Asking again is right for both, and is not a failure: this
+/// policy allows none.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_has_gone_quiet_is_opened_again() {
+    let transport = FakeTransport {
+        inner: Arc::new(FakeInner {
+            scripts: Mutex::new(
+                vec![
+                    Some(vec![Ok(working(1))]),
+                    Some(vec![]),
+                    Some(vec![]),
+                    Some(vec![Ok(terminal_task())]),
+                ]
+                .into(),
+            ),
+            hold_open: true,
+            ..Default::default()
+        }),
+    };
+    let mut stream =
+        subscribe_resilient(Arc::new(transport.clone()), "t", None, None, fast_policy(0));
+
+    let hour = Duration::from_secs(60 * 60);
+    let items = tokio::time::timeout(hour, collect(&mut stream))
+        .await
+        .expect("the subscription went on listening to a dead connection");
+
+    assert_eq!(items.len(), 2);
+    let resumed_from = Some("1".to_string());
+    assert_eq!(
+        transport.seen_resume(),
+        [
+            None,
+            resumed_from.clone(),
+            resumed_from.clone(),
+            resumed_from
+        ]
+    );
 }
 
 async fn collect(stream: &mut EventStream) -> Vec<StreamItem> {

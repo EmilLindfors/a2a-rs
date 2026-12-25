@@ -306,6 +306,228 @@ them are worth knowing before touching this again:
   connection — so a ten-connection pool would be ten empty databases and the
   second query would not see the first one's table. `pooled_url` pins one.
 
+**A status was set when its history row says it was.** (2026-12-25)
+
+`tasks` holds what a task's status is and nothing about when, and `row_to_task`
+filled the gap with the clock, so a finished task's status time moved on every
+read (#146). Three places could have held it:
+
+- `tasks.updated_at` moves on every write to the row, and keeping an artifact is
+  one. It is when the task was last touched, not when it reached this status.
+- A `status_timestamp` column would be right for the rows a current build writes
+  and wrong for any that 0.12.2 updates beside it. During a rolling deploy that
+  build would set the new state and leave the column holding the last one's time.
+- The newest `task_history` row is written for every status by every build there
+  has been, so old rows and a mixed fleet both read correctly. That is the one.
+
+It holds only while the two rows are written together, so `write_status` is a
+transaction and the one place either is written. The cost is one index lookup
+per task returned. On PostgreSQL the row takes `statement_timestamp()` rather
+than the column's `now()`: `now()` is when the transaction opened, and one that
+then waited for the task's row would record a time before the status it replaced.
+
+**A listing reads the status history backwards.** (2026-12-25)
+
+`ListTasks` has to sort by status time and page by cursor, and since the entry
+above the status time is on the newest `task_history` row. So the listing starts
+there: `task_history` from the newest row down its `timestamp` index, keeping a
+row when no later one belongs to the same task, stopping when the page is full.
+No migration, and at 100,000 tasks with four statuses each a page takes 0.3 ms
+on SQLite and 1 ms on PostgreSQL, however deep. Sorting the tasks took 128 and
+20.
+
+Three things that look like they could be simpler:
+
+- **The token holds the time as the store wrote it.** SQLite compares text, and
+  a file two builds have written to spells one moment two ways, `…:05` and
+  `…:05.000`. A token made from the parsed time returns every task that shares
+  the older spelling's second again, on every page after it.
+- **SQLite is told which table to read first** once a filter matches more than a
+  couple of thousand tasks. It keeps no statistics, takes `status_state = ?` to
+  match few rows because the column is indexed, and sorts all of them, which for
+  `completed` is most of the store: 530 ms against 0.3. The count the response
+  needs anyway is what decides.
+- **A task with no history row is given one at startup**, next to the 004
+  backfill. The listing would not see it otherwise, and an older build could
+  leave one by stopping between its two writes.
+
+**Webhooks are read from the database each time a task has news.** (2026-12-25)
+
+`SqlxTaskStorage` stored webhooks and called them from a copy in memory, which
+only the process that set one had. Loading the copy at startup would have fixed
+the restart and not the replica, and a copy that expires calls a webhook for a
+while after it was deleted, which the specification rules out. So there is no
+copy. It costs one read by primary key for every update of every task, next to
+the write that made the update.
+
+**A webhook named in a message is set before its task has any news.** (2026-12-25)
+
+The handler creates the task and announces its first update in one go. Setting
+the webhook afterwards misses that update, and beforehand there was no task for
+the foreign key to find. `TaskService` now creates the task when the store asks
+for one, and only then, so a webhook that is refused leaves no task behind. A
+handler may no longer read "a message that named no task" as "no task yet",
+which is why the port tells it to ask `exists`.
+
+**A webhook's id is its own within its task.** (2026-12-25)
+
+The key was the id alone, and clients choose it. It is `(task_id, id)` since
+migration 010. An extra column for the client's id would have let an older build
+on the same PostgreSQL database go on setting webhooks, since its upsert says
+`ON CONFLICT (id)`. That build would also have been shown an id the client does
+not know, and a webhook deleted through it would have stayed, without a word.
+Setting one fails there instead, and says so. SQLite's `INSERT OR REPLACE` names
+no key and works on either.
+
+**A webhook on this machine is fine until strangers can name one.** (2026-12-25)
+
+The specification asks an agent to refuse webhooks on local and private addresses
+(§13.2). Refusing them for everyone would end development against `localhost` and
+break a fleet that shares a machine or a network. So it is a sender to choose,
+`HttpPushNotificationSender::public_only`, where strangers can send a message.
+
+It checks the address in the client's resolver, which hands out the one that is
+connected to. A check of the name when the webhook is set is worth little by
+itself, since the name's owner can point it somewhere else a minute later. There
+are two ways around a resolver. A redirect can name an address outright, and no
+sender follows one. A proxy looks names up by itself, and this sender uses none.
+
+**Passing against one foreign SDK says little about the next.** (2026-12-25)
+
+`a2acli` passed against upstream's Rust `helloworld-server` in August, and in
+December could not make one call to a stock agent on the official Python SDK.
+Nothing here had changed. The specification has an agent read a request without
+`A2A-Version` as 0.3 (§3.6.2); the Python server does, and the Rust one did not
+look. The two servers we had read event streams from both end a line with `\n`,
+and the Python one's SSE library ends it with `\r\n`.
+
+So `foreign_agent_test.rs` holds a hand-written agent that does what the Python
+SDK does and our own server does not. A client tested only against this crate's
+server cannot tell agreeing with the specification from agreeing with itself.
+
+**A timeout is for an answer, and a stream is not one.** (2026-12-25)
+
+`connectrpc` holds a call to its deadline as a whole, streams included, as gRPC
+does, and `ClientConfig::with_default_timeout` gives every call one. So neither
+client sets a default: a request with one answer brings its timeout along, and a
+subscription has to be opened in that time and then has none. It took this long
+to be seen because `subscribe_resilient` reconnects, resumes and says nothing.
+
+What the deadline did do was notice a connection that had died without a word.
+That is now said as what it is: `subscribe_resilient` subscribes again after five
+minutes of silence. It cannot be left to the socket, because `connectrpc`'s client
+has no TCP keepalive and no way to ask for it (reqwest, under the JSON-RPC
+client, turns it on by itself).
+
+**An answer without a task is a completed task without an id.** (2026-12-25)
+
+`Transport::send_task_message` returns a `Task`, and an agent is free to answer
+with a message and make none. An enum would put a second case in front of every
+caller, and all of them would do the same with it: show what the agent said. The
+`id` stays empty because any other would be made up, and a caller would go and
+ask the agent about it.
+
+**Listen first, then read the task.** (2026-12-25)
+
+`subscribe` read the task and then opened its stream. A task that finished in
+between was read as working, and its last event went out before anyone was
+listening, so the caller waited for an end that had already been announced. The
+other order can deliver an update that the task it read already shows, which a
+reader has to cope with in any case: a streamed message replays everything since
+it was sent after the task it returns. Twice is better than never.
+
+**A subscription that is refused is over, unless the task is.** (2026-12-25)
+
+`subscribe_resilient` treated every failure as a dropped connection. Most
+refusals would only be repeated, so they are passed on. One is news instead: an
+agent refuses a subscription to a finished task, and a client that has been
+following that task is waiting to hear exactly that. So `UnsupportedOperation`
+after a disconnect fetches the task and ends the stream with it. On the first
+attempt it is passed on, since a caller that subscribes to a finished task has
+made a mistake and `Transport::subscribe_to_task` says so too.
+
+**A page asks for a task that is already over, and that is no mistake.** (2026-12-25)
+
+It sends a message, is told the id of the task, and asks for its updates. An agent
+that answers at once is done in between. So `WebA2AClient::follow` reads the task
+after any refusal, without a look at which one it is. An agent without streaming
+refuses, every agent does once the task is over, and the Python SDK's older
+handler calls a task unknown that nobody is at work on. How the task stands
+settles all three.
+
+It goes on reading until the task has ended. `a2acli` stops when the task has
+settled, because it has shown the question by then and exits. A page stays open,
+and the answer may come from another one.
+
+Only when the task cannot be read either is there an error, and then it is the
+refusal. The page gets its name and code and the log the rest, because an error's
+text can hold an address or a path, and a page is where anyone can read it.
+
+**One table of errors, and it is 1.0.1's.** (2026-12-25)
+
+The specification gives each error a JSON-RPC code, a gRPC status and an HTTP
+status (§5.4). 1.0.0 made a task that cannot be canceled a 409 and most refusals
+`UNIMPLEMENTED`; 1.0.1 made them 400 and `FAILED_PRECONDITION`, and the official
+Python SDK followed. A client cannot say which of the two it was written for,
+since a patch version does not count in `A2A-Version`, so there is one table to
+answer from, and it is the later one.
+
+In it the HTTP status is always the one Connect gives the gRPC status, so
+`connect_code` is the whole table and HTTP+JSON reads its statuses there. Six of
+the nine errors are then the same 400 `FAILED_PRECONDITION`. What tells them
+apart is `ErrorInfo.reason`, and another SDK's client goes by nothing else, so a
+reason spelled our own way is an error it does not know.
+
+**gRPC is served without being offered.** (2026-12-25)
+
+`connectrpc` answers gRPC wherever it answers Connect, so an `HttpServer` always
+could, and what was missing were the errors: the A2A code travels in a detail of
+our own, which no other SDK reads. They carry Google's `ErrorInfo` beside it now.
+
+The card says nothing of it unless the agent does. gRPC needs HTTP/2 from end to
+end, and a proxy that speaks HTTP/1.1 to the agent is common. A client that prefers
+gRPC would pick the interface and fail where ConnectRPC and JSON-RPC work. Nor
+could we fill in the address: the specification's cards give a URL and the Python
+SDK's give `host:port`, because that is what its gRPC library takes. The client
+reads both.
+
+**A refused stream is a stream with a refusal in it.** (2026-12-25)
+
+A gRPC server that refuses a call before it answers anything may put the status in
+the response's headers. `connectrpc` puts the code and the message there and the
+details in the trailers, and its client reads the headers and stops. So every
+refusal of a subscription lost the one thing that tells `UnsupportedOperation`
+from a task that cannot be canceled. `ConnectRpcAdapter` opens the stream and ends
+it with the refusal, which puts all of it in the trailers.
+
+**A request that names no version is taken for one in ours.** (2026-12-25)
+
+The specification has a server read it as 0.3 (§3.6.2), and one that speaks only
+1.0 would then refuse it. Every release of this crate so far leaves the header
+out, as does everyone with a `curl` command, and all of them speak 1.0. Refusing
+them would break each deployed client on the day its agent is upgraded, to turn
+away 0.3 clients whose method names give them away anyway. It can change once
+clients that send the header are what is out there.
+
+**A handler says whether its work outlives the request.** (2026-12-25)
+
+A `Responder` answered inside the request that brought the message, so a client
+that timed out took a minute of a model's work with it and left the task
+`Working`. The service could spawn every handler and be done with it. But a
+dropped call is how some of them learn that nobody is waiting:
+`McpToA2ABridge` cancels the MCP server's work then, and keeps no task that
+the answer could be written to later. Only the handler knows, so it says so with
+`outlives_request`, and one that says nothing is treated as before.
+
+A server that leaves such a call still has to know that there is a task to answer
+with. It goes by an update that it heard, or, when it has waited long enough, by
+what the store has. An answer straight away would need neither, but the streaming
+backend of the service and that of the handler can be two, and then the end of
+the task is never heard. A test of ours was wired like that, and it worked.
+
+An error goes to the client if that is still there, and to the task either way.
+The official Python SDK does the same.
+
 **A database belongs to one agent.** (2026-08-16)
 
 The schema has no agent column and no tenant column — tasks are keyed by a
@@ -389,6 +611,39 @@ Headers only. An API key in a query parameter is a credential in every access
 log and referrer, and the middleware does not read one; `with_extractors` is
 the escape hatch for an embedder who has decided otherwise.
 
+Amended 2026-12-25: a key is read from where the scheme says it is, a cookie and
+the query included. `with_extractors` was in a private module, so nobody could
+use the hatch, and `ApiKeyAuthenticator::cookie` and `::query` put a card up that
+says where the key goes over a server that did not look there. That is the
+failure this note is about. Whoever calls `query` has decided, and its
+documentation says what a key in a URL costs. The query is read for a scheme that
+says `query` and for no other, because `OAuth2Extractor` finds an `access_token`
+there. An HTTP scheme is read by its name, so an embedder's authenticator for
+Basic can be reached, and `none`, which `NoopAuthenticator` declares, asks for
+nothing.
+
+**A claim that is required has to be there.** (2026-12-25)
+
+`jsonwebtoken` compares a token's `iss` and `aud` with the values it is given, if
+the token has them. A token without them passes unless `required_spec_claims`
+names them as well, and `nbf` is ignored unless `validate_nbf` is set.
+`JwtAuthenticator::with_issuer` and `with_audience` did one half, and no test
+called either. A key that signs for several services signs tokens that name no
+audience, and each of those was good here.
+
+`authenticate` reads the claims as a map. `Claims` asks for an `iat` and for one
+`aud`, neither of which RFC 7519 does, so a token in order was refused as
+malformed. The struct is public, and stays as it is for signing.
+
+**The log says why a caller was refused, the answer what to present.** (2026-12-25)
+
+A 401 is the same for a wrong token and for an authorization server that is down.
+The client can do nothing with the difference, and is told only which scheme to
+use, in `WWW-Authenticate`. The operator can, and the middleware used to drop what
+the authenticator said, so nobody could tell the two apart. It is a warning in the
+log now. The authenticators' errors name no credential, and
+`auth_refusal_log_test` holds them to that.
+
 **Two authenticators for one OIDC provider, because the credential differs.**
 (2026-08-17)
 
@@ -412,6 +667,13 @@ The key set is refetched only on a token naming a key we do not have, and at
 most once a minute. That failure is what a rotation looks like — and also what a
 flood of junk tokens looks like, which is why the floor is there rather than a
 refetch per failure.
+
+Amended 2026-12-25: the floor counted the fetches that succeeded. A provider that
+was down was asked again for every junk token, and callers who came together
+after a rotation each made a request. A failure counts now, and whoever comes
+while the provider is being asked waits for that answer. The algorithm is checked
+against what the provider's metadata lists, since `openidconnect` takes RS256
+alone unless it is told more. It refuses an unsigned token whatever the list says.
 
 **`load` returns the digest and the tail together.** Splitting the conversation
 into an `AsyncContextHistory` port and an `AsyncContextDigest` port reads
@@ -846,6 +1108,12 @@ draft the TODO item was written against: there is no per-call opt-in, so
 declaring the extension means any tool may answer with a task, and the
 bridge handles one wherever it calls a tool.
 
+Amended 2026-12-25: the transport stores nothing of what `process_message`
+returns. A client is handed the bridge's task, and `GetTask` then says that there
+is none. `SubscribeToTask` says the same, so over the wire nobody can read the
+updates while the call runs. The call still has to be watched inside the request,
+as there is nowhere to put its result later. `TODO.md` has what it would take.
+
 **A 2026-07-28 client's capabilities are on the request, not the
 handshake.** (2026-09-07) Under the discover lifecycle
 `Peer::peer_info()` is not filled from `initialize`; each request carries
@@ -853,6 +1121,21 @@ the client's capabilities in its metadata, and
 `RequestContext::client_capabilities()` reads whichever is there. A
 server that reads `peer_info()` to decide whether it may elicit or make
 a task sees `None` for exactly the clients that can do both.
+
+**A call made again names its task, and proves nothing by it.** (2026-12-25)
+At 2026-07-28 a server asks by answering the call with an `InputRequiredResult`,
+and the client makes the call again with the answer and the `requestState` it was
+given. That state is the A2A task's id, as it is. The spec wants a signature on a
+state that a client could change to reach something, and here it can: another
+task. But the tool takes a `task_id` argument, and a client that names another
+task there gets as far. What it may do with that task is the agent's to say, in
+both. A key would have to be shared by every replica of the bridge and outlive a
+restart, to keep out nobody.
+
+Nothing is kept between the two calls, so a client that never comes back costs
+nothing, and a new bridge can take the answer when its backend can read the task.
+`McpToA2ABridge` does hold a paused call, because an A2A message has nowhere to
+carry the state.
 
 
 ---
@@ -923,6 +1206,18 @@ The axum here is 0.8 now, matching the rest of the workspace. `askama_web` is
 the shape that avoids the question entirely — a feature per framework *version*,
 so the dependent picks — and is worth copying if this crate ever grows a second
 integration.
+
+**A test behind a feature passes by not being there.** (2026-12-25)
+`storage_parity_test` exists to hold the stores to each other, and CI ran it with
+the in-memory store alone. The workspace job builds a2a-rs with whatever features
+the other crates turn on, which leaves out `auth`, `sqlite` and `postgres`, and a
+`#[cfg]` that is off does not say so: the file compiles, and fewer tests pass. The
+PostgreSQL job had the features and a list of files to run. 159 of 570 tests ran in
+neither. That job runs all of them now, and without a list.
+
+What the count of a green job is worth has to be compared with something.
+`cargo test -p a2a-rs --features full` is the whole suite, and the workspace job
+is not.
 
 **Cargo silently skips a binary whose `required-features` are not all enabled.**
 It does not warn on `cargo install`; you simply do not get the binary. This is
@@ -1051,12 +1346,37 @@ task when the request future is dropped, and that only works while the call
 cancel-on-disconnect. A task-mode call gives it up deliberately: the task
 outlives the request by design, and `tasks/cancel` is how it is stopped.
 
+Amended 2026-12-25: rmcp never drops that future. It spawns each handler, and a
+cancelled request or a closed connection only cancels the request's token. So
+`while_wanted` watches the token and drops the call itself. Before that, the only
+calls the guard cancelled were those that failed halfway.
+
 `Drive` is what the two paths differ by — `InRequest` with the peer, the
 progress token and whether the client can be elicited, or `AsTask` with the
 peer. It is owned rather than borrowed from the `RequestContext` so the call
 can be spawned. Everything else is one `call_skill`, which used to hold a
 verbatim copy of the message loop per code path, and a copy is where a feature
 lands on one path and not the other.
+
+**A call returns for an authorization, a task goes on listening.** (2026-12-25)
+An agent that needs one says so with `AuthRequired`, and may go on by itself when
+the user has given it, without another message. So waiting looks right, and the
+bridge did. But the user acts only when told to, and a call tells nobody anything
+until it returns: it ran into the client's timeout, and the text saying where to
+sign in was lost. A client that holds a task reads the state and the text with
+`tasks/get`, so there the bridge keeps listening for the agent to go on.
+
+The call does not raise an elicitation for it, as it does for `InputRequired`.
+MCP forbids asking for a credential with a form, and the agent's text may do just
+that.
+
+**A question is named by the message that asks it.** (2026-12-25) The tasks
+extension wants a key for each question that is not used for another while the
+task lives. A counter is the obvious one, and somebody has to keep it: a bridge
+forgets it at a restart, and two bridges in front of one agent count apart. The
+A2A message that asks has an id of its own, and whoever reads the task finds the
+same one. An agent that asks again under an id it has used gets what the fixed
+key got, a client that takes the question for answered.
 
 **A detached call has to write down what happened to it.** (2026-09-07) Two
 holes, both from nobody waiting on the return value. The task id is handed to
@@ -1412,6 +1732,11 @@ not start doing so for eight lines. It takes
 `&dyn Error` rather than `&reqwest::Error` so the SSE stream's
 `EventStreamError` wrapper is covered by the same rule — a wrapper is exactly
 where a cause chain gets lost.
+
+Amended 2026-12-25: it is `describe_error` in `a2a-rs`, and used for what
+`openidconnect` returns as well. A provider that could not be reached was
+`Request failed`, and a token signed with an algorithm that is not accepted was
+`Signature verification failed`.
 
 **A ConnectRPC stream error is the end of the stream.** (2026-09-23)
 From `connectrpc` 0.9, `ServerStream::message()` returns every terminal

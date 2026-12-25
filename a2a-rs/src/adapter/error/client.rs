@@ -1,6 +1,6 @@
 //! Error types for client adapters
 
-use crate::adapter::error::describe_transport_error;
+use crate::adapter::error::describe_error;
 use crate::domain::A2AError;
 use std::io;
 use thiserror::Error;
@@ -34,7 +34,8 @@ pub enum HttpClientError {
 /// the builder, and since reqwest 0.13 the builder fails on a machine with no
 /// CA bundle ("No CA certificates were loaded from the system") — a
 /// deployment fault, which is an error to report, not a panic to hit in a
-/// constructor. Every reqwest client in this crate comes through here.
+/// constructor. Every reqwest client in this crate that needs nothing else set
+/// comes through here.
 #[cfg(any(feature = "http-client", feature = "jsonrpc-client"))]
 pub(crate) fn http_client() -> Result<reqwest::Client, A2AError> {
     reqwest::Client::builder()
@@ -49,10 +50,9 @@ impl From<HttpClientError> for A2AError {
         match error {
             // Flattened to a string here, so the cause has to come with it —
             // `reqwest::Error` prints none of it on its own.
-            HttpClientError::Reqwest(e) => A2AError::Internal(format!(
-                "HTTP client error: {}",
-                describe_transport_error(&e)
-            )),
+            HttpClientError::Reqwest(e) => {
+                A2AError::Internal(format!("HTTP client error: {}", describe_error(&e)))
+            }
             HttpClientError::Io(e) => A2AError::Io(e),
             HttpClientError::Request(msg) => {
                 A2AError::Internal(format!("HTTP request error: {}", msg))

@@ -12,8 +12,9 @@ async fn test_sse_stream_reconnection_logic() {
     // We mock the ConnectRPC endpoint to always return 500 Internal Server Error
     // This will cause `subscribe_to_task` to fail and trigger the retry logic.
     Mock::given(method("POST"))
-        .and(path("/a2a.v1.AgentService/SubscribeToTask"))
+        .and(path("/lf.a2a.v1.A2AService/SubscribeToTask"))
         .respond_with(ResponseTemplate::new(500))
+        .expect(2..)
         .mount(&mock_server)
         .await;
 
@@ -34,11 +35,8 @@ async fn test_sse_stream_reconnection_logic() {
     })
     .await;
 
-    // We can verify that the mock server received multiple requests (initial + retries)
-    // In 3 seconds, with 500ms, 1s, 2s backoff, it should make at least 2 or 3 requests.
-    let requests = mock_server.received_requests().await.unwrap();
-    assert!(
-        requests.len() > 1,
-        "Should have received multiple requests due to retry logic"
-    );
+    // In 3 seconds, with 500ms, 1s, 2s backoff, it should make at least 2 or 3
+    // requests. Verified on the mock itself: a request to any other path is a
+    // 404, which says there is no such method and is not worth another try.
+    mock_server.verify().await;
 }

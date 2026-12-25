@@ -1,4 +1,5 @@
 use crate::domain::error::A2AError;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -160,10 +161,10 @@ impl TaskStatus {
         }
     }
 
-    pub fn timestamp_utc(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.timestamp.as_option().and_then(|t| {
-            chrono::DateTime::<chrono::Utc>::from_timestamp(t.seconds, t.nanos as u32)
-        })
+    pub fn timestamp_utc(&self) -> Option<DateTime<Utc>> {
+        self.timestamp
+            .as_option()
+            .and_then(|t| DateTime::from_timestamp(t.seconds, t.nanos as u32))
     }
 }
 
@@ -186,6 +187,9 @@ pub struct TaskQueryParams {
 }
 
 /// Parameters for listing tasks with filtering and pagination.
+///
+/// The methods read a value the way every store has to: [`Self::page_limit`],
+/// [`Self::history_limit`] and [`Self::status_since`].
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ListTasksParams {
     #[serde(skip_serializing_if = "Option::is_none", rename = "contextId")]
@@ -209,7 +213,51 @@ pub struct ListTasksParams {
     pub metadata: Option<Map<String, Value>>,
 }
 
-/// Result object for tasks/list method.
+impl ListTasksParams {
+    /// How many tasks a page holds: 50 unless the caller asked for another
+    /// number, which is held between 1 and 100.
+    pub fn page_limit(&self) -> i32 {
+        self.page_size.unwrap_or(50).clamp(1, 100)
+    }
+
+    /// How many of its latest messages each task is listed with. None at all
+    /// unless the caller asked for some.
+    pub fn history_limit(&self) -> Result<u32, A2AError> {
+        Ok(history_limit(self.history_length)?.unwrap_or(0))
+    }
+
+    /// The time from which a task's status has to have been set, that time
+    /// included.
+    pub fn status_since(&self) -> Result<Option<DateTime<Utc>>, A2AError> {
+        let Some(since) = &self.status_timestamp_after else {
+            return Ok(None);
+        };
+        match DateTime::parse_from_rfc3339(since) {
+            Ok(since) => Ok(Some(since.with_timezone(&Utc))),
+            Err(e) => Err(A2AError::ValidationError {
+                field: "status_timestamp_after".to_string(),
+                message: format!("must be an RFC 3339 time, got {since:?}: {e}"),
+            }),
+        }
+    }
+}
+
+/// How many messages a `history_length` asks for. It is signed on the wire, and
+/// a negative one asks for nothing that could be sent.
+pub(crate) fn history_limit(history_length: Option<i32>) -> Result<Option<u32>, A2AError> {
+    let Some(asked) = history_length else {
+        return Ok(None);
+    };
+    match u32::try_from(asked) {
+        Ok(limit) => Ok(Some(limit)),
+        Err(_) => Err(A2AError::ValidationError {
+            field: "history_length".to_string(),
+            message: format!("must not be negative, got {asked}"),
+        }),
+    }
+}
+
+/// One page of a listing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListTasksResult {
     pub tasks: Vec<Task>,
@@ -232,6 +280,20 @@ pub struct GetTaskPushNotificationConfigParams {
     pub push_notification_config_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
+}
+
+#[cfg(feature = "server")]
+impl GetTaskPushNotificationConfigParams {
+    /// The answer when a task has no such config. `TaskNotFound` is what the
+    /// protocol specifies for it, there being no error of its own.
+    pub(crate) fn not_found(&self) -> A2AError {
+        let id = self.push_notification_config_id.as_deref();
+        A2AError::TaskNotFound(format!(
+            "Push notification config not found for task {}{}",
+            self.id,
+            id.map(|id| format!(" with id {id}")).unwrap_or_default()
+        ))
+    }
 }
 
 /// Parameters for listing all push notification configs for a task.
@@ -493,7 +555,7 @@ impl Task {
 /// passes that version back on a conditional update
 /// ([`AsyncTaskVersioning::update_status_checked`](crate::port::AsyncTaskVersioning::update_status_checked));
 /// if another writer advanced the task in between, the update fails with
-/// [`A2AError::VersionConflict`](crate::domain::A2AError::VersionConflict) instead
+/// [`A2AError::VersionConflict`] instead
 /// of silently clobbering it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VersionedTask {

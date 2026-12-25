@@ -9,7 +9,7 @@ pub enum ClientError {
     #[error("A2A protocol error: {0}")]
     A2AError(#[from] a2a_rs::A2AError),
 
-    /// WebSocket is not configured
+    /// WebSocket is not configured. Nothing returns this: the WebSocket transport is gone.
     #[error(
         "WebSocket client not configured. Actionable Suggestion: Ensure that a WebSocket interface is defined in preferred_transport or additional_interfaces on the agent card, or manually configure a WebSocket URL using WebA2AClientBuilder::ws_url."
     )]

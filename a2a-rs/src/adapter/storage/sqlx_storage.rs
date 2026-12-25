@@ -3,7 +3,7 @@
 //! Persists tasks, history, push configs and conversations to SQLite or
 //! PostgreSQL. The backend is chosen from the URL scheme at runtime, over sqlx's
 //! `Any` driver, so both are served by one set of queries; the differences live
-//! in [`Dialect`](super::dialect::Dialect).
+//! in one internal type, `Dialect`.
 
 #[cfg(feature = "sqlx-storage")]
 use async_trait::async_trait;
@@ -22,9 +22,7 @@ use std::{
 };
 
 #[cfg(feature = "sqlx-storage")]
-use crate::adapter::business::push_notification::{
-    PushNotificationRegistry, PushNotificationSender,
-};
+use crate::adapter::business::push_notification::{PushNotificationSender, call_each};
 
 #[cfg(feature = "sqlx-storage")]
 #[cfg(feature = "http-client")]
@@ -36,9 +34,10 @@ use crate::adapter::business::push_notification::NoopPushNotificationSender;
 #[cfg(feature = "sqlx-storage")]
 use crate::domain::{
     A2AError, Access, Artifact, Caller, ContextClaim, ContextId, ContextState, Conversation,
-    Digest, Message, ReadRefresh, Remembered, RetentionPolicy, Seq, SequencedMessage, StateKey,
-    StateScope, Swept, Task, TaskId, TaskPushNotificationConfig, TaskState, TaskStateExt,
-    TaskStatus, VersionedTask,
+    Digest, ListTasksParams, ListTasksResult, Message, ReadRefresh, Remembered, RetentionPolicy,
+    Seq, SequencedMessage, StateKey, StateScope, Swept, Task, TaskArtifactUpdateEvent, TaskId,
+    TaskPushNotificationConfig, TaskState, TaskStateExt, TaskStatus, TaskStatusUpdateEvent,
+    VersionedTask,
 };
 #[cfg(feature = "sqlx-storage")]
 use crate::port::{
@@ -65,8 +64,8 @@ pub struct SqlxTaskStorage {
     /// Which SQL the queries are rendered in. Fixed at connect time from the
     /// same URL the pool was opened with.
     dialect: Dialect,
-    /// Push notification registry (config store + delivery backend)
-    push_notification_registry: Arc<PushNotificationRegistry>,
+    /// What calls the webhooks stored here. See [`StoredWebhooks`].
+    push_sender: Arc<dyn PushNotificationSender>,
     /// How many events per task the stream log keeps; `None` keeps all of them.
     event_log_capacity: Option<u64>,
     /// Whether a read of a principal's `user:` bag counts as keeping it alive.
@@ -86,13 +85,9 @@ pub struct SqlxTaskStorage {
 use super::database_config::DatabaseType;
 #[cfg(feature = "sqlx-storage")]
 use super::dialect::Dialect;
-
-/// The task columns this store reads, spelled out rather than `SELECT *`.
-///
-/// Both tables carry timestamps the `Any` driver cannot decode — it handles
-/// text, integers, floats, booleans and bytes — and a row is converted whole, so
-/// selecting a column nobody reads fails the query on PostgreSQL.
 #[cfg(feature = "sqlx-storage")]
+use super::page::{PagePosition, unknown_page_token};
+
 /// The `status_state` spelling of a task state.
 ///
 /// One copy. It was written out at five sites — three that update a task, one
@@ -114,18 +109,32 @@ fn state_str(state: TaskState) -> &'static str {
     }
 }
 
-/// The `status_message` column value for a status carrying `message`.
+/// What the message columns hold for a status carrying `message`.
 ///
 /// `None` is an answer rather than an absence to skip: the message belongs to
 /// the *current* status, so a transition carrying none has to clear what the
 /// last one left. `Task::update_status` replaces the whole `TaskStatus`, and
 /// this is the storage-side half of that.
 #[cfg(feature = "sqlx-storage")]
-fn status_message_json(message: Option<&Message>) -> Option<String> {
-    message.map(|m| serde_json::to_string(m).unwrap_or_default())
+fn message_json(message: Option<&Message>) -> Result<Option<String>, A2AError> {
+    message
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| A2AError::DatabaseError(format!("Failed to serialize message: {e}")))
 }
 
-const TASK_COLUMNS: &str = "id, context_id, status_state, status_message, metadata, artifacts";
+/// Read a time the dialect rendered with [`Dialect::status_at`].
+#[cfg(feature = "sqlx-storage")]
+fn parse_status_at(text: &str) -> Result<::buffa_types::google::protobuf::Timestamp, A2AError> {
+    let at = chrono::DateTime::parse_from_rfc3339(text).map_err(|e| {
+        A2AError::DatabaseError(format!("Failed to parse status time {text:?}: {e}"))
+    })?;
+    Ok(::buffa_types::google::protobuf::Timestamp {
+        seconds: at.timestamp(),
+        nanos: at.timestamp_subsec_nanos() as i32,
+        ..Default::default()
+    })
+}
 
 /// How many events per task [`SqlxTaskStorage`] keeps for stream resumption.
 ///
@@ -275,7 +284,7 @@ pub struct SqlxStorageBuilder {
 
 #[cfg(feature = "sqlx-storage")]
 impl SqlxStorageBuilder {
-    /// Take the URL and the pool settings from a [`DatabaseConfig`].
+    /// Take the URL and the pool settings from a [`DatabaseConfig`](super::DatabaseConfig).
     pub fn from_config(config: &super::database_config::DatabaseConfig) -> Self {
         SqlxTaskStorage::builder(&config.url)
             .max_connections(config.max_connections)
@@ -308,6 +317,9 @@ impl SqlxStorageBuilder {
 
     /// Deliver push notifications through this sender rather than the default
     /// (HTTP with the `http-client` feature, a no-op without it).
+    ///
+    /// `HttpPushNotificationSender::public_only` is the one for an agent that is
+    /// open to others.
     pub fn push_sender(mut self, sender: impl PushNotificationSender + 'static) -> Self {
         self.push_sender = Some(Arc::new(sender));
         self
@@ -383,21 +395,18 @@ impl SqlxStorageBuilder {
         let (pool, dialect) = SqlxTaskStorage::connect(&self.url, &self.pool).await?;
         SqlxTaskStorage::run_additional_migrations(&pool, &self.additional_migrations).await?;
 
-        let push_registry = match self.push_sender {
-            Some(sender) => PushNotificationRegistry::from_shared(sender),
-            None => {
-                #[cfg(feature = "http-client")]
-                let sender = HttpPushNotificationSender::try_new()?;
-                #[cfg(not(feature = "http-client"))]
-                let sender = NoopPushNotificationSender::default();
-                PushNotificationRegistry::new(sender)
-            }
+        let push_sender = match self.push_sender {
+            Some(sender) => sender,
+            #[cfg(feature = "http-client")]
+            None => Arc::new(HttpPushNotificationSender::try_new()?),
+            #[cfg(not(feature = "http-client"))]
+            None => Arc::new(NoopPushNotificationSender),
         };
 
         Ok(SqlxTaskStorage {
             pool,
             dialect,
-            push_notification_registry: Arc::new(push_registry),
+            push_sender,
             event_log_capacity: self.event_log_capacity,
             read_refresh: self.read_refresh,
             claim_cache: self
@@ -501,8 +510,12 @@ impl SqlxTaskStorage {
         Ok(dialect)
     }
 
-    /// Give an in-memory SQLite URL a name the whole pool can share.
+    /// Say in a SQLite URL what the caller left out.
     ///
+    /// A file that is not there yet is made, which SQLite does by itself and sqlx
+    /// only for `mode=rwc`. A URL that names a mode keeps it.
+    ///
+    /// An in-memory database gets a name the whole pool can share.
     /// `sqlite::memory:` is an *anonymous* database, and sqlx names one by
     /// inventing `sqlx-in-memory-{n}` while parsing the URL. A typed
     /// `SqlitePool` parses once and every connection lands in the same one; the
@@ -510,12 +523,18 @@ impl SqlxTaskStorage {
     /// databases and the second query would not see the first one's table.
     /// Pinning one name here keeps `sqlite::memory:` meaning what it means
     /// everywhere else — one database, private to this store.
-    fn pooled_url(database_url: &str) -> std::borrow::Cow<'_, str> {
+    fn sqlite_url(database_url: &str) -> std::borrow::Cow<'_, str> {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-        let anonymous_memory = (database_url.contains(":memory:")
-            || database_url.contains("mode=memory"))
-            && !database_url.contains("cache=shared");
+        let (path, parameters) = database_url.split_once('?').unwrap_or((database_url, ""));
+        if !path.contains(":memory:") && !parameters.contains("mode=") {
+            let separator = if parameters.is_empty() { "?" } else { "&" };
+            let url = database_url.trim_end_matches('?');
+            return std::borrow::Cow::Owned(format!("{url}{separator}mode=rwc"));
+        }
+
+        let anonymous_memory = (path.contains(":memory:") || parameters.contains("mode=memory"))
+            && !parameters.contains("cache=shared");
         if !anonymous_memory {
             return std::borrow::Cow::Borrowed(database_url);
         }
@@ -565,7 +584,7 @@ impl SqlxTaskStorage {
         sqlx::any::install_default_drivers();
 
         let url = match dialect {
-            Dialect::Sqlite => Self::pooled_url(database_url),
+            Dialect::Sqlite => Self::sqlite_url(database_url),
             Dialect::Postgres => std::borrow::Cow::Borrowed(database_url),
         };
         let pool = Self::pool_options(dialect)
@@ -672,6 +691,7 @@ impl SqlxTaskStorage {
         // creates the one that replaces it.
         Self::drop_legacy_push_configs(pool.clone(), dialect).await?;
         Self::run_migration(pool.clone(), push_configs).await?;
+        Self::key_push_configs_by_task(pool.clone(), dialect).await?;
         for migration in rest {
             Self::run_migration(pool.clone(), migration).await?;
         }
@@ -687,6 +707,19 @@ impl SqlxTaskStorage {
         .execute(&pool)
         .await
         .map_err(|e| A2AError::DatabaseError(format!("Migration 004 backfill failed: {e}")))?;
+
+        // A status is a row in `task_history`, and a build that wrote a task and
+        // its first row in two statements could stop between them. Such a task
+        // would be missing from every listing. `updated_at` is the closest thing
+        // to a time its status was set.
+        sqlx::raw_sql(
+            "INSERT INTO task_history (task_id, context_id, status_state, message, \"timestamp\") \
+             SELECT id, context_id, status_state, status_message, updated_at FROM tasks \
+             WHERE NOT EXISTS (SELECT 1 FROM task_history WHERE task_history.task_id = tasks.id)",
+        )
+        .execute(&pool)
+        .await
+        .map_err(|e| A2AError::DatabaseError(format!("Task history repair failed: {e}")))?;
 
         Self::drop_dead_context_state_column(pool.clone(), dialect).await;
 
@@ -785,6 +818,21 @@ impl SqlxTaskStorage {
         Ok(())
     }
 
+    /// Make a push config's id its own within its task, on a database where it
+    /// still has to be unique across all of them.
+    async fn key_push_configs_by_task(pool: AnyPool, dialect: Dialect) -> Result<(), A2AError> {
+        let by_id = sqlx::query(dialect.push_config_key_probe())
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| {
+                A2AError::DatabaseError(format!("Failed to inspect the push config key: {e}"))
+            })?;
+        match by_id {
+            Some(_) => Self::run_migration(pool, dialect.push_config_key()).await,
+            None => Ok(()),
+        }
+    }
+
     /// Run additional migrations provided by the application
     async fn run_additional_migrations(
         pool: &AnyPool,
@@ -810,13 +858,117 @@ impl SqlxTaskStorage {
     /// It is also where the SQL is asserted safe for sqlx 0.9, which refuses a
     /// string it cannot see is a literal. What makes that true is a rule of
     /// this file rather than of this function: a query is assembled only from
-    /// literals, [`TASK_COLUMNS`], the dialect's own fragments and integers,
-    /// and every value a caller supplies is bound, never formatted in.
+    /// literals, the dialect's own fragments and integers, and every value a
+    /// caller supplies is bound, never formatted in.
     fn sql(&self, sql: &str) -> SqlStr {
         AssertSqlSafe(self.dialect.bind_params(sql).into_owned()).into_sql_str()
     }
 
-    /// Convert database row to Task
+    /// The columns [`row_to_task`](Self::row_to_task) reads, spelled out rather
+    /// than `SELECT *`.
+    ///
+    /// The table carries timestamps the `Any` driver cannot decode — it handles
+    /// text, integers, floats, booleans and bytes — and a row is converted
+    /// whole, so selecting a column nobody reads fails the query on PostgreSQL.
+    fn task_columns(&self) -> String {
+        format!(
+            "tasks.id, tasks.context_id, tasks.status_state, tasks.status_message, \
+             tasks.metadata, tasks.version, {}",
+            self.dialect.status_at()
+        )
+    }
+
+    /// One task's row, with the version it was read at.
+    ///
+    /// Both from one statement. A version read after its task would vouch for a
+    /// write the caller never saw, and the conditional update that followed
+    /// would be accepted and write over it: the lost update versioning exists
+    /// to prevent.
+    async fn read_task(&self, task_id: &str) -> Result<VersionedTask, A2AError> {
+        let query = format!("SELECT {} FROM tasks WHERE id = ?", self.task_columns());
+        let row = sqlx::query(self.sql(&query))
+            .bind(task_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| A2AError::DatabaseError(format!("Failed to get task: {}", e)))?
+            .ok_or_else(|| A2AError::TaskNotFound(task_id.to_string()))?;
+        Self::row_to_versioned_task(&row)
+    }
+
+    /// Add what a task's own row does not hold: its artifacts and its history.
+    async fn fill_task(
+        &self,
+        mut task: Task,
+        history_length: Option<u32>,
+    ) -> Result<Task, A2AError> {
+        task.artifacts = self.load_artifacts(&task.id).await?;
+        task.history = self.load_task_history(&task.id, history_length).await?;
+        Ok(task)
+    }
+
+    fn row_to_versioned_task(row: &sqlx::any::AnyRow) -> Result<VersionedTask, A2AError> {
+        let version: i64 = row
+            .try_get("version")
+            .map_err(|e| A2AError::DatabaseError(format!("Failed to get version: {}", e)))?;
+        Ok(VersionedTask::new(Self::row_to_task(row)?, version as u64))
+    }
+
+    /// The push configs of a task in the order of their ids, or the one that is
+    /// asked for.
+    async fn push_configs(
+        &self,
+        task_id: &str,
+        id: Option<&str>,
+    ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
+        let failed =
+            |e: sqlx::Error| A2AError::DatabaseError(format!("Failed to read push configs: {e}"));
+
+        let all = self.sql(
+            "SELECT id, url, token, authentication FROM push_notification_configs \
+             WHERE task_id = ? ORDER BY id",
+        );
+        let one = self.sql(
+            "SELECT id, url, token, authentication FROM push_notification_configs \
+             WHERE task_id = ? AND id = ?",
+        );
+        let rows = match id {
+            None => sqlx::query(all).bind(task_id),
+            Some(id) => sqlx::query(one).bind(task_id).bind(id),
+        }
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+
+        let mut configs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get("id").map_err(failed)?;
+            let token: Option<String> = row.try_get("token").map_err(failed)?;
+            let authentication: Option<String> = row.try_get("authentication").map_err(failed)?;
+            // Without its credentials the webhook would refuse every call, and
+            // nothing would say why.
+            let authentication = authentication
+                .map(|json| serde_json::from_str(&json))
+                .transpose()
+                .map_err(|e| {
+                    A2AError::DatabaseError(format!(
+                        "Failed to parse the authentication of push config {id} of task \
+                         {task_id}: {e}"
+                    ))
+                })?;
+            configs.push(TaskPushNotificationConfig {
+                id,
+                task_id: task_id.to_string(),
+                url: row.try_get("url").map_err(failed)?,
+                token: token.unwrap_or_default(),
+                authentication: ::buffa::MessageField::from(authentication),
+                ..Default::default()
+            });
+        }
+        Ok(configs)
+    }
+
+    /// A task as its own row holds it, which is without its artifacts and its
+    /// history. [`fill_task`](Self::fill_task) adds those.
     fn row_to_task(row: &sqlx::any::AnyRow) -> Result<Task, A2AError> {
         let task_id: String = row
             .try_get("id")
@@ -833,9 +985,9 @@ impl SqlxTaskStorage {
         let metadata_json: Option<String> = row
             .try_get("metadata")
             .map_err(|e| A2AError::DatabaseError(format!("Failed to get metadata: {}", e)))?;
-        let artifacts_json: Option<String> = row
-            .try_get("artifacts")
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to get artifacts: {}", e)))?;
+        let status_at: Option<String> = row
+            .try_get("status_at")
+            .map_err(|e| A2AError::DatabaseError(format!("Failed to get status time: {}", e)))?;
 
         // Parse task state
         let state = match status_state.as_str() {
@@ -851,57 +1003,37 @@ impl SqlxTaskStorage {
             _ => TaskState::Unknown,
         };
 
-        // Parse status message
-        let status_message = if let Some(msg_str) = status_message_json {
-            Some(serde_json::from_str(&msg_str).map_err(|e| {
-                A2AError::DatabaseError(format!("Failed to parse status message: {}", e))
-            })?)
-        } else {
-            None
+        // Named, because a listing reads many and fails on the first of these.
+        let unreadable = |what: &str, e: serde_json::Error| {
+            A2AError::DatabaseError(format!("Failed to parse the {what} of task {task_id}: {e}"))
         };
+        let status_message: Option<Message> = status_message_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| unreadable("status message", e))?;
+        let metadata: Option<::buffa_types::google::protobuf::Struct> = metadata_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| unreadable("metadata", e))?;
 
-        // Parse metadata
-        let metadata =
-            if let Some(meta_str) = metadata_json {
-                Some(serde_json::from_str(&meta_str).map_err(|e| {
-                    A2AError::DatabaseError(format!("Failed to parse metadata: {}", e))
-                })?)
-            } else {
-                None
-            };
-
-        // Parse artifacts
-        let artifacts = if let Some(artifacts_str) = artifacts_json {
-            Some(serde_json::from_str(&artifacts_str).map_err(|e| {
-                A2AError::DatabaseError(format!("Failed to parse artifacts: {}", e))
-            })?)
-        } else {
-            None
-        };
-
-        let now = chrono::Utc::now();
         let task_status = TaskStatus {
             state: ::buffa::EnumValue::from(state),
             message: status_message.into(),
-            timestamp: ::buffa::MessageField::some(::buffa_types::google::protobuf::Timestamp {
-                seconds: now.timestamp(),
-                nanos: now.timestamp_subsec_nanos() as i32,
-                ..Default::default()
-            }),
+            timestamp: status_at
+                .as_deref()
+                .map(parse_status_at)
+                .transpose()?
+                .into(),
             ..Default::default()
         };
 
-        let task = Task {
-            id: task_id.clone(),
+        Ok(Task {
+            id: task_id,
             context_id,
             status: ::buffa::MessageField::some(task_status),
-            history: Vec::new(),
             metadata: metadata.into(),
-            artifacts: artifacts.unwrap_or_default(),
             ..Default::default()
-        };
-
-        Ok(task)
+        })
     }
 
     /// Load task history from database
@@ -958,40 +1090,77 @@ impl SqlxTaskStorage {
         Ok(history)
     }
 
-    /// Add entry to task history
-    async fn add_to_history(
+    /// Set a task's status, and append it to the task's history.
+    ///
+    /// One transaction, because a status is in both: `tasks` says what it is and
+    /// the newest `task_history` row says when it was set. Written separately, a
+    /// reader between the two — and every reader afterwards, if the process
+    /// stopped there — would pair the new state with the last one's time, and
+    /// the conversation would be missing a message the task carries.
+    ///
+    /// `expected` makes the write conditional on the stored version. `None` back
+    /// is a task that is not there, or not at that version.
+    ///
+    /// What comes back otherwise is the task as this write left it, read before
+    /// the transaction lets anybody else at the row. The caller announces that
+    /// status, and one read afterwards could already be another writer's.
+    async fn write_status(
         &self,
         task_id: &str,
+        expected: Option<u64>,
         state: TaskState,
-        message: Option<Message>,
-    ) -> Result<(), A2AError> {
-        let state_str = state_str(state);
+        message: Option<&Message>,
+    ) -> Result<Option<VersionedTask>, A2AError> {
+        let message = message_json(message)?;
+        let failed =
+            |e: sqlx::Error| A2AError::DatabaseError(format!("Failed to update task status: {e}"));
 
-        let message_json = if let Some(msg) = message {
-            Some(serde_json::to_string(&msg).map_err(|e| {
-                A2AError::DatabaseError(format!("Failed to serialize message: {}", e))
-            })?)
-        } else {
-            None
-        };
+        let mut tx = self.pool.begin().await.map_err(failed)?;
 
-        // `context_id` is denormalized from `tasks` at insert rather than joined
-        // at read: a task's context never changes, and rebuilding a conversation
-        // for the model is the hottest read there is.
-        let sql = self.sql(
-            "INSERT INTO task_history (task_id, context_id, status_state, message) \
-             VALUES (?, (SELECT context_id FROM tasks WHERE id = ?), ?, ?)",
-        );
-        sqlx::query(sql)
+        // `status_message` goes with the state: it used to be written only by
+        // `create` and never again, so a completed task read back from here had
+        // the state right and no message, while the in-memory store — and the
+        // domain's own `Task::update_status` — carried the agent's reply.
+        let sql = self.sql(match expected {
+            Some(_) => {
+                "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
+                 WHERE id = ? AND version = ?"
+            }
+            None => {
+                "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
+                 WHERE id = ?"
+            }
+        });
+        let mut update = sqlx::query(sql)
+            .bind(state_str(state))
+            .bind(message.as_deref())
+            .bind(task_id);
+        if let Some(expected) = expected {
+            update = update.bind(expected as i64);
+        }
+        let updated = update.execute(&mut *tx).await.map_err(failed)?;
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+
+        sqlx::query(self.dialect.insert_status())
             .bind(task_id)
             .bind(task_id)
-            .bind(state_str)
-            .bind(message_json)
-            .execute(&self.pool)
+            .bind(state_str(state))
+            .bind(message.as_deref())
+            .execute(&mut *tx)
             .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to add task history: {}", e)))?;
+            .map_err(failed)?;
 
-        Ok(())
+        let written = format!("SELECT {} FROM tasks WHERE id = ?", self.task_columns());
+        let written = sqlx::query(self.sql(&written))
+            .bind(task_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(failed)?;
+
+        tx.commit().await.map_err(failed)?;
+        Self::row_to_versioned_task(&written).map(Some)
     }
 
     /// Claim `context_id` for `caller` if nobody holds it, then refuse a caller
@@ -1149,14 +1318,14 @@ impl SqlxTaskStorage {
         Ok(())
     }
 
-    /// Hand out this store's push-notification registry as an
-    /// [`AsyncPushNotifier`].
+    /// What delivers task updates to the webhooks in this store, for wiring in
+    /// at the composition edge.
     ///
-    /// The returned notifier shares the same config registry the store writes to
-    /// via [`AsyncNotificationManager::set_config`], so a config registered on
-    /// the store is immediately visible to the notifier at the composition edge.
+    /// The webhooks are read from the database for every update. It makes no
+    /// difference which process set one, or whether that process is still
+    /// running, and one that is deleted is not called again.
     pub fn push_notifier(&self) -> Arc<dyn AsyncPushNotifier> {
-        self.push_notification_registry.clone()
+        Arc::new(StoredWebhooks(self.clone()))
     }
 
     /// The connection cap the pool was opened with — what
@@ -1191,7 +1360,7 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
         }
 
         // Create new task
-        let task = Task::new(task_id.to_string(), context_id.to_string());
+        let mut task = Task::new(task_id.to_string(), context_id.to_string());
 
         // Convert metadata and artifacts to JSON strings
         let metadata_json = task
@@ -1199,32 +1368,44 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
             .as_option()
             .map(|m| serde_json::to_string(m).unwrap_or_default());
         let artifacts_json = serde_json::to_string(&task.artifacts).unwrap_or_default();
-        let status_message_str = task
-            .status
-            .as_option()
-            .and_then(|s| s.message.as_option())
-            .map(|m| serde_json::to_string(m).unwrap_or_default());
 
-        // Insert into database
+        // The task and its first history row together, for the reason
+        // `write_status` gives.
+        let failed =
+            |e: sqlx::Error| A2AError::DatabaseError(format!("Failed to create task: {e}"));
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+
         let insert_sql = self.sql(
-            "INSERT INTO tasks (id, context_id, status_state, status_message, metadata, artifacts) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, context_id, status_state, metadata, artifacts) \
+             VALUES (?, ?, ?, ?, ?)",
         );
         sqlx::query(insert_sql)
             .bind(&task.id)
             .bind(&task.context_id)
-            .bind("submitted")
-            .bind(status_message_str)
+            .bind(state_str(TaskState::Submitted))
             .bind(metadata_json)
             .bind(artifacts_json)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to create task: {}", e)))?;
+            .map_err(failed)?;
 
-        // Add initial history entry
-        self.add_to_history(task_id, TaskState::Submitted, None)
-            .await?;
+        let status_at: String = sqlx::query(self.dialect.insert_status())
+            .bind(task_id)
+            .bind(task_id)
+            .bind(state_str(TaskState::Submitted))
+            .bind(None::<String>)
+            .fetch_one(&mut *tx)
+            .await
+            .and_then(|row| row.try_get("status_at"))
+            .map_err(failed)?;
 
+        tx.commit().await.map_err(failed)?;
+
+        // The database's clock set the time, so it is the one the caller is
+        // told: a later read has to agree with it.
+        if let Some(status) = task.status.as_option_mut() {
+            status.timestamp = ::buffa::MessageField::some(parse_status_at(&status_at)?);
+        }
         Ok(task)
     }
 
@@ -1235,36 +1416,14 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
         message: Option<Message>,
     ) -> Result<Task, A2AError> {
         let task_id = id.as_str();
-        let state_str = state_str(state);
-
-        // Update task in database (bump the optimistic-concurrency version).
-        // `status_message` goes with the state: it used to be written only by
-        // `create` and never again, so a completed task read back from here had
-        // the state right and no message, while the in-memory store — and the
-        // domain's own `Task::update_status` — carried the agent's reply.
-        let sql = self.sql(
-            "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
-             WHERE id = ?",
-        );
-        let result = sqlx::query(sql)
-            .bind(state_str)
-            .bind(status_message_json(message.as_ref()))
-            .bind(task_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to update task status: {}", e)))?;
-
-        if result.rows_affected() == 0 {
-            return Err(A2AError::TaskNotFound(task_id.to_string()));
-        }
-
-        // Add to history
-        self.add_to_history(task_id, state, message).await?;
-
         // Persistence only: announcing the change to streaming subscribers is
         // the orchestration layer's job (see `TaskStatusBroadcast`), not a side
         // effect of the mutator.
-        self.get(id, None).await
+        let written = self
+            .write_status(task_id, None, state, message.as_ref())
+            .await?
+            .ok_or_else(|| A2AError::TaskNotFound(task_id.to_string()))?;
+        self.fill_task(written.task, None).await
     }
 
     async fn exists(&self, id: &TaskId) -> Result<bool, A2AError> {
@@ -1282,79 +1441,52 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
     }
 
     async fn get(&self, id: &TaskId, history_length: Option<u32>) -> Result<Task, A2AError> {
-        let task_id = id.as_str();
-        // Get task from database
-        let query_str = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?");
-        let sql = self.sql(&query_str);
-        let row = sqlx::query(sql)
-            .bind(task_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to get task: {}", e)))?;
-
-        let Some(row) = row else {
-            return Err(A2AError::TaskNotFound(task_id.to_string()));
-        };
-
-        let mut task = Self::row_to_task(&row)?;
-        task.artifacts = self.load_artifacts(task_id).await?;
-
-        // Load history
-        if history_length.is_some() || history_length.is_none() {
-            let history = self.load_task_history(task_id, history_length).await?;
-            task.history = history;
-        }
-
-        Ok(task)
+        let task = self.read_task(id.as_str()).await?.task;
+        self.fill_task(task, history_length).await
     }
 
     async fn cancel(&self, id: &TaskId) -> Result<Task, A2AError> {
         let task_id = id.as_str();
-        // Get current task
-        let task = self.get(id, None).await?;
+        loop {
+            let VersionedTask { task, version } = self.read_task(task_id).await?;
 
-        // Anything that has not finished can be canceled — a queued
-        // (`Submitted`) task most of all, and an `InputRequired` one, where
-        // cancelling is how a client says "never mind". See
-        // `TaskState::is_cancelable`.
-        if !task.status.state.is_cancelable() {
-            return Err(A2AError::TaskNotCancelable(format!(
-                "Task {} has already finished in state {:?} and cannot be canceled",
-                task_id, task.status.state
-            )));
+            // Anything that has not finished can be canceled — a queued
+            // (`Submitted`) task most of all, and an `InputRequired` one, where
+            // cancelling is how a client says "never mind". See
+            // `TaskState::is_cancelable`.
+            if !task.status.state.is_cancelable() {
+                return Err(A2AError::TaskNotCancelable(format!(
+                    "Task {} has already finished in state {:?} and cannot be canceled",
+                    task_id, task.status.state
+                )));
+            }
+
+            // Create a cancellation message
+            let mut cancel_message = Message::agent_text(
+                format!("Task {} canceled.", task_id),
+                uuid::Uuid::new_v4().to_string(),
+            );
+            cancel_message.task_id = task_id.to_string();
+            cancel_message.context_id = task.context_id;
+
+            // Persistence only: the orchestration layer announces the
+            // cancellation to streaming subscribers (see `TaskStatusBroadcast`).
+            //
+            // At the version just checked, so a task that finished in the
+            // meantime stays finished: the write is refused, and the next look
+            // at it says why it cannot be canceled.
+            if let Some(canceled) = self
+                .write_status(
+                    task_id,
+                    Some(version),
+                    TaskState::Canceled,
+                    Some(&cancel_message),
+                )
+                .await?
+            {
+                return self.fill_task(canceled.task, None).await;
+            }
         }
-
-        // Create a cancellation message
-        let mut cancel_message = Message::agent_text(
-            format!("Task {} canceled.", task_id),
-            uuid::Uuid::new_v4().to_string(),
-        );
-        cancel_message.task_id = task_id.to_string();
-        cancel_message.context_id = task.context_id.clone();
-
-        // Update task status (bump the optimistic-concurrency version). The
-        // cancellation message is the status message, which is what the
-        // in-memory store does by handing it to `Task::update_status` — here it
-        // reached history only, so a canceled task could not say why.
-        let sql = self.sql(
-            "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
-             WHERE id = ?",
-        );
-        sqlx::query(sql)
-            .bind(state_str(TaskState::Canceled))
-            .bind(status_message_json(Some(&cancel_message)))
-            .bind(task_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to cancel task: {}", e)))?;
-
-        // Add to history with cancellation message
-        self.add_to_history(task_id, TaskState::Canceled, Some(cancel_message))
-            .await?;
-
-        // Persistence only: the orchestration layer announces the cancellation
-        // to streaming subscribers (see `TaskStatusBroadcast`).
-        self.get(id, None).await
     }
 }
 
@@ -1394,8 +1526,8 @@ impl AsyncTaskVersioning for SqlxTaskStorage {
         id: &TaskId,
         history_length: Option<u32>,
     ) -> Result<VersionedTask, A2AError> {
-        let task = self.get(id, history_length).await?;
-        let version = self.version(id).await?;
+        let VersionedTask { task, version } = self.read_task(id.as_str()).await?;
+        let task = self.fill_task(task, history_length).await?;
         Ok(VersionedTask::new(task, version))
     }
 
@@ -1407,24 +1539,13 @@ impl AsyncTaskVersioning for SqlxTaskStorage {
         message: Option<Message>,
     ) -> Result<VersionedTask, A2AError> {
         let task_id = id.as_str();
-        let state_str = state_str(state);
 
-        // Conditional update: both backends apply it atomically, so the row
-        // count tells us whether the version matched without a separate lock.
-        let sql = self.sql(
-            "UPDATE tasks SET status_state = ?, status_message = ?, version = version + 1 \
-             WHERE id = ? AND version = ?",
-        );
-        let result = sqlx::query(sql)
-            .bind(state_str)
-            .bind(status_message_json(message.as_ref()))
-            .bind(task_id)
-            .bind(expected as i64)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to update task status: {}", e)))?;
-
-        if result.rows_affected() == 0 {
+        // Conditional update: both backends apply it atomically, so whether a
+        // row matched tells us whether the version did, without a separate lock.
+        let Some(VersionedTask { task, version }) = self
+            .write_status(task_id, Some(expected), state, message.as_ref())
+            .await?
+        else {
             // No row matched: either the task is gone or the version moved on.
             return match self.current_version(task_id).await? {
                 Some(actual) => Err(A2AError::VersionConflict {
@@ -1434,11 +1555,10 @@ impl AsyncTaskVersioning for SqlxTaskStorage {
                 }),
                 None => Err(A2AError::TaskNotFound(task_id.to_string())),
             };
-        }
+        };
 
-        self.add_to_history(task_id, state, message).await?;
-        let task = self.get(id, None).await?;
-        Ok(VersionedTask::new(task, expected + 1))
+        let task = self.fill_task(task, None).await?;
+        Ok(VersionedTask::new(task, version))
     }
 }
 
@@ -1496,155 +1616,116 @@ impl SqlxTaskStorage {
 #[cfg(feature = "sqlx-storage")]
 #[async_trait]
 impl AsyncTaskQuery for SqlxTaskStorage {
-    async fn list(
-        &self,
-        params: &crate::domain::ListTasksParams,
-    ) -> Result<crate::domain::ListTasksResult, A2AError> {
-        use crate::domain::ListTasksResult;
+    async fn list(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError> {
+        let failed = |e: sqlx::Error| A2AError::DatabaseError(format!("Failed to list tasks: {e}"));
 
-        // Build WHERE clause conditions
-        let mut where_conditions = Vec::new();
-
-        // Filter by context_id
-        if params.context_id.is_some() {
-            where_conditions.push("context_id = ?".to_string());
+        let page_size = params.page_limit();
+        let history_limit = params.history_limit()?;
+        // A zero time is how some clients say "from the start". No status was
+        // set before 1970, so it filters nothing out and is not worth the count.
+        let since = params
+            .status_since()?
+            .filter(|since| *since > chrono::DateTime::UNIX_EPOCH);
+        let after = PagePosition::requested(params)?;
+        // The time goes into the query as text, and PostgreSQL fails the whole
+        // statement over one it cannot read.
+        if let Some(position) = &after
+            && chrono::NaiveDateTime::parse_from_str(&position.at, "%Y-%m-%d %H:%M:%S%.f").is_err()
+        {
+            return Err(unknown_page_token());
         }
 
-        // Filter by status
-        if params.status.is_some() {
-            where_conditions.push("status_state = ?".to_string());
+        let mut filters = String::from("WHERE 1 = 1");
+        let mut values: Vec<String> = Vec::new();
+        if let Some(context_id) = &params.context_id {
+            filters += " AND tasks.context_id = ?";
+            values.push(context_id.clone());
         }
-
-        // Filter by status_timestamp_after. Both the predicate and the value
-        // are the dialect's, since one backend keeps its timestamps as text and
-        // the other as a timestamp the parameter has to be cast to.
-        let timestamp_str = if let Some(status_timestamp_after) = &params.status_timestamp_after {
-            // Parse ISO 8601 string
-            let timestamp =
-                chrono::DateTime::parse_from_rfc3339(status_timestamp_after).map_err(|e| {
-                    A2AError::DatabaseError(format!(
-                        "Invalid timestamp value: {} ({})",
-                        status_timestamp_after, e
-                    ))
-                })?;
-            where_conditions.push(self.dialect.updated_since_predicate().to_string());
-            Some(
-                self.dialect
-                    .format_timestamp(timestamp.with_timezone(&chrono::Utc)),
+        if let Some(state) = params.status {
+            filters += " AND tasks.status_state = ?";
+            values.push(state_str(state).to_string());
+        }
+        if let Some(since) = since {
+            filters += " AND ";
+            filters += self.dialect.status_since();
+            values.push(self.dialect.format_status_since(since));
+        }
+        // A status is a row in `task_history`, and the one a task has now is the
+        // newest of its rows.
+        let at_newest = |join: &str| {
+            format!(
+                "task_history AS latest {join} tasks ON tasks.id = latest.task_id \
+                 AND NOT EXISTS (SELECT 1 FROM task_history AS later \
+                 WHERE later.task_id = latest.task_id AND later.id > latest.id)"
             )
-        } else {
-            None
         };
 
-        // Build WHERE clause
-        let where_clause = if where_conditions.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", where_conditions.join(" AND "))
-        };
-
-        // First, get total count with same filters
-        let count_sql = format!("SELECT COUNT(*) as count FROM tasks{}", where_clause);
-        let count_query = self.sql(&count_sql);
-        let mut count_q = sqlx::query(count_query);
-
-        // Bind parameters for count query
-        if let Some(ref context_id) = params.context_id {
-            count_q = count_q.bind(context_id);
+        // Counted from `tasks` alone unless the filter is on the time: finding
+        // the newest row of every task is work the count would do for nothing.
+        let counted = since.map_or("tasks".to_string(), |_| at_newest("JOIN"));
+        let count = format!("SELECT COUNT(*) AS count FROM {counted} {filters}");
+        let mut count = sqlx::query(self.sql(&count));
+        for value in &values {
+            count = count.bind(value);
         }
-        if let Some(ref status) = params.status {
-            let state_str = state_str(*status);
-            count_q = count_q.bind(state_str);
-        }
-        if let Some(ref ts) = timestamp_str {
-            count_q = count_q.bind(ts);
-        }
-
-        let count_row = count_q
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to count tasks: {}", e)))?;
-
         // Read as 64-bit: `COUNT(*)` is a bigint on PostgreSQL and an integer
         // wide enough to be one on SQLite, and the driver will not narrow it.
-        let total_size: i32 = count_row
-            .try_get::<i64, _>("count")
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to get count: {}", e)))?
-            .try_into()
-            .unwrap_or(i32::MAX);
+        let total: i64 = count
+            .fetch_one(&self.pool)
+            .await
+            .and_then(|row| row.try_get("count"))
+            .map_err(failed)?;
 
-        // Handle pagination
-        let page_size = params.page_size.unwrap_or(50).clamp(1, 100);
-        let offset = if let Some(ref token) = params.page_token {
-            token.parse::<i32>().unwrap_or(0)
-        } else {
-            0
+        if let Some(position) = after {
+            filters += " AND ";
+            filters += self.dialect.listed_after();
+            values.extend([position.at, position.id]);
+        }
+        // One row more than the page holds says whether there is another page.
+        let page = format!(
+            "SELECT {}, {} FROM {} {filters} \
+             ORDER BY latest.\"timestamp\" DESC, latest.task_id DESC LIMIT {}",
+            self.task_columns(),
+            self.dialect.listed_at(),
+            at_newest(self.dialect.listing_join(total)),
+            page_size + 1,
+        );
+        let mut page = sqlx::query(self.sql(&page));
+        for value in &values {
+            page = page.bind(value);
+        }
+        let mut rows = page.fetch_all(&self.pool).await.map_err(failed)?;
+
+        let more = rows.len() > page_size as usize;
+        rows.truncate(page_size as usize);
+        let mut tasks = rows
+            .iter()
+            .map(Self::row_to_task)
+            .collect::<Result<Vec<Task>, _>>()?;
+        let next_page_token = match (rows.last(), tasks.last()) {
+            (Some(row), Some(task)) if more => PagePosition {
+                at: row.try_get("listed_at").map_err(failed)?,
+                id: task.id.clone(),
+            }
+            .to_token(),
+            _ => String::new(),
         };
 
-        // Build main query with LIMIT and OFFSET
-        let main_sql = format!(
-            "SELECT {TASK_COLUMNS} FROM tasks{} ORDER BY updated_at DESC LIMIT ? OFFSET ?",
-            where_clause
-        );
-        let main_query = self.sql(&main_sql);
-
-        let mut main_q = sqlx::query(main_query);
-
-        // Bind parameters for main query
-        if let Some(ref context_id) = params.context_id {
-            main_q = main_q.bind(context_id);
-        }
-        if let Some(ref status) = params.status {
-            let state_str = state_str(*status);
-            main_q = main_q.bind(state_str);
-        }
-        if let Some(ref ts) = timestamp_str {
-            main_q = main_q.bind(ts);
-        }
-
-        // Bind LIMIT and OFFSET
-        main_q = main_q.bind(page_size).bind(offset);
-
-        let rows = main_q
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to list tasks: {}", e)))?;
-
-        // Convert rows to tasks
-        let mut tasks: Vec<Task> = rows
-            .iter()
-            .filter_map(|row| Self::row_to_task(row).ok())
-            .collect();
-
-        // Load history for each task if requested
-        let history_length = params.history_length.unwrap_or(0);
         for task in &mut tasks {
-            if history_length > 0 {
-                let history = self
-                    .load_task_history(&task.id, Some(history_length as u32))
+            if history_limit > 0 {
+                task.history = self
+                    .load_task_history(&task.id, Some(history_limit))
                     .await?;
-                task.history = history;
-            } else {
-                task.history.clear();
             }
-
             task.artifacts = match params.include_artifacts.unwrap_or(false) {
                 true => self.load_artifacts(&task.id).await?,
                 false => Vec::new(),
             };
         }
 
-        // Generate next page token
-        let has_more = offset + page_size < total_size;
-        let next_page_token = if has_more {
-            (offset + page_size).to_string()
-        } else {
-            String::new()
-        };
-
         Ok(ListTasksResult {
             tasks,
-            total_size,
+            total_size: total.try_into().unwrap_or(i32::MAX),
             page_size,
             next_page_token,
         })
@@ -1657,116 +1738,26 @@ impl AsyncNotificationManager for SqlxTaskStorage {
     async fn get_config(
         &self,
         params: &crate::domain::GetTaskPushNotificationConfigParams,
-    ) -> Result<crate::domain::TaskPushNotificationConfig, A2AError> {
-        // When a specific config id is supplied, filter by it; otherwise fall
-        // back to the task's config (single-config-per-task convenience, matching
-        // the in-memory adapter and the v1.0.0 single-config helpers).
-        // Note: push_notification_config_id filtering requires migration 002 to be applied.
-        let by_id = self.sql(
-            "SELECT id, task_id, url, token, authentication FROM push_notification_configs \
-             WHERE task_id = ? AND id = ?",
-        );
-        let by_task = self.sql(
-            "SELECT id, task_id, url, token, authentication FROM push_notification_configs \
-             WHERE task_id = ? ORDER BY id LIMIT 1",
-        );
-        let row = match params.push_notification_config_id.as_ref() {
-            Some(config_id) => sqlx::query(by_id).bind(&params.id).bind(config_id),
-            None => sqlx::query(by_task).bind(&params.id),
-        }
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| A2AError::DatabaseError(format!("Failed to get push config: {}", e)))?;
-
-        if let Some(row) = row {
-            let id: String = row
-                .try_get("id")
-                .map_err(|e| A2AError::DatabaseError(format!("Failed to get config id: {}", e)))?;
-            let url: String = row
-                .try_get("url")
-                .map_err(|e| A2AError::DatabaseError(format!("Failed to get url: {}", e)))?;
-            let token: Option<String> = row.try_get("token").ok();
-            let auth_json: Option<String> = row.try_get("authentication").ok();
-
-            let auth_info = if let Some(auth_str) = auth_json {
-                serde_json::from_str(&auth_str).ok()
-            } else {
-                None
-            };
-
-            Ok(crate::domain::TaskPushNotificationConfig {
-                task_id: params.id.clone(),
-                id,
-                url,
-                token: token.unwrap_or_default(),
-                authentication: auth_info.into(),
-                tenant: "".to_string(),
-                ..Default::default()
-            })
-        } else {
-            Err(A2AError::TaskNotFound(format!(
-                "Push notification config not found for task {}{}",
-                params.id,
-                params
-                    .push_notification_config_id
-                    .as_ref()
-                    .map(|id| format!(" with id {}", id))
-                    .unwrap_or_default()
-            )))
-        }
+    ) -> Result<TaskPushNotificationConfig, A2AError> {
+        self.push_configs(&params.id, params.push_notification_config_id.as_deref())
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| params.not_found())
     }
 
     async fn list_configs(
         &self,
         params: &crate::domain::ListTaskPushNotificationConfigsParams,
-    ) -> Result<Vec<crate::domain::TaskPushNotificationConfig>, A2AError> {
-        // Query all configs for the task
-        let sql = self.sql(
-            "SELECT id, task_id, url, token, authentication FROM push_notification_configs \
-             WHERE task_id = ?",
-        );
-        let rows = sqlx::query(sql)
-            .bind(&params.id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to list push configs: {}", e)))?;
-
-        let configs: Vec<crate::domain::TaskPushNotificationConfig> = rows
-            .iter()
-            .filter_map(|row| {
-                let id: String = row.try_get("id").ok()?;
-                let url: String = row.try_get("url").ok()?;
-                let token: Option<String> = row.try_get("token").ok().flatten();
-                let auth_json: Option<String> = row.try_get("authentication").ok().flatten();
-
-                let auth_info = if let Some(auth_str) = auth_json {
-                    serde_json::from_str(&auth_str).ok()
-                } else {
-                    None
-                };
-
-                Some(crate::domain::TaskPushNotificationConfig {
-                    task_id: params.id.clone(),
-                    id,
-                    url,
-                    token: token.unwrap_or_default(),
-                    authentication: auth_info.into(),
-                    tenant: "".to_string(),
-                    ..Default::default()
-                })
-            })
-            .collect();
-
-        Ok(configs)
+    ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
+        self.push_configs(&params.id, None).await
     }
 
     async fn delete_config(
         &self,
         params: &crate::domain::DeleteTaskPushNotificationConfigParams,
     ) -> Result<(), A2AError> {
-        // Delete the specific config when an id is supplied; otherwise delete all
-        // configs for the task (single-config-per-task convenience, matching the
-        // in-memory adapter).
+        // Without an id, every config of the task goes.
         let all_for_task = self.sql("DELETE FROM push_notification_configs WHERE task_id = ?");
         let one = self.sql("DELETE FROM push_notification_configs WHERE task_id = ? AND id = ?");
         let query = if params.push_notification_config_id.is_empty() {
@@ -1789,41 +1780,72 @@ impl AsyncNotificationManager for SqlxTaskStorage {
         &self,
         config: &TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        // Generate ID if not provided
-        let config_id = if config.id.is_empty() {
-            uuid::Uuid::new_v4().to_string()
-        } else {
-            config.id.clone()
-        };
-
-        // Serialize authentication if present
-        let auth_json = config
+        self.push_sender.check(config)?;
+        let mut config = config.clone();
+        if config.id.is_empty() {
+            config.id = uuid::Uuid::new_v4().to_string();
+        }
+        let authentication = config
             .authentication
             .as_option()
-            .map(|auth| serde_json::to_string(auth).unwrap_or_default());
+            .map(serde_json::to_string)
+            .transpose()?;
 
-        // Store in database (using new schema with id, token, authentication)
-        sqlx::query(self.dialect.upsert_push_config())
-            .bind(&config_id)
+        let upsert = self.sql(
+            "INSERT INTO push_notification_configs (id, task_id, url, token, authentication) \
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT (task_id, id) DO UPDATE SET \
+             url = excluded.url, token = excluded.token, authentication = excluded.authentication",
+        );
+        sqlx::query(upsert)
+            .bind(&config.id)
             .bind(&config.task_id)
             .bind(&config.url)
             .bind(&config.token)
-            .bind(auth_json)
+            .bind(authentication)
             .execute(&self.pool)
             .await
-            .map_err(|e| {
-                A2AError::DatabaseError(format!("Failed to set push notification config: {}", e))
+            .map_err(|e| match e.as_database_error() {
+                Some(refusal) if refusal.is_foreign_key_violation() => {
+                    A2AError::TaskNotFound(config.task_id.clone())
+                }
+                _ => A2AError::DatabaseError(format!("Failed to set push config: {e}")),
             })?;
+        Ok(config)
+    }
+}
 
-        // Register with the push notification registry
-        self.push_notification_registry
-            .register(&config.task_id, config.clone())
-            .await?;
+/// Delivers to the webhooks a [`SqlxTaskStorage`] holds.
+///
+/// Kept apart from the store, which is persistence only, and handed out by
+/// [`push_notifier`](SqlxTaskStorage::push_notifier).
+#[cfg(feature = "sqlx-storage")]
+struct StoredWebhooks(SqlxTaskStorage);
 
-        // Return config with ID set
-        let mut result_config = config.clone();
-        result_config.id = config_id;
-        Ok(result_config)
+#[cfg(feature = "sqlx-storage")]
+#[async_trait]
+impl AsyncPushNotifier for StoredWebhooks {
+    async fn notify_status(
+        &self,
+        task_id: &str,
+        event: &TaskStatusUpdateEvent,
+    ) -> Result<(), A2AError> {
+        let configs = self.0.push_configs(task_id, None).await?;
+        call_each(&configs, |config| {
+            self.0.push_sender.send_status_update(config, event)
+        })
+        .await
+    }
+
+    async fn notify_artifact(
+        &self,
+        task_id: &str,
+        event: &TaskArtifactUpdateEvent,
+    ) -> Result<(), A2AError> {
+        let configs = self.0.push_configs(task_id, None).await?;
+        call_each(&configs, |config| {
+            self.0.push_sender.send_artifact_update(config, event)
+        })
+        .await
     }
 }
 
@@ -1833,7 +1855,7 @@ impl Clone for SqlxTaskStorage {
         Self {
             pool: self.pool.clone(),
             dialect: self.dialect,
-            push_notification_registry: self.push_notification_registry.clone(),
+            push_sender: self.push_sender.clone(),
             event_log_capacity: self.event_log_capacity,
             read_refresh: self.read_refresh,
             claim_cache: self.claim_cache.clone(),
@@ -2159,9 +2181,10 @@ impl AsyncContextStateStore for SqlxTaskStorage {
             return Ok(Remembered::NotStored);
         };
 
-        // Read and write in one transaction. Without it a concurrent write
-        // landing between the two makes `previous` name a value this call never
-        // overwrote — a report about somebody else's write, wearing ours.
+        // Read and write in one transaction, holding the lock from the read on.
+        // Without it a concurrent write landing between the two makes `previous`
+        // name a value this call never overwrote — a report about somebody
+        // else's write, wearing ours.
         //
         // Two statements rather than one because neither dialect will hand back
         // the old row: PostgreSQL 17's `RETURNING OLD.value` is too new to
@@ -2176,9 +2199,7 @@ impl AsyncContextStateStore for SqlxTaskStorage {
                 A2AError::DatabaseError(format!("Failed to open a state transaction: {}", e))
             })?;
 
-        let read = self
-            .sql("SELECT value FROM context_state WHERE scope = ? AND scope_key = ? AND name = ?");
-        let previous: Option<String> = sqlx::query(read)
+        let previous: Option<String> = sqlx::query(self.dialect.read_context_state())
             .bind(scope)
             .bind(scope_key)
             .bind(key.name())

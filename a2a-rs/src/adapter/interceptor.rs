@@ -1,4 +1,4 @@
-//! Built-in [`CallInterceptor`](crate::port::CallInterceptor) adapters.
+//! Built-in [`CallInterceptor`] adapters.
 //!
 //! Concrete interceptors live in the adapter layer (the port is just the trait).
 //! They attach to either transport via `with_interceptor`.
@@ -11,7 +11,7 @@ use crate::domain::A2AError;
 #[cfg(feature = "tracing")]
 use crate::port::{CallContext, CallInterceptor};
 
-/// A [`CallInterceptor`](crate::port::CallInterceptor) that logs each call's
+/// A [`CallInterceptor`] that logs each call's
 /// start and outcome via `tracing`.
 ///
 /// Register it on a client or server transport to get one structured log line

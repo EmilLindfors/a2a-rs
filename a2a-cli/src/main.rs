@@ -2,8 +2,8 @@
 //!
 //! It drives the client [`Transport`] port from `a2a-rs` directly: `card`,
 //! `send`, `get`, `cancel`, and `stream`. By default it auto-negotiates a
-//! transport from the agent card (ConnectRPC preferred, JSON-RPC 2.0 as interop
-//! fallback); `--transport` forces a specific wire protocol.
+//! transport from the agent card (ConnectRPC preferred, then JSON-RPC 2.0, then
+//! gRPC); `--transport` forces a specific wire protocol.
 //!
 //! It doubles as a manual cross-SDK interop harness: point it at
 //! `a2a-rs/examples/jsonrpc_server.rs`, or point the official `a2aproject/a2acli`
@@ -77,6 +77,8 @@ enum TransportChoice {
     Connectrpc,
     /// Force the wire-compatible JSON-RPC 2.0 transport.
     Jsonrpc,
+    /// Force gRPC. The URL may be a bare `host:port`.
+    Grpc,
 }
 
 /// A task state as a person spells it, mapped to the wire's enum.
@@ -386,6 +388,14 @@ async fn build_transport(cli: &Cli, url: &str) -> anyhow::Result<Arc<dyn Transpo
             }
             Box::new(client)
         }
+        TransportChoice::Grpc => {
+            let mut client = HttpClient::grpc(url.to_string(), cli.auth.clone())
+                .context("building a gRPC client")?;
+            if let Some(secs) = cli.timeout {
+                client = client.with_timeout(secs);
+            }
+            Box::new(client)
+        }
     };
     Ok(Arc::from(transport))
 }
@@ -643,11 +653,7 @@ fn emit_task(json: bool, task: &Task) -> anyhow::Result<()> {
 
     // The agent's answer lives in the status message and in any artifacts.
     // Printing only id and state made a working agent look like a broken one.
-    if let Some(reply) = value
-        .get("status")
-        .and_then(|status| status.get("message"))
-        .and_then(parts_text)
-    {
+    if let Some(reply) = status_text(&value) {
         println!();
         println!("{reply}");
     }
@@ -677,10 +683,7 @@ fn emit_task_list(json: bool, result: &ListTasksResult) -> anyhow::Result<()> {
         return Ok(());
     };
     for task in tasks {
-        let summary = task
-            .get("status")
-            .and_then(|status| status.get("message"))
-            .and_then(parts_text)
+        let summary = status_text(task)
             .map(|text| first_line(&text))
             .unwrap_or_default();
         println!(
@@ -730,30 +733,32 @@ fn emit_event(json: bool, event: &StreamEvent) -> anyhow::Result<()> {
 
     let id = event.event_id.map(|n| format!("#{n} ")).unwrap_or_default();
     match kind {
-        "task" => println!(
-            "{id}● task {} [{}]",
-            or_dash(str_field(&payload, "id")),
-            task_state_label(&payload),
-        ),
+        // The events that follow add to what the task already holds, and none
+        // follow one that has finished.
+        "task" => {
+            println!(
+                "{id}● task {} [{}]",
+                or_dash(str_field(&payload, "id")),
+                task_state_label(&payload),
+            );
+            print_indented(status_text(&payload));
+            for artifact in array_field(&payload, "artifacts").into_iter().flatten() {
+                print_artifact("", artifact);
+            }
+        }
         "status" => {
             println!("{id}◌ status [{}]", task_state_label(&payload));
-            print_indented(
-                payload
-                    .get("status")
-                    .and_then(|status| status.get("message"))
-                    .and_then(parts_text),
-            );
+            print_indented(status_text(&payload));
         }
-        _ => {
-            let artifact = payload.get("artifact");
-            let name = artifact
-                .and_then(|a| str_field(a, "name"))
-                .or_else(|| artifact.and_then(|a| str_field(a, "artifactId")));
-            println!("{id}▣ artifact {}", or_dash(name));
-            print_indented(artifact.and_then(parts_text));
-        }
+        _ => print_artifact(&id, payload.get("artifact").unwrap_or(&Value::Null)),
     }
     Ok(())
+}
+
+fn print_artifact(id: &str, artifact: &Value) {
+    let name = str_field(artifact, "name").or_else(|| str_field(artifact, "artifactId"));
+    println!("{id}▣ artifact {}", or_dash(name));
+    print_indented(parts_text(artifact));
 }
 
 // --- small JSON helpers ------------------------------------------------------
@@ -788,6 +793,12 @@ fn task_state_label(value: &Value) -> String {
         .unwrap_or(state)
         .to_ascii_lowercase()
         .replace('_', "-")
+}
+
+/// What the agent said with the status that `value`, a task or a status update,
+/// carries.
+fn status_text(value: &Value) -> Option<String> {
+    parts_text(value.get("status")?.get("message")?)
 }
 
 /// The text of a `parts[]`-carrying value (a message or an artifact), with

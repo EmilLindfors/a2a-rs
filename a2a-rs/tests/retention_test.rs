@@ -14,6 +14,10 @@
 
 #![cfg(feature = "server")]
 
+#[cfg(feature = "postgres")]
+#[path = "common/postgres.rs"]
+mod database;
+
 use std::time::Duration;
 
 use a2a_rs::adapter::storage::InMemoryTaskStorage;
@@ -366,13 +370,7 @@ async fn sqlite(_case: &str) -> Option<a2a_rs::adapter::storage::SqlxTaskStorage
 for_each_case!(sqlite_store, sqlite);
 
 /// The same cases against a real PostgreSQL server, skipped unless
-/// `A2A_TEST_POSTGRES_URL` names one:
-///
-/// ```text
-/// docker run --rm -e POSTGRES_PASSWORD=a2a -p 5432:5432 postgres:17
-/// A2A_TEST_POSTGRES_URL=postgres://postgres:a2a@localhost/postgres \
-///   cargo test -p a2a-rs --features full --test retention_test
-/// ```
+/// `A2A_TEST_POSTGRES_URL` names one.
 ///
 /// The sweep is the one part of the storage adapter written twice — the
 /// `UNION ALL` over five tables that finds the last write, the `EXCEPT` that
@@ -380,45 +378,13 @@ for_each_case!(sqlite_store, sqlite);
 /// cutoff is bound through all have a separate PostgreSQL spelling. Only a
 /// server can say whether they mean what the SQLite ones mean.
 ///
-/// A database per case, created from the one the URL names: a sweep is global,
-/// so cases sharing a server would delete each other's contexts and then
-/// disagree about the count. The name is the case's, so a run reuses the same
-/// databases rather than accumulating them, and no case can drop one another is
-/// using. `DROP DATABASE … WITH (FORCE)` needs PostgreSQL 13 or newer.
+/// A database per case: a sweep is global, so cases sharing one would delete
+/// each other's contexts and then disagree about the count.
 #[cfg(feature = "postgres")]
 async fn postgres(case: &str) -> Option<a2a_rs::adapter::storage::SqlxTaskStorage> {
-    let base = std::env::var("A2A_TEST_POSTGRES_URL")
-        .ok()
-        .filter(|url| !url.is_empty());
-    let Some(base) = base else {
-        eprintln!("skipped: set A2A_TEST_POSTGRES_URL to sweep against PostgreSQL");
-        return None;
-    };
-
-    let admin = sqlx::postgres::PgPool::connect(&base)
-        .await
-        .expect("A2A_TEST_POSTGRES_URL is set but unusable");
-
-    // `raw_sql` rather than `query`: CREATE DATABASE cannot run in a
-    // transaction block, and the extended protocol sqlx prepares statements
-    // with wraps it in one.
-    let database = format!("a2a_ret_{case}");
-    for statement in [
-        format!("DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)"),
-        format!("CREATE DATABASE \"{database}\""),
-    ] {
-        // The database name is this file's own test-case name.
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement.as_str()))
-            .execute(&admin)
-            .await
-            .unwrap_or_else(|e| panic!("{statement}: {e}"));
-    }
-    admin.close().await;
-
-    let mut url = url::Url::parse(&base).expect("A2A_TEST_POSTGRES_URL is not a URL");
-    url.set_path(&database);
+    let url = database::fresh_database(&format!("a2a_ret_{case}")).await?;
     Some(
-        a2a_rs::adapter::storage::SqlxTaskStorage::new(url.as_str())
+        a2a_rs::adapter::storage::SqlxTaskStorage::new(&url)
             .await
             .expect("connect to the case's database"),
     )

@@ -16,23 +16,28 @@
 //! self-broadcast, so a `Responder` author never has to think about streaming
 //! at all.
 //!
-//! `Responder` is synchronous-shaped (`message + task → reply + state`); agents
-//! that need "acknowledge now, finish later" semantics implement
-//! [`AsyncMessageHandler`](crate::port::AsyncMessageHandler) directly and host
-//! the mixin themselves (the reimbursement agent does this).
+//! A `Responder` may take its time. It is not part of the request that brought
+//! the message, so a client that hangs up or does not wait finds the reply on the
+//! task. One call makes one reply, though: agents that say more on the way, or
+//! finish when something else happens, implement [`AsyncMessageHandler`] directly
+//! and host the mixin themselves (the reimbursement agent does this).
 //!
 //! [`update_and_broadcast`]: TaskStatusBroadcast::update_and_broadcast
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::{FutureExt, StreamExt};
 
 use crate::{
-    application::{HasPushNotifier, HasStreaming, HasTaskLifecycle, TaskStatusBroadcast},
-    domain::{A2AError, ContextId, Message, Part, Role, Task, TaskId, TaskState},
+    application::{
+        HasPushNotifier, HasStreaming, HasTaskLifecycle, TaskStatusBroadcast, UpdateStream,
+    },
+    domain::{A2AError, ContextId, Message, Task, TaskId, TaskState},
     port::{
         AsyncMessageHandler, AsyncPushNotifier, AsyncStreamingHandler, AsyncTaskLifecycle,
-        RequestContext,
+        RequestContext, UpdateEvent,
     },
 };
 
@@ -48,6 +53,15 @@ use crate::{
 #[async_trait]
 pub trait Responder: Send + Sync {
     /// Produce the reply message and the resulting task state.
+    ///
+    /// [`Message::agent_text`] makes a reply of a text. The reply becomes part of
+    /// the task: the task and context it names are set to this task's.
+    ///
+    /// An error ends the task as `Failed`, with the error's text for a message, and
+    /// goes to the client if that is still waiting. To refuse a message and keep the
+    /// task, return a reply that says so and the state it is left in.
+    ///
+    /// The call is dropped when the task is cancelled.
     async fn respond(
         &self,
         message: &Message,
@@ -66,7 +80,7 @@ impl Responder for EchoResponder {
     async fn respond(
         &self,
         message: &Message,
-        task: &Task,
+        _task: &Task,
     ) -> Result<(Message, TaskState), A2AError> {
         let echoed = message
             .parts
@@ -75,13 +89,8 @@ impl Responder for EchoResponder {
             .collect::<Vec<_>>()
             .join(" ");
 
-        let reply = Message::builder()
-            .role(Role::Agent)
-            .parts(vec![Part::text(format!("Echo: {}", echoed))])
-            .message_id(uuid::Uuid::new_v4().to_string())
-            .task_id(task.id.clone())
-            .context_id(message.context_id.clone())
-            .build();
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let reply = Message::agent_text(format!("Echo: {echoed}"), message_id);
 
         // An echo has fully processed the message the moment it has the reply,
         // so `Completed` is the only honest state. `Working` with the answer
@@ -161,6 +170,81 @@ impl HasPushNotifier for ResponderMessageHandler {
     }
 }
 
+impl ResponderMessageHandler {
+    /// Take the message in, have the responder answer it, and write down what came
+    /// of it.
+    async fn answer(
+        &self,
+        id: &TaskId,
+        context_id: &ContextId,
+        message: &Message,
+    ) -> Result<Task, A2AError> {
+        if !self.task_lifecycle.exists(id).await? {
+            self.task_lifecycle.create(id, context_id).await?;
+        }
+
+        // From before the task is announced, so that no cancellation is missed. A
+        // backend that streams nothing has none to tell of.
+        let updates = self.streaming.start_task_streaming(id.as_str(), None);
+        let updates = updates.await.ok();
+
+        // Append the incoming message to history (Working), announcing the
+        // transition to any streaming subscribers.
+        let task = self
+            .update_and_broadcast(id, TaskState::Working, Some(message.clone()))
+            .await?;
+
+        // Delegate the business decision to the responder, then commit and
+        // announce its reply.
+        let answer = AssertUnwindSafe(self.responder.respond(message, &task)).catch_unwind();
+        let answer = tokio::select! {
+            answer = answer => answer.unwrap_or_else(|_panic| {
+                Err(A2AError::Internal(AGENT_STOPPED.to_string()))
+            }),
+            () = cancelled(updates) => return self.task_lifecycle.get(id, None).await,
+        };
+
+        // The streaming backend need not be the one a cancellation is announced on.
+        let task = self.task_lifecycle.get(id, Some(0)).await?;
+        if task.status.state == TaskState::Canceled {
+            return self.task_lifecycle.get(id, None).await;
+        }
+        let (mut said, state, answered) = match answer {
+            Ok((reply, state)) => (reply, state, Ok(())),
+            Err(error) => {
+                let message_id = uuid::Uuid::new_v4().to_string();
+                let reason = Message::agent_text(error.to_string(), message_id);
+                (reason, TaskState::Failed, Err(error))
+            }
+        };
+        // What is said on a task is part of it, whoever said it first.
+        said.task_id = task.id;
+        said.context_id = task.context_id;
+        let task = self.update_and_broadcast(id, state, Some(said)).await?;
+        answered.map(|()| task)
+    }
+}
+
+/// What is said of a responder that panicked. What it panicked with is for the
+/// server's own log, where the panic hook has put it.
+const AGENT_STOPPED: &str = "the agent stopped unexpectedly";
+
+/// Resolves when `updates` tell that their task is cancelled, and never if they do
+/// not.
+async fn cancelled(updates: Option<UpdateStream>) {
+    if let Some(mut updates) = updates {
+        while let Some(update) = updates.next().await {
+            if let Ok(update) = update
+                && let UpdateEvent::StatusUpdate(update) = update.event
+                && update.status.state == TaskState::Canceled
+            {
+                return;
+            }
+        }
+    }
+    std::future::pending().await
+}
+
 #[async_trait]
 impl AsyncMessageHandler for ResponderMessageHandler {
     async fn process_message(
@@ -171,30 +255,35 @@ impl AsyncMessageHandler for ResponderMessageHandler {
     ) -> Result<Task, A2AError> {
         let id: TaskId = task_id.parse()?;
 
-        // Create the task on first contact. `TaskService` resolves the context
-        // before it calls here, so the generated id is for a direct caller that
-        // brought no context — one context each, rather than the shared
-        // `"default"` this used to file them all under.
-        if !self.task_lifecycle.exists(&id).await? {
-            let context_id = match ctx.context_id() {
-                Some(context) => context.parse::<ContextId>()?,
-                None => ContextId::generate(),
-            };
-            self.task_lifecycle.create(&id, &context_id).await?;
-        }
+        // `TaskService` resolves the context before it calls here, so the generated
+        // id is for a direct caller that brought no context — one context each,
+        // rather than the shared `"default"` this used to file them all under.
+        let context_id = match ctx.context_id() {
+            Some(context) => context.parse::<ContextId>()?,
+            None => ContextId::generate(),
+        };
 
-        // Append the incoming message to history (Working), announcing the
-        // transition to any streaming subscribers.
-        let task = self
-            .update_and_broadcast(&id, TaskState::Working, Some(message.clone()))
-            .await?;
+        let handler = self.clone();
+        let message = message.clone();
+        let work = async move {
+            let answered = handler.answer(&id, &context_id, &message).await;
+            // There may be nobody left to return it to.
+            #[cfg(feature = "tracing")]
+            if let Err(error) = &answered {
+                tracing::warn!(task_id = %id.as_str(), %error, "the agent did not answer");
+            }
+            answered
+        };
+        #[cfg(feature = "tracing")]
+        let work = tracing::Instrument::in_current_span(work);
+        tokio::spawn(work)
+            .await
+            .unwrap_or_else(|_stopped| Err(A2AError::Internal(AGENT_STOPPED.to_string())))
+    }
 
-        // Delegate the business decision to the responder, then commit and
-        // announce its reply.
-        let (reply, state) = self.responder.respond(message, &task).await?;
-        let final_task = self.update_and_broadcast(&id, state, Some(reply)).await?;
-
-        Ok(final_task)
+    /// The work is spawned, and its end is on the task.
+    fn outlives_request(&self) -> bool {
+        true
     }
 }
 
@@ -215,14 +304,11 @@ mod tests {
         async fn respond(
             &self,
             _message: &Message,
-            task: &Task,
+            _task: &Task,
         ) -> Result<(Message, TaskState), A2AError> {
-            let reply = Message::builder()
-                .role(Role::Agent)
-                .parts(vec![Part::text("done".to_string())])
-                .message_id("fixed-1".to_string())
-                .task_id(task.id.clone())
-                .build();
+            // As another agent gave it, on a task of its own.
+            let mut reply = Message::agent_text("done".to_string(), "fixed-1".to_string());
+            reply.task_id = "another".to_string();
             Ok((reply, TaskState::Completed))
         }
     }
@@ -242,14 +328,14 @@ mod tests {
 
         // The responder chose the terminal state...
         assert_eq!(task.status.state, TaskState::Completed);
-        // ...and its reply landed in history (after the appended user message).
-        let replied = task.history.iter().any(|m| {
-            m.parts
-                .iter()
-                .filter_map(|p| p.get_text())
-                .any(|t| t == "done")
-        });
-        assert!(replied, "responder reply should be in task history");
+        // ...and its reply landed in history (after the appended user message), as
+        // part of this task.
+        let reply = task.history.last().unwrap();
+        assert_eq!(reply.parts[0].get_text(), Some("done"));
+        assert_eq!(
+            (&reply.task_id, &reply.context_id),
+            (&task.id, &task.context_id)
+        );
     }
 
     /// The reference responder has to reach a terminal state. A client that

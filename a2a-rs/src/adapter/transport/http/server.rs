@@ -4,7 +4,12 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
+use connectrpc::{
+    ConnectError, Interceptor, Next, NextStream, PayloadStream,
+    interceptor::{StreamRequest, StreamResponse, UnaryRequest, UnaryResponse},
+};
 
 #[cfg(feature = "tracing")]
 use tracing::{debug, error, info, instrument};
@@ -13,6 +18,7 @@ use crate::{
     adapter::{
         auth::{NoopAuthenticator, with_auth},
         error::HttpServerError,
+        transport::{connect_wire::to_connect_error, version::check_version},
     },
     domain::{
         A2AError,
@@ -23,6 +29,21 @@ use crate::{
 };
 
 /// HTTP server for the A2A protocol
+///
+/// It answers ConnectRPC, and gRPC and gRPC-Web at the same address. Clients find
+/// gRPC through the agent card, so an agent that is to be found has to list it:
+///
+/// ```rust
+/// # use a2a_rs::adapter::SimpleAgentInfo;
+/// # let name = "agent".to_string();
+/// let card = SimpleAgentInfo::new(name, "https://agent.example.com".to_string())
+///     .add_interface("agent.example.com:443".to_string(), "GRPC".to_string());
+/// ```
+///
+/// It is not listed by default because it takes HTTP/2 all the way, and a proxy
+/// in front of an agent often speaks HTTP/1.1 to it. `host:port` is what most
+/// gRPC clients take, whereas a URL is what the specification shows, and
+/// [`HttpClient::grpc`](crate::adapter::HttpClient::grpc) reads both.
 pub struct HttpServer<P, A, Auth = NoopAuthenticator>
 where
     P: A2aService + Send + Sync + 'static,
@@ -114,7 +135,11 @@ where
         // Register the ConnectRPC service
         let connect_router = processor.register(connectrpc::Router::new());
 
-        let mut app = Router::new().fallback_service(connect_router.into_axum_service());
+        let mut app = Router::new().fallback_service(
+            connect_router
+                .into_axum_service()
+                .with_interceptor(VersionCheck),
+        );
 
         // Apply authentication if provided
         if let Some(auth) = &self.authenticator {
@@ -193,6 +218,31 @@ where
         })?;
 
         Ok(())
+    }
+}
+
+/// Turns away a call in a version of the protocol this server does not speak.
+struct VersionCheck;
+
+#[async_trait]
+impl Interceptor for VersionCheck {
+    async fn intercept_unary(
+        &self,
+        req: UnaryRequest,
+        next: Next<'_>,
+    ) -> Result<UnaryResponse, ConnectError> {
+        check_version(req.ctx.headers(), None).map_err(|e| to_connect_error(&e))?;
+        next.run(req).await
+    }
+
+    async fn intercept_streaming(
+        &self,
+        req: StreamRequest,
+        inbound: PayloadStream,
+        next: NextStream<'_>,
+    ) -> Result<StreamResponse, ConnectError> {
+        check_version(req.ctx.headers(), None).map_err(|e| to_connect_error(&e))?;
+        next.run(req, inbound).await
     }
 }
 

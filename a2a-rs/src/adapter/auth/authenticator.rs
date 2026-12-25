@@ -7,10 +7,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 #[cfg(feature = "http-server")]
 use axum::{
-    extract::State,
-    http::{HeaderMap, Request, StatusCode},
+    extract::{Query, State},
+    http::{HeaderMap, HeaderValue, Request, StatusCode, Uri, header},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 
 #[cfg(not(feature = "http-server"))]
@@ -166,6 +166,9 @@ impl ApiKeyAuthenticator {
     }
 
     /// Create for query parameter-based API key
+    ///
+    /// A key in a URL ends up in access logs, proxies' among them, and in whatever
+    /// else keeps URLs. Take it in a header if the clients can send one.
     pub fn query(credentials: Vec<Credential>, param_name: String) -> Self {
         Self::new(credentials, "query".to_string(), param_name)
     }
@@ -341,6 +344,8 @@ impl Authenticator for NoopAuthenticator {
 mod http_auth {
     use super::*;
 
+    use crate::domain::core::agent::security_scheme::Scheme;
+
     /// Authentication middleware state
     #[derive(Clone)]
     pub struct AuthState {
@@ -348,30 +353,81 @@ mod http_auth {
         authenticator: Arc<dyn Authenticator>,
         /// Context extractors
         extractors: Vec<Arc<dyn AuthContextExtractor>>,
+        /// Whether the credential is a query parameter. Nothing is looked for in a
+        /// URL otherwise, an OAuth2 token included.
+        in_query: bool,
     }
 
     impl AuthState {
         /// Create a new authentication state, reading credentials the way the
         /// authenticator's own security scheme says they arrive.
         pub fn new(authenticator: impl Authenticator + 'static) -> Self {
-            let extractors = extractors_for(authenticator.security_scheme());
+            let scheme = authenticator.security_scheme();
+            let extractors = extractors_for(scheme);
+            let in_query = matches!(
+                &scheme.scheme,
+                Some(Scheme::ApiKeySecurityScheme(api_key)) if api_key.location == "query"
+            );
             Self {
                 authenticator: Arc::new(authenticator),
                 extractors,
+                in_query,
             }
         }
 
-        /// Create with custom extractors, for a credential
-        /// [`new`](Self::new) cannot derive.
-        #[allow(dead_code)]
-        pub fn with_extractors(
-            authenticator: impl Authenticator + 'static,
-            extractors: Vec<Arc<dyn AuthContextExtractor>>,
-        ) -> Self {
-            Self {
-                authenticator: Arc::new(authenticator),
-                extractors,
+        /// What a request presents: whatever the first extractor to find something
+        /// has found. The rest are not consulted.
+        async fn presented(&self, headers: &HeaderMap, uri: &Uri) -> Option<AuthContext> {
+            let params = match self.in_query {
+                true => Query::<HashMap<String, String>>::try_from_uri(uri).ok(),
+                false => None,
+            };
+            for extractor in &self.extractors {
+                if let Some(context) = extractor.extract_from_headers(headers).await {
+                    return Some(context);
+                }
+                for cookies in headers.get_all(header::COOKIE) {
+                    if let Ok(cookies) = cookies.to_str()
+                        && let Some(context) = extractor.extract_from_cookies(cookies).await
+                    {
+                        return Some(context);
+                    }
+                }
+                if let Some(Query(params)) = &params
+                    && let Some(context) = extractor.extract_from_query(params).await
+                {
+                    return Some(context);
+                }
             }
+            None
+        }
+    }
+
+    /// Reads `Authorization: <scheme> <credentials>` for the scheme it is given, and
+    /// calls them by its name in lower case.
+    struct HttpSchemeExtractor(String);
+
+    #[async_trait]
+    impl AuthContextExtractor for HttpSchemeExtractor {
+        async fn extract_from_headers(&self, headers: &HeaderMap) -> Option<AuthContext> {
+            let scheme = self.0.to_lowercase();
+            // What `NoopAuthenticator` asks for, which everyone has.
+            if scheme == "none" {
+                return Some(AuthContext::new(scheme, String::new()));
+            }
+            let authorization = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+            let (presented, credentials) = authorization.split_once(' ')?;
+            presented
+                .eq_ignore_ascii_case(&scheme)
+                .then(|| AuthContext::new(scheme, credentials.to_string()))
+        }
+
+        async fn extract_from_query(&self, _: &HashMap<String, String>) -> Option<AuthContext> {
+            None
+        }
+
+        async fn extract_from_cookies(&self, _: &str) -> Option<AuthContext> {
+            None
         }
     }
 
@@ -390,16 +446,7 @@ mod http_auth {
     /// the two that expect what the bearer extractor produces.
     ///
     /// What the card advertises is now what the server reads.
-    ///
-    /// One limit worth stating: this middleware reads *headers*, so an API key
-    /// configured with `location = "query"` or `"cookie"` extracts nothing and
-    /// the request is refused. That is deliberate on the query side — a
-    /// credential in a URL is a credential in every access log and referrer —
-    /// and a caller who needs either can pass its own extractors to
-    /// [`AuthState::with_extractors`].
     fn extractors_for(scheme: &SecurityScheme) -> Vec<Arc<dyn AuthContextExtractor>> {
-        use crate::domain::core::agent::security_scheme::Scheme;
-
         match &scheme.scheme {
             Some(Scheme::ApiKeySecurityScheme(api_key)) => vec![Arc::new(ApiKeyExtractor::new(
                 api_key.location.clone(),
@@ -413,14 +460,39 @@ mod http_auth {
             Some(Scheme::Oauth2SecurityScheme(_) | Scheme::OpenIdConnectSecurityScheme(_)) => {
                 vec![Arc::new(crate::adapter::auth::OAuth2Extractor)]
             }
-            // `http` (bearer, and JWT in a bearer header), mTLS — where the
-            // credential is not in a header this middleware reads at all — and
-            // any scheme added later. The bearer extractor is what
-            // `BearerTokenAuthenticator`, `JwtAuthenticator` and
-            // `NoopAuthenticator` expect, so this is also what every working
-            // deployment already had.
+            // Bearer, JWT in a bearer header, and whatever scheme an embedder's
+            // own authenticator takes. One that declares some other scheme and
+            // reads a bearer token all the same still gets it.
+            Some(Scheme::HttpAuthSecurityScheme(http)) => vec![
+                Arc::new(HttpSchemeExtractor(http.scheme.clone())),
+                Arc::new(BearerTokenExtractor),
+            ],
+            // mTLS — where the credential is not in a header this middleware
+            // reads at all — and any scheme added later.
             _ => vec![Arc::new(BearerTokenExtractor)],
         }
+    }
+
+    /// What a refusal says to present, in the terms of `scheme`. HTTP requires a 401
+    /// to have such a challenge (RFC 9110 §15.5.2).
+    fn challenge(scheme: &SecurityScheme, was_presented: bool) -> HeaderValue {
+        let named = match &scheme.scheme {
+            // No name is registered for this one.
+            Some(Scheme::ApiKeySecurityScheme(_)) => "ApiKey",
+            Some(Scheme::HttpAuthSecurityScheme(http)) => http.scheme.as_str(),
+            _ => "Bearer",
+        };
+        let challenge = if !named.eq_ignore_ascii_case("bearer") {
+            HeaderValue::try_from(format!("{named} realm=\"a2a\"")).ok()
+        } else if was_presented {
+            // The client is not to try it again (RFC 6750 §3.1).
+            Some(HeaderValue::from_static(
+                r#"Bearer realm="a2a", error="invalid_token""#,
+            ))
+        } else {
+            None
+        };
+        challenge.unwrap_or(HeaderValue::from_static(r#"Bearer realm="a2a""#))
     }
 
     /// Authentication middleware for Axum.
@@ -433,27 +505,30 @@ mod http_auth {
         State(state): State<AuthState>,
         mut req: Request<axum::body::Body>,
         next: Next,
-    ) -> Result<Response, StatusCode> {
-        // The first extractor that finds credentials decides the request; the
-        // rest are not consulted. Resolved before touching the extensions so the
-        // borrow of the headers is done with by then.
-        let mut outcome = None;
-        for extractor in &state.extractors {
-            if let Some(context) = extractor.extract_from_headers(req.headers()).await {
-                outcome = Some(state.authenticator.authenticate(&context).await);
-                break;
+    ) -> Response {
+        let presented = state.presented(req.headers(), req.uri()).await;
+        if let Some(context) = &presented {
+            match state.authenticator.authenticate(context).await {
+                Ok(principal) => {
+                    req.extensions_mut().insert(principal);
+                    return next.run(req).await;
+                }
+                // The client is not told why. It may be the authorization server
+                // that did not answer, and only the operator can do something
+                // about that.
+                Err(_error) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(error = %_error, "refused the credentials of a request");
+                }
             }
         }
 
-        match outcome {
-            Some(Ok(principal)) => {
-                req.extensions_mut().insert(principal);
-                Ok(next.run(req).await)
-            }
-            // Credentials were presented and rejected, or none were presented at
-            // all. Both are 401.
-            Some(Err(_)) | None => Err(StatusCode::UNAUTHORIZED),
-        }
+        // Credentials were presented and rejected, or none were presented at all.
+        // Both are 401.
+        let scheme = state.authenticator.security_scheme();
+        let challenge = challenge(scheme, presented.is_some());
+        let headers = [(header::WWW_AUTHENTICATE, challenge)];
+        (StatusCode::UNAUTHORIZED, headers).into_response()
     }
 
     /// Helper function to apply authentication middleware to a router

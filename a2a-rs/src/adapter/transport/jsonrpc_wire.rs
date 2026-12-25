@@ -44,10 +44,11 @@ pub mod methods {
 pub mod error_code {
     pub use crate::domain::error::{
         AUTHENTICATED_EXTENDED_CARD_NOT_CONFIGURED as EXTENDED_CARD_NOT_CONFIGURED,
-        CONTENT_TYPE_NOT_SUPPORTED, CONTEXT_ACCESS_DENIED, DATABASE_ERROR, INTERNAL_ERROR,
-        INVALID_AGENT_RESPONSE, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
-        PUSH_NOTIFICATION_NOT_SUPPORTED, TASK_NOT_CANCELABLE, TASK_NOT_FOUND,
-        UNSUPPORTED_OPERATION, VERSION_CONFLICT,
+        CONTENT_TYPE_NOT_SUPPORTED, CONTEXT_ACCESS_DENIED, DATABASE_ERROR,
+        EXTENSION_SUPPORT_REQUIRED, INTERNAL_ERROR, INVALID_AGENT_RESPONSE, INVALID_PARAMS,
+        INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, PUSH_NOTIFICATION_NOT_SUPPORTED,
+        TASK_NOT_CANCELABLE, TASK_NOT_FOUND, UNSUPPORTED_OPERATION, VERSION_CONFLICT,
+        VERSION_NOT_SUPPORTED,
     };
 }
 
@@ -136,6 +137,8 @@ pub fn a2a_error_code(err: &A2AError) -> i32 {
         A2AError::ContentTypeNotSupported(_) => CONTENT_TYPE_NOT_SUPPORTED,
         A2AError::InvalidAgentResponse(_) => INVALID_AGENT_RESPONSE,
         A2AError::AuthenticatedExtendedCardNotConfigured => EXTENDED_CARD_NOT_CONFIGURED,
+        A2AError::ExtensionSupportRequired(_) => EXTENSION_SUPPORT_REQUIRED,
+        A2AError::VersionNotSupported(_) => VERSION_NOT_SUPPORTED,
         A2AError::VersionConflict { .. } => VERSION_CONFLICT,
         A2AError::DatabaseError(_) => DATABASE_ERROR,
         A2AError::ContextAccessDenied { .. } => CONTEXT_ACCESS_DENIED,
@@ -149,14 +152,23 @@ pub fn a2a_error_code(err: &A2AError) -> i32 {
 /// carries the error's [typed details](A2AError::error_details): a Google-RPC
 /// `BadRequest` for validation failures, plus an `ErrorInfo` reason code on every
 /// error so clients can branch on a stable machine code rather than the message
-/// string. [`jsonrpc_to_a2a`] reverses this.
+/// string. An agent's own [`A2AError::JsonRpc`] goes out as it is, with its own
+/// `data` if it has any. [`jsonrpc_to_a2a`] reverses this.
 pub fn a2a_to_jsonrpc(err: &A2AError) -> JsonRpcError {
     let message = match err {
         A2AError::ValidationError { field, message } => format!("{field}: {message}"),
+        A2AError::JsonRpc { message, .. } => message.clone(),
         other => other.to_string(),
     };
-    let details = err.error_details();
-    let data = (!details.is_empty()).then(|| serde_json::json!(details));
+    let data = match err {
+        A2AError::JsonRpc {
+            data: Some(data), ..
+        } => Some(data.clone()),
+        _ => {
+            let details = err.error_details();
+            (!details.is_empty()).then(|| serde_json::json!(details))
+        }
+    };
     JsonRpcError {
         code: a2a_error_code(err),
         message,
@@ -176,22 +188,31 @@ pub fn a2a_to_jsonrpc(err: &A2AError) -> JsonRpcError {
 /// [`A2AError::JsonRpc`] with the number intact.
 pub fn jsonrpc_to_a2a(err: &JsonRpcError) -> A2AError {
     use error_code::*;
-    let message = || err.message.clone();
+    // An agent of ours starts the message with what the variant would put in front
+    // of it here once more.
+    let said = |error: fn(String) -> A2AError| {
+        let prefix = error(String::new()).to_string();
+        let message = err.message.strip_prefix(&prefix).unwrap_or(&err.message);
+        error(message.to_string())
+    };
     match err.code {
-        PARSE_ERROR | INVALID_REQUEST => A2AError::InvalidRequest(message()),
-        INVALID_PARAMS => A2AError::InvalidParams(message()),
-        METHOD_NOT_FOUND => A2AError::MethodNotFound(message()),
-        INTERNAL_ERROR => A2AError::Internal(message()),
-        TASK_NOT_FOUND => A2AError::TaskNotFound(message()),
-        TASK_NOT_CANCELABLE => A2AError::TaskNotCancelable(message()),
+        PARSE_ERROR | INVALID_REQUEST => said(A2AError::InvalidRequest),
+        INVALID_PARAMS => said(A2AError::InvalidParams),
+        METHOD_NOT_FOUND => said(A2AError::MethodNotFound),
+        INTERNAL_ERROR => said(A2AError::Internal),
+        TASK_NOT_FOUND => said(A2AError::TaskNotFound),
+        TASK_NOT_CANCELABLE => said(A2AError::TaskNotCancelable),
         PUSH_NOTIFICATION_NOT_SUPPORTED => A2AError::PushNotificationNotSupported,
-        UNSUPPORTED_OPERATION => A2AError::UnsupportedOperation(message()),
-        CONTENT_TYPE_NOT_SUPPORTED => A2AError::ContentTypeNotSupported(message()),
-        INVALID_AGENT_RESPONSE => A2AError::InvalidAgentResponse(message()),
+        UNSUPPORTED_OPERATION => said(A2AError::UnsupportedOperation),
+        CONTENT_TYPE_NOT_SUPPORTED => said(A2AError::ContentTypeNotSupported),
+        INVALID_AGENT_RESPONSE => said(A2AError::InvalidAgentResponse),
         EXTENDED_CARD_NOT_CONFIGURED => A2AError::AuthenticatedExtendedCardNotConfigured,
-        DATABASE_ERROR => A2AError::DatabaseError(message()),
-        VERSION_CONFLICT => version_conflict_from_data(err)
-            .unwrap_or_else(|| A2AError::Internal(err.message.clone())),
+        EXTENSION_SUPPORT_REQUIRED => said(A2AError::ExtensionSupportRequired),
+        VERSION_NOT_SUPPORTED => said(A2AError::VersionNotSupported),
+        DATABASE_ERROR => said(A2AError::DatabaseError),
+        VERSION_CONFLICT => {
+            version_conflict_from_data(err).unwrap_or_else(|| said(A2AError::Internal))
+        }
         CONTEXT_ACCESS_DENIED => A2AError::ContextAccessDenied {
             context_id: error_info_metadata(err, "context_id").unwrap_or_default(),
         },
@@ -232,6 +253,70 @@ fn version_conflict_from_data(err: &JsonRpcError) -> Option<A2AError> {
 mod tests {
     use super::*;
 
+    fn over_the_wire(err: A2AError) -> A2AError {
+        jsonrpc_to_a2a(&a2a_to_jsonrpc(&err))
+    }
+
+    /// The client's error says what the server's did, and says it once.
+    #[test]
+    fn an_error_reads_the_same_on_both_sides() {
+        for err in [
+            A2AError::InvalidRequest("no".into()),
+            A2AError::InvalidParams("page_size: too large".into()),
+            A2AError::MethodNotFound("tasks/list".into()),
+            A2AError::TaskNotFound("t1".into()),
+            A2AError::TaskNotCancelable("t1 has finished".into()),
+            A2AError::PushNotificationNotSupported,
+            A2AError::UnsupportedOperation("no streaming".into()),
+            A2AError::ContentTypeNotSupported("image/png".into()),
+            A2AError::InvalidAgentResponse("empty".into()),
+            A2AError::AuthenticatedExtendedCardNotConfigured,
+            A2AError::ExtensionSupportRequired("urn:x".into()),
+            A2AError::VersionNotSupported("0.3".into()),
+            A2AError::Internal("disk full".into()),
+            A2AError::DatabaseError("locked".into()),
+        ] {
+            let text = err.to_string();
+            let sent = format!("{err:?}");
+            let received = over_the_wire(err);
+            assert_eq!(received.to_string(), text);
+            assert_eq!(format!("{received:?}"), sent);
+        }
+        // Another SDK's agent puts its own words there, and they are left alone.
+        let theirs = JsonRpcError {
+            code: error_code::TASK_NOT_FOUND,
+            message: "Task not found".to_string(),
+            data: None,
+        };
+        assert!(
+            matches!(jsonrpc_to_a2a(&theirs), A2AError::TaskNotFound(m) if m == "Task not found")
+        );
+    }
+
+    /// An agent may have errors of its own, or pass on those of an agent it asked.
+    #[test]
+    fn an_agents_own_error_goes_out_as_it_is() {
+        let data = serde_json::json!([{ "@type": "example.com/Quota", "left": 0 }]);
+        let wire = a2a_to_jsonrpc(&A2AError::JsonRpc {
+            code: -32050,
+            message: "out of credit".into(),
+            data: Some(data.clone()),
+        });
+        assert_eq!(
+            (wire.code, wire.message.as_str()),
+            (-32050, "out of credit")
+        );
+        assert_eq!(wire.data, Some(data));
+
+        // Without any, the number is where a client without codes looks for it.
+        let wire = a2a_to_jsonrpc(&A2AError::JsonRpc {
+            code: -32050,
+            message: "out of credit".into(),
+            data: None,
+        });
+        assert_eq!(wire.data.unwrap()[0]["metadata"]["code"], "-32050");
+    }
+
     #[test]
     fn validation_error_surfaces_bad_request_details() {
         let err = A2AError::ValidationError {
@@ -248,7 +333,7 @@ mod tests {
         );
         assert_eq!(data[0]["fieldViolations"][0]["field"], "history_length");
         // Second detail is the stable reason code.
-        assert_eq!(data[1]["reason"], "VALIDATION_ERROR");
+        assert_eq!(data[1]["reason"], "INVALID_PARAMS");
     }
 
     #[test]
@@ -279,6 +364,6 @@ mod tests {
         let wire = a2a_to_jsonrpc(&A2AError::TaskNotFound("x".to_string()));
         let data = wire.data.expect("errors carry an ErrorInfo reason");
         assert_eq!(data[0]["reason"], "TASK_NOT_FOUND");
-        assert_eq!(data[0]["domain"], "a2a-rs");
+        assert_eq!(data[0]["domain"], "a2a-protocol.org");
     }
 }

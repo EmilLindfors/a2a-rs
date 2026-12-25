@@ -4,13 +4,15 @@
 //! [`SqlxTaskStorage`](super::SqlxTaskStorage) runs on sqlx's `Any` driver, so
 //! one set of queries reaches either backend — but `Any` passes SQL through
 //! verbatim, and the two dialects do not spell everything the same way. This
-//! module holds every difference: parameter placeholders, the two upserts, the
-//! timestamp comparison, and which migration files to run.
+//! module holds every difference: parameter placeholders, the two upserts, how
+//! a timestamp is written, read and compared, and which migration files to run.
 //!
 //! Anything not here is identical on both, which is the point. A second copy of
 //! the queries is how two backends drift apart.
 
 use std::borrow::Cow;
+
+use chrono::{DateTime, SubsecRound, Utc};
 
 use super::database_config::DatabaseType;
 
@@ -103,20 +105,81 @@ impl Dialect {
         }
     }
 
-    /// Write a push notification config, replacing one already stored under the
-    /// same id.
-    pub(super) fn upsert_push_config(self) -> &'static str {
+    /// Append a status to a task's history, and hand back when it was set.
+    ///
+    /// The time is written out rather than left to the column's default, which
+    /// is not quite it on either backend. SQLite's `datetime('now')` stops at
+    /// the second; a row an older build wrote keeps its whole second, and the
+    /// two spellings still compare as text, since one is a prefix of the other.
+    /// PostgreSQL's `now()` is when the transaction opened, and one that then
+    /// waited for the task's row would record a time before the status it
+    /// replaced.
+    ///
+    /// `context_id` is denormalized from `tasks` at insert rather than joined at
+    /// read: a task's context never changes, and rebuilding a conversation for
+    /// the model is the hottest read there is.
+    pub(super) fn insert_status(self) -> &'static str {
         match self {
             Self::Sqlite => {
-                "INSERT OR REPLACE INTO push_notification_configs \
-                 (id, task_id, url, token, authentication) VALUES (?, ?, ?, ?, ?)"
+                "INSERT INTO task_history \
+                 (task_id, context_id, status_state, message, \"timestamp\") \
+                 VALUES (?, (SELECT context_id FROM tasks WHERE id = ?), ?, ?, \
+                 strftime('%Y-%m-%d %H:%M:%f', 'now')) \
+                 RETURNING strftime('%Y-%m-%dT%H:%M:%fZ', \"timestamp\") AS status_at"
             }
             Self::Postgres => {
-                "INSERT INTO push_notification_configs \
-                 (id, task_id, url, token, authentication) VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (id) DO UPDATE SET \
-                 task_id = EXCLUDED.task_id, url = EXCLUDED.url, token = EXCLUDED.token, \
-                 authentication = EXCLUDED.authentication"
+                "INSERT INTO task_history \
+                 (task_id, context_id, status_state, message, \"timestamp\") \
+                 VALUES ($1, (SELECT context_id FROM tasks WHERE id = $2), $3, $4, \
+                 statement_timestamp()) \
+                 RETURNING to_char(\"timestamp\" AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS status_at"
+            }
+        }
+    }
+
+    /// When a task's current status was set, for a `SELECT … FROM tasks`: the
+    /// time on its newest `task_history` row, as RFC 3339 text.
+    ///
+    /// Not `tasks.updated_at`, which every write to the task moves — an artifact
+    /// kept on a task is not a new status. It is the fallback for a task with no
+    /// history row, which a build that wrote the two separately could leave
+    /// behind by stopping between them.
+    ///
+    /// Text because the `Any` driver cannot decode a `timestamptz`, and newest by
+    /// `id` because that is the order the rows were written in, where two of
+    /// them can carry the same time.
+    pub(super) fn status_at(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(\
+                 (SELECT \"timestamp\" FROM task_history WHERE task_id = tasks.id \
+                 ORDER BY task_history.id DESC LIMIT 1), tasks.updated_at)) AS status_at"
+            }
+            Self::Postgres => {
+                "to_char(COALESCE(\
+                 (SELECT \"timestamp\" FROM task_history WHERE task_id = tasks.id \
+                 ORDER BY task_history.id DESC LIMIT 1), tasks.updated_at) AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS status_at"
+            }
+        }
+    }
+
+    /// Read the value a key holds, in a transaction that will replace it.
+    ///
+    /// `FOR UPDATE` on PostgreSQL, so the value read is the one replaced: under
+    /// its default isolation another transaction could otherwise commit between
+    /// the two statements. It locks a row that exists. Two first writes of one
+    /// key at the same instant find none, and both report storing it.
+    pub(super) fn read_context_state(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "SELECT value FROM context_state \
+                 WHERE scope = ? AND scope_key = ? AND name = ?"
+            }
+            Self::Postgres => {
+                "SELECT value FROM context_state \
+                 WHERE scope = $1 AND scope_key = $2 AND name = $3 FOR UPDATE"
             }
         }
     }
@@ -232,23 +295,77 @@ impl Dialect {
         }
     }
 
-    /// Filter tasks by when they were last updated.
+    /// How to join tasks to `task_history AS latest` for a listing that
+    /// `matching` tasks answer to.
     ///
-    /// SQLite keeps its timestamps as text and compares them as text.
-    /// PostgreSQL has a real timestamp column, and the driver binds every string
-    /// as text, so the parameter has to be cast before it can be compared. Pair
-    /// with [`format_timestamp`](Self::format_timestamp), which writes the
-    /// spelling each side expects.
-    pub(super) fn updated_since_predicate(self) -> &'static str {
+    /// Left to itself, SQLite reads every task a filter on context or state
+    /// matches and sorts them, because with no statistics it takes an equality
+    /// on an indexed column to leave few. That is right for one context and
+    /// wrong for `completed`, which in a store that has run for a while is
+    /// nearly all of them. `CROSS JOIN` has it read the history from the newest
+    /// row instead and stop when the page is full. PostgreSQL keeps statistics
+    /// and is left to choose.
+    pub(super) fn listing_join(self, matching: i64) -> &'static str {
         match self {
-            Self::Sqlite => "updated_at >= ?",
-            Self::Postgres => "updated_at >= ?::timestamptz",
+            Self::Sqlite if matching > 2_000 => "CROSS JOIN",
+            Self::Sqlite | Self::Postgres => "JOIN",
         }
     }
 
-    /// Render a timestamp the way [`updated_since_predicate`](Self::updated_since_predicate)
-    /// expects to receive it.
-    pub(super) fn format_timestamp(self, at: chrono::DateTime<chrono::Utc>) -> String {
+    /// When a listed task's status was set, spelled so that it can be bound to
+    /// [`listed_after`](Self::listed_after) and be the same time.
+    ///
+    /// SQLite's is the text it stored. The rows an older build wrote stop at the
+    /// second and the rest carry milliseconds, so one time can be two texts:
+    /// `…:05` and `…:05.000`.
+    pub(super) fn listed_at(self) -> &'static str {
+        match self {
+            Self::Sqlite => "latest.\"timestamp\" || '' AS listed_at",
+            Self::Postgres => {
+                "to_char(latest.\"timestamp\" AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD HH24:MI:SS.US') AS listed_at"
+            }
+        }
+    }
+
+    /// The tasks that come after the bound time and id in a listing.
+    pub(super) fn listed_after(self) -> &'static str {
+        match self {
+            Self::Sqlite => "(latest.\"timestamp\", latest.task_id) < (?, ?)",
+            Self::Postgres => {
+                "(latest.\"timestamp\", latest.task_id) < (?::timestamp AT TIME ZONE 'UTC', ?)"
+            }
+        }
+    }
+
+    /// The tasks whose status was set at the bound time or later. Pair with
+    /// [`format_status_since`](Self::format_status_since).
+    pub(super) fn status_since(self) -> &'static str {
+        match self {
+            Self::Sqlite => "latest.\"timestamp\" >= ?",
+            Self::Postgres => "latest.\"timestamp\" >= ?::timestamp AT TIME ZONE 'UTC'",
+        }
+    }
+
+    /// Render a time for [`status_since`](Self::status_since), to the precision
+    /// the column has.
+    ///
+    /// A whole second goes without a fraction. SQLite compares text, where
+    /// `…:05` sorts before `…:05.000`, so this is the one spelling that both of
+    /// the ones it stores are at or after.
+    pub(super) fn format_status_since(self, at: DateTime<Utc>) -> String {
+        let digits = match self {
+            Self::Sqlite => 3,
+            Self::Postgres => 6,
+        };
+        at.trunc_subsecs(digits)
+            .format("%Y-%m-%d %H:%M:%S%.f")
+            .to_string()
+    }
+
+    /// Render the cutoff of a retention query the way the column it is compared
+    /// with is written.
+    pub(super) fn format_timestamp(self, at: DateTime<Utc>) -> String {
         match self {
             // What `datetime('now')` writes, which is what the stored values are
             // compared against character by character.
@@ -363,6 +480,40 @@ impl Dialect {
                 "SELECT 1 AS found FROM information_schema.columns \
                  WHERE table_name = 'push_notification_configs' AND column_name = 'webhook_url'"
             }
+        }
+    }
+
+    /// Is a push config still found by its id alone?
+    pub(super) fn push_config_key_probe(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "SELECT 1 AS found FROM pragma_table_info('push_notification_configs') \
+                 WHERE name = 'task_id' AND pk = 0"
+            }
+            Self::Postgres => {
+                "SELECT 1 AS found FROM pg_index WHERE indisprimary AND indnatts = 1 \
+                 AND indrelid = 'push_notification_configs'::regclass"
+            }
+        }
+    }
+
+    /// The migration for a database that [`push_config_key_probe`] finds. Not
+    /// one of [`migrations`](Self::migrations): SQLite can only change a primary
+    /// key by copying the table, which is not something to do at every startup.
+    ///
+    /// [`push_config_key_probe`]: Self::push_config_key_probe
+    pub(super) fn push_config_key(self) -> Migration {
+        Migration {
+            name: "010_push_config_key",
+            sql: match self {
+                Self::Sqlite => {
+                    include_str!("../../../migrations/sqlite/010_push_config_key.sql")
+                }
+                Self::Postgres => {
+                    include_str!("../../../migrations/postgres/010_push_config_key.sql")
+                }
+            },
+            tolerates_existing_column: false,
         }
     }
 
@@ -530,8 +681,8 @@ mod tests {
     #[test]
     fn a_cast_survives_the_rewrite() {
         assert_eq!(
-            Dialect::Postgres.bind_params(Dialect::Postgres.updated_since_predicate()),
-            "updated_at >= $1::timestamptz"
+            Dialect::Postgres.bind_params(Dialect::Postgres.status_since()),
+            "latest.\"timestamp\" >= $1::timestamp AT TIME ZONE 'UTC'"
         );
     }
 

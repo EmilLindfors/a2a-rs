@@ -3,7 +3,7 @@
 #[cfg(feature = "sqlx-storage")]
 mod sqlx_tests {
     use a2a_rs::adapter::storage::{DatabaseConfig, SqlxStorageBuilder, SqlxTaskStorage};
-    use a2a_rs::domain::{Caller, TaskState};
+    use a2a_rs::domain::{Caller, ListTasksParams, TaskState};
     use a2a_rs::port::{
         AsyncContextStateStore, AsyncConversationStore, AsyncNotificationManager,
         AsyncStreamingHandler, AsyncTaskLifecycle, AsyncTaskQuery, AsyncTaskVersioning,
@@ -819,7 +819,7 @@ mod sqlx_tests {
         }
 
         // List all tasks
-        let params = a2a_rs::domain::ListTasksParams::default();
+        let params = ListTasksParams::default();
         let result = storage.list(&params).await?;
 
         assert_eq!(result.total_size, 5, "Should have 5 tasks");
@@ -846,7 +846,7 @@ mod sqlx_tests {
             .await?;
 
         // Filter by context
-        let params = a2a_rs::domain::ListTasksParams {
+        let params = ListTasksParams {
             context_id: Some("context-a".to_string()),
             ..Default::default()
         };
@@ -854,7 +854,7 @@ mod sqlx_tests {
         assert_eq!(result.total_size, 2, "Should have 2 tasks in context-a");
 
         // Filter by status
-        let params = a2a_rs::domain::ListTasksParams {
+        let params = ListTasksParams {
             status: Some(TaskState::Working),
             ..Default::default()
         };
@@ -876,7 +876,7 @@ mod sqlx_tests {
         }
 
         // Get first page
-        let params = a2a_rs::domain::ListTasksParams {
+        let params = ListTasksParams {
             page_size: Some(3),
             ..Default::default()
         };
@@ -888,7 +888,7 @@ mod sqlx_tests {
         );
 
         // Get second page
-        let params = a2a_rs::domain::ListTasksParams {
+        let params = ListTasksParams {
             page_size: Some(3),
             page_token: Some(page1.next_page_token.clone()),
             ..Default::default()
@@ -896,6 +896,26 @@ mod sqlx_tests {
         let page2 = storage.list(&params).await?;
         assert_eq!(page2.tasks.len(), 3, "Should return 3 tasks");
 
+        Ok(())
+    }
+
+    /// `sqlite:tasks.db` is what the guide has an agent start with, when there is
+    /// no such file yet.
+    #[tokio::test]
+    async fn a_new_file_is_made() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        for (file, parameters) in [("a.db", ""), ("mode=rw.db", "?cache=private")] {
+            let url = format!("sqlite:{}{parameters}", dir.path().join(file).display());
+            let storage = SqlxTaskStorage::new(&url).await?;
+            storage.create(&tid("kept"), &cid("ctx")).await?;
+            drop(storage);
+            let reopened = SqlxTaskStorage::new(&url).await?;
+            assert!(reopened.exists(&tid("kept")).await?, "{url}");
+        }
+
+        // Whoever wants the file to be there already can say so.
+        let missing = format!("sqlite:{}?mode=rw", dir.path().join("b.db").display());
+        assert!(SqlxTaskStorage::new(&missing).await.is_err());
         Ok(())
     }
 
@@ -933,6 +953,190 @@ mod sqlx_tests {
 
         assert_eq!(configs.len(), 1, "the config must survive the restart");
         assert_eq!(configs[0].url, "https://example.com/kept");
+        Ok(())
+    }
+
+    /// A task 0.12.2 stored keeps the time it stored. Its history rows hold what
+    /// `datetime('now')` wrote, which stops at the second, and a build that died
+    /// between writing the task and writing its first history row left none at
+    /// all; the task's own `updated_at` is the nearest thing to it.
+    #[tokio::test]
+    async fn a_task_an_older_build_wrote_keeps_its_stored_time()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let url = format!("sqlite:{}?mode=rwc", dir.path().join("a2a.db").display());
+        let storage = SqlxTaskStorage::new(&url).await?;
+
+        let raw = sqlx::AnyPool::connect(&url).await?;
+        sqlx::raw_sql(
+            "INSERT INTO tasks (id, context_id, status_state, artifacts, updated_at) VALUES \
+             ('settled', 'old', 'completed', '[]', '2026-12-01 09:30:00'), \
+             ('cut-short', 'old', 'submitted', '[]', '2026-12-01 09:45:00'); \
+             INSERT INTO task_history (task_id, context_id, status_state, timestamp) VALUES \
+             ('settled', 'old', 'submitted', '2026-12-01 09:00:00'), \
+             ('settled', 'old', 'completed', '2026-12-01 09:15:00');",
+        )
+        .execute(&raw)
+        .await?;
+
+        let settled = storage.get(&tid("settled"), None).await?;
+        assert_eq!(
+            settled.status.timestamp_utc().unwrap().to_rfc3339(),
+            "2026-12-01T09:15:00+00:00"
+        );
+        let cut_short = storage.get(&tid("cut-short"), None).await?;
+        assert_eq!(
+            cut_short.status.timestamp_utc().unwrap().to_rfc3339(),
+            "2026-12-01T09:45:00+00:00"
+        );
+
+        // A listing reads the history, so opening the store gives a task with
+        // none a row there: one, however often it is opened.
+        SqlxTaskStorage::new(&url).await?;
+        let storage = SqlxTaskStorage::new(&url).await?;
+        let listed = storage.list(&Default::default()).await?;
+        let times: Vec<_> = listed
+            .tasks
+            .iter()
+            .map(|task| {
+                let at = task.status.timestamp_utc().unwrap().to_rfc3339();
+                (task.id.as_str(), at)
+            })
+            .collect();
+        assert_eq!(
+            times,
+            [
+                ("cut-short", "2026-12-01T09:45:00+00:00".to_string()),
+                ("settled", "2026-12-01T09:15:00+00:00".to_string()),
+            ]
+        );
+        Ok(())
+    }
+
+    /// Follow a listing to its last page.
+    async fn list_all(
+        storage: &SqlxTaskStorage,
+        params: ListTasksParams,
+    ) -> Result<Vec<String>, A2AError> {
+        let mut params = params;
+        let mut seen = Vec::new();
+        loop {
+            let page = storage.list(&params).await?;
+            seen.extend(page.tasks.into_iter().map(|task| task.id));
+            if page.next_page_token.is_empty() {
+                return Ok(seen);
+            }
+            assert!(
+                seen.len() < page.total_size as usize,
+                "another page after all {} tasks: {seen:?}",
+                page.total_size
+            );
+            params.page_token = Some(page.next_page_token);
+        }
+    }
+
+    /// One moment has two spellings in a file two builds have written to: an
+    /// older one's stops at the second. They sort apart as text, so a page that
+    /// ends among them has to continue from the text rather than from the time.
+    #[tokio::test]
+    async fn paging_crosses_the_times_an_older_build_wrote()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let url = format!("sqlite:{}?mode=rwc", dir.path().join("a2a.db").display());
+        let storage = SqlxTaskStorage::new(&url).await?;
+
+        let raw = sqlx::AnyPool::connect(&url).await?;
+        let mut expected = Vec::new();
+        for (n, at) in ["09:00:00", "09:00:00.000", "09:00:00.001", "08:59:59.999"]
+            .into_iter()
+            .cycle()
+            .take(24)
+            .enumerate()
+        {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO tasks (id, context_id, status_state) \
+                 VALUES ('t-{n:02}', 'old', 'completed'); \
+                 INSERT INTO task_history (task_id, context_id, status_state, timestamp) \
+                 VALUES ('t-{n:02}', 'old', 'completed', '2026-12-01 {at}');"
+            )))
+            .execute(&raw)
+            .await?;
+            expected.push(format!("t-{n:02}"));
+        }
+
+        for page_size in [1, 5, 7] {
+            let mut listed = list_all(
+                &storage,
+                ListTasksParams {
+                    page_size: Some(page_size),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            listed.sort();
+            assert_eq!(listed, expected, "{page_size} to a page");
+        }
+
+        // The filter takes both spellings of the second it names.
+        let since = storage
+            .list(&ListTasksParams {
+                status_timestamp_after: Some("2026-12-01T09:00:00Z".to_string()),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(since.total_size, 18, "all but the 08:59:59.999 ones");
+        Ok(())
+    }
+
+    /// Past a couple of thousand matches the listing reads the history rather
+    /// than the matching tasks, and has to give the same answer.
+    #[tokio::test]
+    async fn listing_most_of_a_large_store() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let url = format!("sqlite:{}?mode=rwc", dir.path().join("a2a.db").display());
+        let storage = SqlxTaskStorage::new(&url).await?;
+
+        let raw = sqlx::AnyPool::connect(&url).await?;
+        sqlx::raw_sql(
+            "INSERT INTO tasks (id, context_id, status_state) \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500) \
+             SELECT printf('t-%04d', i), 'big', \
+             CASE WHEN i % 100 = 0 THEN 'working' ELSE 'completed' END FROM n; \
+             INSERT INTO task_history (task_id, context_id, status_state, timestamp) \
+             SELECT id, context_id, status_state, \
+             strftime('%Y-%m-%d %H:%M:%f', '2026-12-01', '+' || substr(id, 3) || ' seconds') \
+             FROM tasks ORDER BY id;",
+        )
+        .execute(&raw)
+        .await?;
+
+        let mut params = ListTasksParams {
+            status: Some(TaskState::Completed),
+            page_size: Some(3),
+            ..Default::default()
+        };
+        let first = storage.list(&params).await?;
+        assert_eq!(first.total_size, 2475);
+        params.page_token = Some(first.next_page_token);
+        let second = storage.list(&params).await?;
+        let ids: Vec<_> = first.tasks.iter().chain(&second.tasks).collect();
+        let ids: Vec<_> = ids.iter().map(|task| task.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["t-2499", "t-2498", "t-2497", "t-2496", "t-2495", "t-2494"]
+        );
+
+        let working = list_all(
+            &storage,
+            ListTasksParams {
+                status: Some(TaskState::Working),
+                page_size: Some(10),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(working.len(), 25);
+        assert_eq!(working[0], "t-2500");
         Ok(())
     }
 

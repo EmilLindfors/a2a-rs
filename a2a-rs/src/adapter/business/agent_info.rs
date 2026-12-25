@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crate::{
     domain::{
         A2AError, AgentCard, AgentExtension, AgentInterface, AgentProvider, AgentSkill,
-        SecurityScheme,
+        PROTOCOL_VERSION, SecurityScheme,
     },
     services::server::AgentInfoProvider,
 };
@@ -77,7 +77,7 @@ impl SimpleAgentInfo {
         } else {
             self.card.supported_interfaces.push(AgentInterface {
                 protocol_binding: transport,
-                protocol_version: "1.0".to_string(),
+                protocol_version: PROTOCOL_VERSION.to_string(),
                 ..Default::default()
             });
         }
@@ -90,12 +90,13 @@ impl SimpleAgentInfo {
     /// A server mounting both the JSON-RPC and REST routers advertises both: the
     /// primary interface (from [`SimpleAgentInfo::new`]) already carries the
     /// JSON-RPC binding, so add the REST one with
-    /// `.add_interface(base, "HTTP+JSON")`.
+    /// `.add_interface(base, "HTTP+JSON")`. An `HttpServer` answers gRPC next to
+    /// ConnectRPC, which `.add_interface("agent.example.com:443", "GRPC")` says.
     pub fn add_interface(mut self, url: String, protocol_binding: String) -> Self {
         self.card.supported_interfaces.push(AgentInterface {
             url,
             protocol_binding,
-            protocol_version: "1.0".to_string(),
+            protocol_version: PROTOCOL_VERSION.to_string(),
             ..Default::default()
         });
         self

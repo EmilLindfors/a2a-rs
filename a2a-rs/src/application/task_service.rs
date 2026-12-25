@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
+use tokio::time::{Instant, timeout_at};
 
 use crate::application::{HasPushNotifier, HasStreaming, HasTaskLifecycle, TaskStatusBroadcast};
 use crate::domain::SendCompletion;
@@ -118,6 +119,14 @@ fn ready_queued(stream: UpdateStream) -> UpdateStream {
                 })
             }),
     )
+}
+
+/// The next of `updates`, which never comes where there are none.
+async fn next_of(updates: &mut Option<UpdateStream>) -> Option<Result<SeqEvent, A2AError>> {
+    match updates {
+        Some(updates) => updates.next().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Use-case orchestration over the A2A ports.
@@ -294,6 +303,40 @@ impl TaskService {
         Ok((task_id, context_id, message))
     }
 
+    /// Take in a client's message: the handler's own checks and changes, with
+    /// the ids written onto it in between.
+    ///
+    /// This comes before anything is stored, so a message that is refused leaves
+    /// no task and no webhook behind.
+    async fn take_in(&self, message: Message) -> Result<(TaskId, ContextId, Message), A2AError> {
+        self.message_handler.validate_message(&message).await?;
+        let (task_id, context_id, message) = self.stamp_ids(message).await?;
+        let message = self.message_handler.transform_message(message).await?;
+        Ok((task_id, context_id, message))
+    }
+
+    /// Set the push config a message brought for its task.
+    ///
+    /// It has to be in place before the handler runs, or the first updates
+    /// reach nobody, and a store takes one only for a task it holds. The handler
+    /// is what creates a task, so for a new one that is done here instead. It is
+    /// done only once the store has asked for it: a config that is refused, or a
+    /// server that does no push notifications, leaves no task behind.
+    async fn set_push_config_for(
+        &self,
+        id: &TaskId,
+        context_id: &ContextId,
+        mut config: TaskPushNotificationConfig,
+    ) -> Result<(), A2AError> {
+        config.task_id = id.to_string();
+        let mut set = self.notification_manager.set_validated(&config).await;
+        if let Err(A2AError::TaskNotFound(_)) = set {
+            self.task_lifecycle.create(id, context_id).await?;
+            set = self.notification_manager.set_validated(&config).await;
+        }
+        set.map(drop)
+    }
+
     /// Process a message for a task, optionally configuring push notifications
     /// and limiting the returned history.
     ///
@@ -301,7 +344,12 @@ impl TaskService {
     /// held until the task reaches a terminal or interrupted state, bounded by
     /// [`with_send_wait`]. The wait is driven by the streaming handler rather
     /// than a poll loop: it already broadcasts every transition, so a subscriber
-    /// *is* the wait.
+    /// *is* the wait. With [`SendCompletion::WhenCreated`] the response is the
+    /// task as soon as the agent has said something about it.
+    ///
+    /// Neither holds for a handler that does its work inside the call, since
+    /// leaving that would stop it. It is waited for until it returns, unless it
+    /// says that it [`outlives_request`].
     ///
     /// Two ordering details are load-bearing. The subscription is opened
     /// **before** `process_message`, because a handler that finishes
@@ -312,45 +360,60 @@ impl TaskService {
     /// carries a status, not the artifacts and history the caller asked for.
     ///
     /// [`with_send_wait`]: TaskService::with_send_wait
+    /// [`outlives_request`]: AsyncMessageHandler::outlives_request
     pub async fn send_message(
         &self,
         message: Message,
         ctx: &RequestContext,
         opts: SendOptions,
     ) -> Result<Task, A2AError> {
-        let (id, context_id, message) = self.stamp_ids(message).await?;
+        let deadline = Instant::now() + self.send_wait;
+        let (id, context_id, message) = self.take_in(message).await?;
         let ctx = ctx.clone().with_context(context_id.as_str());
         let task_id = id.as_str();
 
-        if let Some(mut push_config) = opts.push_config {
-            push_config.task_id = task_id.to_string();
-            self.notification_manager
-                .set_validated(&push_config)
+        if let Some(push_config) = opts.push_config {
+            self.set_push_config_for(&id, &context_id, push_config)
                 .await?;
         }
 
-        let updates = match opts.completion {
-            SendCompletion::WhenCreated => None,
-            // A handler with no streaming backend (`NoopStreamingHandler`)
-            // reports `UnsupportedOperation` here. That is not a reason to fail
-            // the send: it means this server cannot observe transitions, so the
-            // most it can honestly do is return what it has.
-            SendCompletion::WhenSettled => self
-                .streaming_handler
-                .start_task_streaming(task_id, None)
-                .await
-                .ok(),
+        // A handler with no streaming backend (`NoopStreamingHandler`) reports
+        // `UnsupportedOperation` here. That is not a reason to fail the send: it
+        // means this server cannot observe transitions, so the most it can
+        // honestly do is return what it has.
+        let mut updates = self
+            .streaming_handler
+            .start_task_streaming(task_id, None)
+            .await
+            .ok();
+
+        let mut work = self
+            .message_handler
+            .process_message(task_id, &message, &ctx);
+        let mut task = if !self.message_handler.outlives_request() {
+            work.await?
+        } else if opts.completion == SendCompletion::WhenCreated {
+            tokio::select! {
+                biased;
+                returned = &mut work => returned?,
+                _ = next_of(&mut updates) => self.task_lifecycle.get(&id, None).await?,
+            }
+        } else {
+            match timeout_at(deadline, &mut work).await {
+                Ok(returned) => returned?,
+                Err(_) => match self.task_lifecycle.get(&id, None).await {
+                    Ok(task) if !task.status.state.is_settled() => task,
+                    // The agent has yet to take the message up.
+                    _ => work.await?,
+                },
+            }
         };
 
-        let mut task = self
-            .message_handler
-            .process_message(task_id, &message, &ctx)
-            .await?;
-
         if let Some(updates) = updates
+            && opts.completion == SendCompletion::WhenSettled
             && !task.status.state.is_settled()
         {
-            task = self.wait_for_settled(task_id, updates).await?;
+            task = self.wait_for_settled(task_id, updates, deadline).await?;
         }
 
         if let Some(limit) = opts.history_limit {
@@ -360,8 +423,8 @@ impl TaskService {
         Ok(task)
     }
 
-    /// Block on `updates` until the task settles or the budget runs out, then
-    /// return the task as stored.
+    /// Block on `updates` until the task settles or `deadline` comes, then return
+    /// the task as stored.
     ///
     /// On expiry the *current* task is returned rather than an error. The state
     /// it carries is true — `WORKING` says exactly that the agent has not
@@ -373,12 +436,13 @@ impl TaskService {
         &self,
         task_id: &str,
         updates: UpdateStream,
+        deadline: Instant,
     ) -> Result<Task, A2AError> {
         let id: TaskId = task_id.parse()?;
 
         // `until_settled` ends the stream on the settling event, so draining it
         // to completion *is* the wait — no per-item inspection needed.
-        let drained = tokio::time::timeout(self.send_wait, async {
+        let drained = timeout_at(deadline, async {
             let mut updates = until_settled(updates);
             while updates.next().await.is_some() {}
         })
@@ -401,13 +465,14 @@ impl TaskService {
     /// The update stream is started **before** the message is processed so no
     /// early updates are missed. Returns the initial task and the stream; the
     /// caller is responsible for emitting the initial task ahead of stream
-    /// items.
+    /// items. That is as soon as there is an update, for an agent whose work goes
+    /// on without the call, and when the call returns for any other.
     ///
-    /// The stream ends once the task settles (see [`until_settled`]), so a
+    /// The stream ends once the task settles (see `until_settled`), so a
     /// caller that reads to completion is not left holding an open connection
     /// to a finished task. A handler that settles the task before returning
     /// never broadcasts such an event, so that case drains what is queued and
-    /// ends instead (see [`ready_queued`]).
+    /// ends instead (see `ready_queued`).
     pub async fn send_streaming_message(
         &self,
         message: Message,
@@ -415,40 +480,56 @@ impl TaskService {
         push_config: Option<TaskPushNotificationConfig>,
         history_limit: Option<u32>,
     ) -> Result<(Task, UpdateStream), A2AError> {
-        let (id, context_id, message) = self.stamp_ids(message).await?;
+        let (id, context_id, message) = self.take_in(message).await?;
         let ctx = ctx.clone().with_context(context_id.as_str());
         let task_id = id.as_str();
 
-        if let Some(mut push_config) = push_config {
-            push_config.task_id = task_id.to_string();
-            self.notification_manager
-                .set_validated(&push_config)
+        if let Some(push_config) = push_config {
+            self.set_push_config_for(&id, &context_id, push_config)
                 .await?;
         }
 
         // Start updates stream first so we don't miss early updates.
-        let update_stream = self
+        let mut update_stream = self
             .streaming_handler
             .start_task_streaming(task_id, None)
             .await?;
 
-        let mut task = self
+        let mut work = self
             .message_handler
-            .process_message(task_id, &message, &ctx)
-            .await?;
+            .process_message(task_id, &message, &ctx);
+        let mut first = None;
+        let returned = if self.message_handler.outlives_request() {
+            tokio::select! {
+                biased;
+                returned = &mut work => Some(returned?),
+                update = update_stream.next() => {
+                    first = update;
+                    None
+                }
+            }
+        } else {
+            Some(work.await?)
+        };
+
+        let (mut task, updates) = match returned {
+            // A handler that answered synchronously has already settled the task,
+            // and nothing will broadcast for it again until someone sends another
+            // message. Waiting for a settling event here hangs the response.
+            Some(task) if task.status.state.is_settled() => (task, ready_queued(update_stream)),
+            Some(task) => (task, until_settled(update_stream)),
+            // The agent is still at it, so the update that settles the task is on
+            // its way, whatever the task says by now.
+            None => {
+                let task = self.task_lifecycle.get(&id, None).await?;
+                let updates = futures::stream::iter(first).chain(update_stream);
+                (task, until_settled(Box::pin(updates)))
+            }
+        };
 
         if let Some(limit) = history_limit {
             task = task.with_limited_history(Some(limit));
         }
-
-        // A handler that answered synchronously has already settled the task,
-        // and nothing will broadcast for it again — the same case `subscribe`
-        // short-circuits. Waiting for a settling event here hangs the response.
-        let updates = if task.status.state.is_terminal() {
-            ready_queued(update_stream)
-        } else {
-            until_settled(update_stream)
-        };
 
         Ok((task, updates))
     }
@@ -473,14 +554,19 @@ impl TaskService {
         self.cancel_and_broadcast(id).await
     }
 
-    /// Subscribe to a task's update stream, returning the current task (if it
-    /// exists) and the stream of subsequent updates.
+    /// Subscribe to a task's update stream, returning the current task and the
+    /// stream of subsequent updates.
     ///
     /// `from_event_id` carries a client's `Last-Event-ID` for resumption: when
     /// set, the handler replays buffered events with a greater id before
     /// streaming live updates.
     ///
-    /// The stream ends once the task settles (see [`until_settled`]).
+    /// The stream ends once the task settles (see `until_settled`). A task
+    /// that is already terminal gets the replay it was resumed for and ends
+    /// there (see `ready_queued`), since nothing further is coming.
+    ///
+    /// Subscribing to a task that does not exist is an
+    /// [`A2AError::TaskNotFound`].
     ///
     /// Subscribing to a task that is *already* terminal is an
     /// [`A2AError::UnsupportedOperation`], which is what `a2a.proto` specifies
@@ -508,31 +594,28 @@ impl TaskService {
         &self,
         task_id: &str,
         from_event_id: Option<u64>,
-    ) -> Result<(Option<Task>, UpdateStream), A2AError> {
+    ) -> Result<(Task, UpdateStream), A2AError> {
         let id: TaskId = task_id.parse()?;
 
-        let initial_task = match self.task_lifecycle.get(&id, None).await {
-            Ok(task) => Some(task),
-            Err(A2AError::TaskNotFound(_)) => None,
-            Err(e) => return Err(e),
-        };
+        // Listen first and read the task second. The other way round, a task
+        // that finishes in between is seen working by a caller that then waits
+        // for an end that has already been announced.
+        let update_stream = self
+            .streaming_handler
+            .start_task_streaming(task_id, from_event_id)
+            .await?;
+        let task = self.task_lifecycle.get(&id, None).await?;
 
-        if from_event_id.is_none()
-            && let Some(task) = &initial_task
-            && task.status.state.is_terminal()
-        {
+        if !task.status.state.is_terminal() {
+            return Ok((task, until_settled(update_stream)));
+        }
+        if from_event_id.is_none() {
             return Err(A2AError::UnsupportedOperation(format!(
                 "Task {} has already finished in state {:?}; subscribe is for tasks still running, use GetTask for its result",
                 task_id, task.status.state
             )));
         }
-
-        let update_stream = self
-            .streaming_handler
-            .start_task_streaming(task_id, from_event_id)
-            .await?;
-
-        Ok((initial_task, until_settled(update_stream)))
+        Ok((task, ready_queued(update_stream)))
     }
 
     /// Create or replace a push-notification config (validated).
@@ -556,7 +639,11 @@ impl TaskService {
         &self,
         params: &ListTaskPushNotificationConfigsParams,
     ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
-        self.notification_manager.list_configs(params).await
+        let configs = self.notification_manager.list_configs(params).await?;
+        if configs.is_empty() {
+            self.require_task(&params.id).await?;
+        }
+        Ok(configs)
     }
 
     /// Delete a push-notification config.
@@ -564,7 +651,17 @@ impl TaskService {
         &self,
         params: &DeleteTaskPushNotificationConfigParams,
     ) -> Result<(), A2AError> {
-        self.notification_manager.delete_config(params).await
+        self.notification_manager.delete_config(params).await?;
+        self.require_task(&params.id).await
+    }
+
+    /// Tell a task without webhooks from one that is not there, which a store
+    /// asked only for the webhooks answers the same way.
+    async fn require_task(&self, id: &str) -> Result<(), A2AError> {
+        match self.task_lifecycle.exists(&id.parse()?).await? {
+            true => Ok(()),
+            false => Err(A2AError::TaskNotFound(id.to_string())),
+        }
     }
 
     /// Fetch the authenticated extended agent card.

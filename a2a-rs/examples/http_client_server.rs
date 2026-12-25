@@ -3,16 +3,17 @@
 use std::time::Duration;
 use tokio::time::sleep;
 
+use a2a_rs::adapter::business::ResponderMessageHandler;
 use a2a_rs::adapter::{
     BearerTokenAuthenticator, ConnectRpcAdapter, Credential, HttpClient, HttpServer,
-    InMemoryTaskStorage, NoopPushNotificationSender, SimpleAgentInfo,
+    InMemoryStreamingHandler, InMemoryTaskStorage, NoopPushNotificationSender, SimpleAgentInfo,
 };
 
 mod common;
 use a2a_rs::Transport;
 use a2a_rs::domain::{Message, Part, Role, SendCompletion};
 use a2a_rs::observability;
-use common::SimpleAgentHandler;
+use common::SlowEcho;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -31,33 +32,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sleep(Duration::from_millis(500)).await;
 
     // Run the client
-    match run_client().await {
+    let outcome = run_client().await;
+    match &outcome {
         Ok(_) => println!("✅ Client completed successfully"),
         Err(e) => println!("❌ Client failed: {}", e),
     }
-
-    // Let the server run a bit longer
-    sleep(Duration::from_millis(1000)).await;
 
     // Abort the server
     server_handle.abort();
 
     println!("🏁 HTTP Full Example completed");
-    Ok(())
+    outcome
 }
 
 async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     println!("🌐 Starting HTTP server...");
 
     // Create server components
-    let push_sender = NoopPushNotificationSender;
-    let storage = InMemoryTaskStorage::with_push_sender(push_sender);
-    let handler = SimpleAgentHandler::with_storage(storage);
-    let test_agent_info = SimpleAgentInfo::new(
-        "test-agent".to_string(),
-        "http://localhost:8080".to_string(),
+    let storage = InMemoryTaskStorage::with_push_sender(NoopPushNotificationSender);
+    let streaming = InMemoryStreamingHandler::new();
+    let handler = ResponderMessageHandler::new(
+        storage.clone(),
+        streaming.clone(),
+        storage.push_notifier(),
+        SlowEcho,
     );
-    let processor = ConnectRpcAdapter::with_handler(handler, test_agent_info);
 
     // Create agent info
     let agent_info = SimpleAgentInfo::new(
@@ -80,6 +79,14 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         Some(vec!["text".to_string()]),
         Some(vec!["text".to_string()]),
     );
+
+    let processor = ConnectRpcAdapter::new(
+        handler,
+        storage.clone(),
+        storage.clone(),
+        agent_info.clone(),
+    )
+    .with_streaming_handler(streaming);
 
     // Server with bearer token authentication
     let credentials = vec![Credential::new("client", "secret-token").unwrap()];
@@ -152,9 +159,17 @@ async fn run_client() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Test 5: Cancel task
+    // Test 5: Cancel a task. That takes one the agent is still at work on, and
+    // `WhenCreated` answers while it is.
     println!("🛑 Testing task cancellation...");
-    match client.cancel_task(&task_id).await {
+    let message = Message::user_text(
+        "Never mind this one.".to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let working = client
+        .send_task_message(None, &message, None, None, SendCompletion::WhenCreated)
+        .await?;
+    match client.cancel_task(&working.id).await {
         Ok(task) => {
             println!("✅ Task canceled: {}", task.id);
             println!("   Final status: {:?}", task.status.state);

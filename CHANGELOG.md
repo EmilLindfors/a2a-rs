@@ -13,6 +13,16 @@ they were written with. Released sections below are untouched.
 
 ### Added
 
+- **gRPC, the specification's third binding, as server and client (`a2a-rs`, `a2acli`)**: `HttpServer` answers gRPC and gRPC-Web at the address where it answers ConnectRPC, and `HttpClient::grpc` speaks gRPC. Both were run against the official Python SDK, every operation and every refusal.
+  - An agent lists it on its card with `SimpleAgentInfo::add_interface("agent.example.com:443", "GRPC")`. Nothing lists it by default, because it needs HTTP/2 all the way and a proxy in front of an agent may speak HTTP/1.1 to it.
+  - `HttpClient::grpc` takes a URL or the bare `host:port` that a card's gRPC interface often gives. Without a scheme it is `https`, except on this machine.
+  - `connect` and `auto_connect` choose gRPC for an agent that offers neither ConnectRPC nor JSON-RPC, and `a2acli --transport grpc` asks for it.
+  - An error carries its `google.rpc.ErrorInfo` or `BadRequest` in `status.details` as the specification says (§10.6), over ConnectRPC too, and our client reads the error from it when an agent sends nothing else.
+
+- **An agent that is open to others can refuse webhooks that lead behind it (`a2a-rs`)**: whoever may talk to an agent may name it a webhook, and it is the agent that makes the call. `HttpPushNotificationSender::public_only` calls public addresses only, so nobody gets at what listens on the agent's own machine or in its network that way. It goes to `InMemoryTaskStorage::with_push_sender` or `SqlxStorageBuilder::push_sender`. A URL that names such an address is refused when the webhook is set, and a name that leads to one when it is called.
+  - Without it `http://localhost` is taken as before, for development and for agents that share a machine.
+  - `PushNotificationSender::check` is new. A sender of your own can refuse a webhook with it, and takes every one if it does not implement it.
+
 - **An introspected token's other claims reach the principal (`a2a-rs`)**:
   `OAuth2Authenticator::with_introspection` keeps every member of the
   response it has no field for, such as `groups`, as an attribute holding
@@ -249,7 +259,169 @@ they were written with. Released sections below are untouched.
 
 ### Fixed
 
+- **`sqlite:tasks.db` works before there is a file (`a2a-rs`)**: the guide and the example open a database that way, and the first start failed with "unable to open database file" because sqlx makes one only for `?mode=rwc`. `SqlxTaskStorage` asks for that now unless the URL names a mode, so `?mode=rw` still refuses a file that is not there.
+
+- **A new stream is not reported as one that lost events (`a2a-rs`)**: every message sent and every first subscription logged a warning, "event log no longer covers the requested resume point", though neither had asked to resume anything. Only a client that resumes and has missed something is logged now.
+
+- **The README, the front page on docs.rs and the storage guide describe the crate as it is (`a2a-rs`)**: they showed version 0.1.0, traits that are gone, a WebSocket transport that never was, and "Spec compliance" left out where the crate differs. Their code is compiled with the documentation tests, and CI refuses a link in the documentation that leads nowhere.
+
+- **The examples run (`a2a-rs`)**: `jsonrpc_client` ended in an error and `http_client_server` in "Client failed", because each followed or canceled a task that its echo agent had already finished. `jsonrpc_server` gave its adapter another streaming handler than its agent, so a subscriber would have heard nothing. The agent takes a second over its answer now, both are composed as in the README, and CI runs all of them.
+
+- **An error reads the same on both sides (`a2a-rs`)**: the message on the wire starts with what the error is, and the client put the same in front of it again, so a refused cancel read "Task not cancelable: Task not cancelable: …". `A2AError::TaskNotCancelable` and the others now hold the text they held in the agent. Another SDK's message is left as it came.
+  - An error of the agent's own, `A2AError::JsonRpc { code, message, data }`, was sent as "JSON-RPC error: -32050 - out of credit", and its `data` was replaced. Both go out as the agent gave them, which is also how an agent passes on the error of an agent it asked.
+
+- **A task read from SQL storage carries the time its status was set (`a2a-rs`, #146)**: `SqlxTaskStorage` filled `status.timestamp` with the time of the read, so a client polling a finished task saw its status time move forward on every call, and nothing could ask when the task had finished. It is now the time of the task's newest `task_history` row, which every build has written for every status, so there is no migration and a task stored by 0.12.2 reads back with its stored time.
+  - A status and its history row are written in one transaction. They were two statements, so a process that stopped between them left a task whose newest row, and so whose time and last message, belonged to the status before.
+  - SQLite records the time to the millisecond. `datetime('now')`, the column's default, stops at the second.
+  - `tests/storage_parity_test.rs` covers every way a status is set (create, update, checked update, cancel) and now runs against PostgreSQL as well as SQLite and the in-memory store.
+
+- **Two writers to one SQL-stored task no longer lose each other's changes (`a2a-rs`)**: `SqlxTaskStorage` read a task and acted on it in separate statements, in three places where another writer could get in between.
+  - `get_versioned` read the task and then its version. A write between the two paired an old task with the new version, so `update_status_checked` was accepted and wrote over a change its caller had never seen. Eight callers counting to 40 with the loop `AsyncTaskVersioning` documents reached 17 on SQLite and 22 on PostgreSQL. The version now comes from the task's own row.
+  - `cancel` checked the state and then wrote without looking again, so a task that completed in the meantime came back canceled, its answer replaced by the cancellation notice. It now writes at the version it checked, and a task that finished first is refused as not cancelable.
+  - `update_status`, `update_status_checked` and `cancel` answered with whatever the task held by the time they read it back. Streams and webhooks announce that answer, so with two writers one status was announced twice and the other never. They answer with the status they wrote.
+
 - **Two state writes at once no longer end in `database is locked` (`a2a-rs`)**: `SqlxTaskStorage::remember` reads a key and then writes it in one transaction, and on SQLite a plain `BEGIN` asks for the write lock only at the write. While another connection was writing, SQLite refused that at once, whatever the busy timeout, and the turn failed. The transaction now begins with `BEGIN IMMEDIATE` on SQLite, and waits for its turn. Seen in korps, where two watches of one agent started at the same moment. `delete_context` writes first, so it already waited.
+  - An in-memory database had the same fault, with "database is deadlocked". PostgreSQL accepted both writes, and one could report replacing a value that another turn had already overwritten. It locks the row at the read now.
+
+- **`ListTasks` skipped and repeated tasks while a client paged through them (`a2a-rs`)**: a page token was an offset. A task created between two pages pushed the last one seen onto the next page, and one that got a new status moved to the front and dropped another out of both. A token now marks a place in the list, so every task whose status does not change meanwhile is returned exactly once, as the specification's cursor-based paging requires.
+  - Tasks are sorted by the time of their status, newest first. `SqlxTaskStorage` sorted by the last write of any kind, so keeping an artifact moved a task up.
+  - A page is read off an index: 0.3 ms where it took 128 ms, measured on SQLite with 100,000 tasks. Every page sorted the whole table before.
+  - `status_timestamp_after` includes the time it names, as `a2a.proto` says. `InMemoryTaskStorage` left that time out, and `SqlxTaskStorage` compared it with the last write.
+  - A parameter that cannot be read is refused as invalid. `InMemoryTaskStorage` panicked on a page token past the end of the list; SQL storage returned the first page for a token it did not recognise, so a client following tokens could go round forever. A `status_timestamp_after` that is not a time was ignored in one store, a database error in the other, and dropped by both clients before it was sent; the REST binding ignored a `pageSize` or `historyLength` that was not a number, and a negative `history_length` returned everything. A token from an older version is refused too.
+  - The JSON-RPC and REST bindings always send `tasks`, `totalSize`, `pageSize` and `nextPageToken`. They left out the ones that were empty, and an empty `nextPageToken` is how a client knows it has the last page.
+  - A task whose stored JSON does not parse fails the listing with an error that names it. It was left out of the list and still counted in `totalSize`.
+
+- **BREAKING — a webhook is sent what a stream carries (`a2a-rs`)**: the body of a push notification is a `StreamResponse`, `{"statusUpdate": {…}}` or `{"artifactUpdate": {…}}`, as the specification requires. It was the bare event, which a receiver written to the specification cannot read. One that reads the old body has to look a level deeper.
+  - The token a client gave is in `X-A2A-Notification-Token`. It is still sent as a bearer token when the config names no credentials, and was dropped when it did.
+  - Credentials are sent under any scheme. Those of a scheme other than `Basic` and `Bearer` were left out.
+  - A token or credentials that cannot be put in a header fail the delivery. The webhook was called with `Authorization: Invalid token` instead.
+
+- **Webhooks were not called, or went on being called after they were deleted (`a2a-rs`)**:
+  - Every webhook of a task is called for each update, and one that fails does not keep the others from hearing. Only the last one set was called.
+  - `SqlxTaskStorage` reads a task's webhooks from the database for each update. It delivered from a copy in memory, so a restarted agent called nobody, a replica called only the webhooks set through it, and a deleted one was called as before.
+  - A message can name the webhook for the task it starts. With `SqlxTaskStorage` the whole message failed on a foreign key. The task is now created before the message handler runs, so a handler has to ask whether it exists rather than take a message without a task id for a new task.
+  - A config's id is its own within its task. In SQL storage two clients that both named theirs `main` shared one row, and the first was never called again. Migration 010 changes the key. On PostgreSQL a replica of an older build cannot set a webhook once this one has started on the same database; it still reads and deletes them, and on SQLite it does all three.
+  - `InMemoryTaskStorage` gives a config an id if it has none, holds more than one per task, and answers `TaskNotFound` for a task or a config it does not have, as SQL storage does. Listing or deleting the webhooks of an unknown task is `TaskNotFound` on every store.
+  - `http://[::1]` is accepted as this machine, like `localhost` and `127.0.0.1`.
+  - The quick start passes the notifier to the adapter as well as to the handler. Canceling a task is the adapter's doing, and without one a webhook never hears of it.
+
+- **Our clients could not make a call to an agent on the official Python SDK (`a2a-rs`, `a2acli`)**: an agent has to read a request that names no protocol version as 0.3, and a stock one on SDK 1.4.1 speaks 1.0 only, so it refused every request with `-32009`. `JsonRpcClient` and `HttpClient` send `A2A-Version: 1.0` with each one, and so does `fetch_agent_card`.
+  - `JsonRpcClient` reads an event stream whose lines end in `\r\n`, as that SDK writes them. No update was delivered until the connection closed, and then the whole stream was read as one frame that did not parse.
+  - A character that the network splits between two chunks is read whole. Each half became `�`, from any agent: `blåbær` could arrive as `bl��bær`.
+  - The `tenant` an interface names on the agent card is sent with every request, which is how several agents are served at one URL. A client built by hand sets it with `with_tenant`.
+  - An agent may answer with a message and make no task. The caller gets a completed task with that message as its status and an empty `id`, where it got an internal error.
+  - Deleting a webhook succeeds when the agent answers `null`.
+  - A refusal that is not JSON-RPC, such as a proxy's 401, is reported with its status and what it said, not as JSON that did not parse.
+
+- **A subscription with nothing left to say stayed open for good (`a2a-rs`)**:
+  - Subscribing to a task that does not exist is `TaskNotFound`. The stream opened and said nothing, so a wrong id looked like a slow agent.
+  - A task that finished while the subscription was being opened was seen working, and its end had already been announced to nobody. `TaskService::subscribe` listens before it reads the task.
+  - Resuming on a finished task ends after the replay. With no replay, as after a restart without a durable log, nothing ended it.
+  - A streamed message ends when its handler leaves the task at a question it did not announce, as it does when the task is finished.
+  - `TaskService::subscribe` returns the `Task` where it returned an `Option` of one.
+
+- **`subscribe_resilient` retried what could not succeed, and missed the end of a task (`a2a-rs`, `a2acli`)**:
+  - An answer the agent would only repeat, such as `TaskNotFound`, is passed on at once. It was asked for sixteen times over two minutes, and then replaced by "failed after 15 retries".
+  - The error it gives up with says why the last attempt failed.
+  - A task that finishes during a disconnect ends the stream. An agent has to refuse a subscription to a finished task, so the client retried that refusal until it gave up; it now fetches the task.
+  - Resuming against this crate's server, the updates that were missed follow the finished task. They were dropped.
+  - `a2acli stream` prints what a task says and its artifacts, where it printed only the state.
+
+- **BREAKING — a refusal over HTTP+JSON has the status and the body the specification gives it (`a2a-rs`)**: the body is `{"error": {"code": 404, "status": "NOT_FOUND", "message": …, "details": […]}}`. It was the JSON-RPC error object, in which the official Python client finds nothing it knows: a task that does not exist was reported as a method that does not, and most others as an HTTP error without a type.
+  - The statuses are those of A2A 1.0.1. Refusing to cancel a finished task, to set a webhook where there are none, or a content type is 400 and was 500. An operation that is not supported is 400 and was 501, and an extended card that is not configured is 400 and was 412. `VersionConflict` is 409 and was 500.
+  - An error inside an event stream has the same body.
+  - Answers are `application/a2a+json`, and were `application/json`.
+  - `POST /tasks/{id}:subscribe` is served next to `GET`. `a2a.proto` has the one and the specification's text the other, which is what the official client sends, and it got a 404.
+
+- **BREAKING — an error's reason is the one other SDKs know (`a2a-rs`)**: `ErrorInfo.domain` is `a2a-protocol.org` for the protocol's errors, on every binding, and `a2a-rs` for those only this crate has. A missing extended card is `EXTENDED_AGENT_CARD_NOT_CONFIGURED`, which was `AUTHENTICATED_EXTENDED_CARD_NOT_CONFIGURED`, and a parameter that does not validate is `INVALID_PARAMS`, which was `VALIDATION_ERROR`.
+  - `A2AError` has `ExtensionSupportRequired` (`-32008`) and `VersionNotSupported` (`-32009`), the two errors of the specification it was missing. A match on every variant has to name them.
+  - Over ConnectRPC, `UnsupportedOperation` and `PushNotificationNotSupported` are `failed_precondition` and `ContentTypeNotSupported` is `invalid_argument`, where all three were `unimplemented`. Our client reads the error object that comes with it, as before.
+
+- **A request that could not be read was reported as something else (`a2a-rs`)**:
+  - `POST /tasks/{id}/pushNotificationConfigs` with a body such as `[]` panicked, and the client saw its connection close. It is refused, as is any REST body that is not a JSON object.
+  - A REST body that is not JSON is refused as that. It was taken for an empty one, so what came back was about a missing message.
+  - Over JSON-RPC, a body that is JSON and not a request is `-32600` under its own id. It was a parse error, `-32700`, without one. A batch is refused by name.
+  - `params` can be left out for a method that needs none, such as `ListTasks`.
+
+- **A request in another version of the protocol is refused (`a2a-rs`)**: `A2A-Version` was not looked at, so a client written for 0.3 got answers about methods and fields that do not exist. One that names a version other than 1.0, in the header or as `?A2A-Version=`, gets `-32009` over JSON-RPC, HTTP+JSON and ConnectRPC. One that names none is served as before.
+
+- **A handler's `validate_message` and `transform_message` were never called (`a2a-rs`, `a2a-mcp`)**: `AsyncMessageHandler` has them for an agent to refuse a message, or to take out of it what must not be stored, and every server went straight to `process_message`. An agent that filtered what it was sent did not. `TaskService` calls both before it stores anything, `HandlerBackend` before it asks the handler, and `McpToA2ABridge` passes them on to the agent behind it.
+  - The default check refuses a message that has no parts, or a part without content, and names it: `message.parts`, `message.parts[1]`. The specification requires at least one. Such a message reached the agent, where `message.parts[0]` panics. An MCP tool call sent through `McpToA2ABridge` is in the message's metadata and still needs no parts.
+  - `Message::validate` is that check. It accepted a message without parts.
+
+- **A server does not grow by every task it has streamed (`a2a-rs`)**: `StreamingFanout` kept a channel of 68 KiB for each task that had ever sent an update, whoever was listening, until the process ended. A durable event log did not change that. A channel now goes when its last listener does. `InMemoryEventLog` set aside as much again for each task it had heard of, and now takes what the task's updates need: 2000 finished tasks held 158 MiB and hold 6.
+
+- **What an MCP server says is part of the A2A conversation (`a2a-mcp`)**: `McpToA2ABridge` gave each task it returned and each progress update a new `contextId`, so a client that went on with the one it was given started another conversation. They have the message's now.
+  - The status of a finished task says what the server said. That was only in the history, so a client that asked for none got no answer.
+  - A progress update has the server's `message` next to the numbers: `Progress: 50 (Step 1 done)`.
+
+- **A tool's answer is what the agent said, not the question it was asked (`a2a-mcp`)**: `TaskResultConverter::task_to_result` read the last agent message in the task's history, and without one took the last message, which is the caller's. An agent that answered with its status had the answer dropped and the question returned as the tool's result. That is every agent behind `AgentToMcpBridge::with_handler_and_streaming` that replies with an update.
+  - The answer is the agent's message in the task's status, or else its last one in the history. The caller's own message is never part of a result.
+  - A task that has only artifacts is answered with those. With no message in its history it was an error, `No messages in task history`.
+  - A task that failed, was rejected or was canceled without a word says which.
+  - Progress, a task's `statusMessage` and an elicitation's question leave out a status message from the user. An agent that sets its task `Working` with the message it took up had that sent back as its first progress.
+
+- **A typed tool that becomes a task keeps its structured result (`a2a-mcp`)**: a tool from a skill with an output schema has to return `structuredContent`. `AgentToMcpBridge` left it out when the call outlasted the grace period and was answered with a task, so a client that checks results against the schema refused each slow answer. `tasks/get` and `notifications/tasks` carry it.
+
+- **A tool call its client gives up stops the agent (`a2a-mcp`)**: `AgentToMcpBridge` cancels the A2A task when its call is dropped, and nothing dropped it. rmcp leaves a handler running when the request is cancelled or the client disconnects, and only cancels the request's token, which the bridge did not read. The agent worked to the end for nobody, and the bridge polled it all the while.
+  - An agent reached over HTTP works before it answers the message, so the task is one to cancel from the moment the message is sent.
+  - A client with the tasks extension that gives up before it is told the task's id cancels the task as well. One that has the id goes on holding it, as before.
+
+- **A tool call does not wait for what the agent has already said (`a2a-mcp`)**: `AgentToMcpBridge` looked at where a task stood when an update or a poll brought it, but not when the agent's answer to the message did, and it listened for updates only after that answer. An agent behind `with_handler_and_streaming` that asked by the task it returned, or that ended its task while it handled the message, left the call hanging until the client gave up.
+  - An agent behind `with_handler` has no updates to give, and its question came back as a suspended task even when the client's user could be asked. The user is asked.
+  - A call returns when the agent needs an authorization, with what the agent says and the `task_id` to go on with. It used to wait for the agent to go on by itself without telling the client why. A client that holds the task sees that it waits, and the bridge goes on listening, as before.
+  - A question from an agent over HTTP is asked at once, not after the first poll half a second later.
+  - `BridgeBackend::invoke_and_listen` is new: it sends a message and returns the task with the updates from then on. The default calls `invoke` and then `subscribe`. A backend whose subscription gives only what is new overrides it to open that first.
+
+- **An MCP 2026-07-28 client is asked what the agent needs (`a2a-mcp`)**: `AgentToMcpBridge` asked by a request to the client, which that revision of MCP does not have, so the question was never put to the user and the call returned a suspended task. `tools/call` and `prompts/get` are now answered with an `InputRequiredResult` that holds the question. The client makes the call again with the user's answer, as `call_tool` and `get_prompt` of rmcp do by themselves, and the answer goes on in the same task and conversation.
+  - A user who declines, and a client that takes no form, get the suspended task as before. A client that declares only `elicitation.url` was sent a form.
+
+- **Each question of a task has a key of its own (`a2a-mcp`)**: `AgentToMcpBridge` asked every question of a task under the key `input`. In the tasks extension a key means one question for as long as the task lives, so a client that goes by it did not put the second question to its user, and the task waited for good. The key is now the id of the agent's message.
+  - `tasks/update` takes the answer to the question that is open, by its key, and ignores any other. An answer that arrived twice was taken for the answer to the next question. A client that answers under `input` whatever it is asked has to use the key it was given.
+  - `tasks/get` no longer asks a question that has been answered while an in-process agent works on the answer.
+
+- **An MCP task's question is put to the A2A side once (`a2a-mcp`)**: a server may acknowledge an answer before `tasks/get` shows it. `McpToA2ABridge` took the old question for a new one then, and paused its task on it again. The caller was asked what it had just answered, and its second answer went nowhere. The bridge now watches on until the task ends or asks something else.
+
+- **A tool that fails as a task has a result that says so (`a2a-mcp`)**: when an agent failed or rejected a task, a client waiting for the call got a result with `isError`, and one that held the task got a JSON-RPC error. The tasks extension keeps `failed` for a request that ended in such an error. `tasks/get` now gives such a task as `completed`, with the result the call would have had, so a model can read why the tool failed. `failed` is left for a call the agent did not answer.
+
+- **A `Responder`'s work is not part of the request (`a2a-rs`)**: `ResponderMessageHandler` had the responder answer inside the call, so what became of the task hung on the connection.
+  - A client that hung up, or gave up after its 30 seconds, took the reply with it and left the task `Working` for good. The work goes on now, and the reply is on the task.
+  - A responder that failed left its task `Working` as well. An error or a panic ends it as `Failed` now. A client that is still waiting gets the error as before, and an error instead of a closed connection for a panic.
+  - `returnImmediately` waited for the reply, a blocking send went on past the 25 seconds it has, and a stream opened when there was nothing left to stream. Each does what it says.
+  - A task that was cancelled meanwhile became `Completed` with the reply. It stays cancelled, and the responder is dropped when it happens.
+  - `AsyncMessageHandler::outlives_request` is new, and `false` unless a handler says otherwise. A handler that answers `true` gets the same treatment, and promises what its documentation says. Others are waited for as before.
+- **A `Responder`'s reply is part of its task (`a2a-rs`)**: the message a responder returns names the task and the context it was asked on, whatever the responder put there. A reply made with `Message::agent_text` named neither, and one passed on from another agent named that agent's task.
+
+- **A blocking send takes 25 seconds in all (`a2a-rs`)**: they were counted from when the agent had accepted the message, so one that took ten seconds for that ran into the client's own timeout.
+
+- **The in-memory store keeps the whole conversation (`a2a-rs`)**: a message set with `update_status_checked`, and the one a cancellation leaves, were on the task and missing from `AsyncConversationStore::load`. A versioned update did not count as a use of its context either, so a sweep could delete one that was in use. SQL storage did both.
+
+- **A JWT has to name the issuer and the audience it is required to (`a2a-rs`)**: `JwtAuthenticator::with_issuer` and `with_audience` compared the claim with what a token said, and let a token through that said nothing. A token the same key had signed for no one in particular was accepted. It is refused now, and so is a token before its `nbf`, which nothing looked at.
+  - Tokens that are in order are no longer refused: one with a list for its `aud`, one without an `iat`, and one whose times have a fraction. The `audience` attribute of a token for several audiences is a JSON array.
+  - An empty `sub` is refused, here and in an OpenID Connect ID token. In an introspection response it counts as absent. Everyone whose token had one was the same caller.
+
+- **A credential is read from where the agent card says it is (`a2a-rs`)**: the server looked for an API key in headers only, and for every HTTP scheme it looked for a bearer token. `ApiKeyAuthenticator::cookie` and `ApiKeyAuthenticator::query` refused every request, and so did an authenticator of your own for HTTP Basic. `NoopAuthenticator`, which allows everyone, refused a request without a bearer token.
+  - A key in a URL ends up in access logs, as the documentation of `query` says now. An OAuth2 token in a URL is still not read.
+
+- **A 401 says what to present, and the log says why (`a2a-rs`)**: it carries `WWW-Authenticate`, which HTTP requires, with `error="invalid_token"` for a bearer token that was refused. What the authenticator said was dropped, so an authorization server that was down looked like a wrong token to the operator too. It is logged as a warning.
+
+- **An OpenID Connect provider need not sign with RS256 (`a2a-rs`)**: `OpenIdConnectAuthenticator` accepts the algorithms the provider's metadata lists. It accepted RS256 alone, whatever the provider signed with.
+  - The provider's keys are fetched once after a rotation, however many callers come with a new token at the same time. A provider that is down is asked once a minute, and not for every token signed with an unknown key.
+  - A provider or an authorization server that does not answer is given up on after ten seconds. A request waited for it for good.
+  - An error in discovery, in fetching the keys or in a signature names its cause, and not only `Request failed`.
+
+- **A configured credential is compared in constant time (`a2a-rs`)**: how long it took to refuse an API key or a token depended on how much of it was right.
+
+- **A page hears of a task until it is over (`a2a-web-client`)**: `create_sse_stream` was said to fall back to polling, and did not. A page got nothing from an agent without streaming, and nothing of a task that was over before it asked, which is every task of an agent that answers at once. The task is read then, and again every two seconds for as long as it goes on. `WebA2AClient::follow` is the same as a stream, for a frontend without Axum.
+  - `resume_sse_stream` is new and takes the headers of the request. A browser that lost its connection goes on after the last event it got. With `create_sse_stream` it starts over, as before.
+  - A page is told when nothing more can be said about its task, with a `task-error` event. The stream just ended, which a browser takes for a lost connection.
+- **The example page shows what an agent says as text (`a2a-web-client`)**: `sse_streaming` put it into the page as HTML, the names of artifacts included, so an agent could run a script in the browser. A page that began as a copy of it has the same hole wherever it sets `innerHTML`.
+  - It takes the address of an agent and speaks the binding on its card, where it knew ConnectRPC on port 8080 only. An answer goes to the task that asked, and an answer cut off by a lost connection is completed.
+- **A preview that fits has nothing after it (`a2a-web-client`)**: `truncate_preview` measured a text in bytes and cut it by characters. A short text in Chinese or with a few accents in it was not cut and got `...` all the same.
+
+- **A ConnectRPC subscription broke off after 30 seconds (`a2a-rs`)**: the client's request timeout was the deadline of the whole stream, so `HttpClient::subscribe_to_task` ended with `client-side deadline exceeded` on any task that took longer. `RetryingTransport` hid it by reconnecting twice a minute. A subscription now lasts as long as its task, and the timeout is for the agent to answer it in. The JSON-RPC client waited for that answer without end, and has the same limit now. Those reconnects had also replaced a connection that died without a word, so `RetryingTransport` and `subscribe_resilient` subscribe again when they have heard nothing for five minutes.
+
+- **A webhook that answers with a redirect has refused (`a2a-rs`)**: the redirect was followed. A 301 or a 302 made a `GET` without a body of the call, which any web page answers with a 200, so the update was lost and counted as delivered. A 307 took the update and the client's token to an address that nothing had checked, and it could be one inside the agent's network. A client whose webhook has moved has to set the new address.
 
 - **AP2 mandate, checkout and receipt verification fail closed (`a2a-ap2`)**: `CheckoutMandateChain::verify` now checks the merchant signature over `checkout_jwt`, the `checkout_hash` and the open-mandate constraints instead of trusting an unverified JWT; chains reject trailing KB-JWTs and non-terminal final hops, and single-token verification enforces `expected_aud` and `expected_nonce`; withheld payload disclosures are rejected; selective presentation keeps only selected paths, including nested constraint array elements; `SdMetadata.sd_keys` applies to any object payload; schema validation runs on chain parsing, `MandateClient::verify` and receipt verification; recurrence frequency is enforced, budget limits round to minor units without overflow, line-item constraints require exact quantities, and receipts bind to the final SD-JWT's `sd_hash` under its `_sd_alg`. The payment flow example signs receipts with a payment-processor key.
 

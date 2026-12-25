@@ -3,11 +3,14 @@
 //! This module provides concrete implementations of the port interfaces,
 //! organized by concern:
 //!
-//! - `transport`: Protocol-specific implementations (HTTP, WebSocket)
-//! - `business`: Business logic implementations  
-//! - `storage`: Data persistence implementations
-//! - `auth`: Authentication and authorization implementations
-//! - `error`: Error types for all adapters
+//! - [`transport`]: ConnectRPC, gRPC, JSON-RPC 2.0 and HTTP+JSON, and choosing
+//!   between them
+//! - [`business`]: the agent card, message handling and webhook delivery
+//! - [`storage`]: tasks and conversations in memory or in SQL
+//! - `streaming`: a task's updates, handed to whoever follows it
+//! - [`auth`]: checking who is calling
+//! - [`interceptor`]: hooks around every call
+//! - [`error`]: Error types for all adapters
 
 pub mod auth;
 pub mod business;

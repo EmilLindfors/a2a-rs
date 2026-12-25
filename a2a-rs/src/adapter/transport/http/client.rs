@@ -1,6 +1,7 @@
 //! HTTP client adapter for the A2A protocol using ConnectRPC
 
 use async_trait::async_trait;
+use connectrpc::{Protocol, client::CallOptions};
 use futures::stream::Stream;
 use reqwest::{
     Client,
@@ -13,16 +14,19 @@ use tracing::{debug, instrument};
 
 use crate::{
     adapter::error::HttpClientError,
-    adapter::transport::codec::stream_response_to_item,
+    adapter::transport::codec::{answered_task, list_tasks_request, stream_response_to_item},
+    adapter::transport::version::VERSION_HEADER,
     domain::{
-        A2AError, AgentCard, ListTasksParams, ListTasksResult, Message, SendCompletion, Task,
+        A2AError, AgentCard, ListTasksParams, ListTasksResult, Message,
+        PROTOCOL_BINDING_CONNECTRPC, PROTOCOL_BINDING_GRPC, PROTOCOL_VERSION, SendCompletion, Task,
         TaskPushNotificationConfig,
         generated::{
             A2aServiceClient, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
             GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
-            ListTaskPushNotificationConfigsRequest, ListTasksRequest, SendMessageConfiguration,
-            SendMessageRequest, SubscribeToTaskRequest, TaskState, send_message_response,
+            ListTaskPushNotificationConfigsRequest, SendMessageConfiguration, SendMessageRequest,
+            SubscribeToTaskRequest,
         },
+        validation::is_loopback,
     },
     port::{StreamEvent, Transport},
 };
@@ -35,7 +39,16 @@ fn map_connect_err(err: connectrpc::ConnectError) -> A2AError {
     crate::adapter::transport::connect_wire::from_connect_error(err)
 }
 
-/// HTTP client for interacting with the A2A protocol via ConnectRPC
+/// What every client starts from, whatever carries its bytes.
+///
+/// A timeout set here would be the deadline of a whole stream too, and a
+/// subscription lasts as long as its task. See [`HttpClient::one_answer`].
+fn connect_config(uri: http::Uri) -> connectrpc::client::ClientConfig {
+    connectrpc::client::ClientConfig::new(uri).with_default_header(VERSION_HEADER, PROTOCOL_VERSION)
+}
+
+/// HTTP client for interacting with the A2A protocol via ConnectRPC, or via
+/// gRPC when it is made with [`grpc`](HttpClient::grpc).
 ///
 /// Generic over the ConnectRPC transport so a caller that reaches the agent
 /// over something other than a socket — an iroh QUIC stream, say — can supply
@@ -51,6 +64,8 @@ pub struct HttpClient<T = connectrpc::client::HttpClient> {
     connect_client: A2aServiceClient<T>,
     /// Authorization token, if any
     auth_token: Option<String>,
+    /// The tenant the agent's interface names, empty for none
+    tenant: String,
     /// Timeout in seconds
     timeout: u64,
 }
@@ -78,14 +93,7 @@ impl HttpClient<connectrpc::client::HttpClient> {
     /// caller that checked with the former and built with `new` would panic on
     /// a URL it had just declared valid.
     pub fn try_new(base_url: String) -> Result<Self, A2AError> {
-        let (transport, config) = Self::transport_for(&base_url)?;
-        Ok(Self {
-            base_url,
-            client: crate::adapter::error::http_client()?,
-            connect_client: A2aServiceClient::new(transport, config),
-            auth_token: None,
-            timeout: 30,
-        })
+        Self::connect_rpc(base_url, None)
     }
 
     /// Create a new HTTP client with authentication.
@@ -100,49 +108,72 @@ impl HttpClient<connectrpc::client::HttpClient> {
     /// Create an authenticated HTTP client, reporting an unusable base URL
     /// rather than panicking. See [`try_new`](Self::try_new).
     pub fn try_with_auth(base_url: String, auth_token: String) -> Result<Self, A2AError> {
-        let (transport, config) = Self::transport_for(&base_url)?;
-        let config = config.with_default_header("authorization", format!("Bearer {}", auth_token));
-        Ok(Self {
-            base_url,
-            client: crate::adapter::error::http_client()?,
-            connect_client: A2aServiceClient::new(transport, config),
-            auth_token: Some(auth_token),
-            timeout: 30,
-        })
+        Self::connect_rpc(base_url, Some(auth_token))
     }
 
-    /// The ConnectRPC transport and base config for `base_url`, TLS-enabled for
-    /// `https`. Shared so the authenticated and anonymous constructors cannot
-    /// drift on which scheme gets a TLS stack.
-    fn transport_for(
-        base_url: &str,
-    ) -> Result<
-        (
-            connectrpc::client::HttpClient,
-            connectrpc::client::ClientConfig,
-        ),
-        A2AError,
-    > {
+    fn connect_rpc(base_url: String, auth_token: Option<String>) -> Result<Self, A2AError> {
         let uri = base_url
             .parse::<http::Uri>()
             .map_err(|e| A2AError::InvalidParams(format!("invalid base url {base_url}: {e}")))?;
-
-        let transport = if uri.scheme_str() == Some("https") {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let mut root_store = rustls::RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let tls_config = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-            connectrpc::client::HttpClient::with_tls(Arc::new(tls_config))
-        } else {
-            connectrpc::client::HttpClient::plaintext()
-        };
-
-        let config = connectrpc::client::ClientConfig::new(uri)
-            .with_default_timeout(Duration::from_secs(30));
-        Ok((transport, config))
+        let transport =
+            tls_transport(&uri).unwrap_or_else(connectrpc::client::HttpClient::plaintext);
+        Self::from_parts(transport, base_url, connect_config(uri), auth_token)
     }
+
+    /// Create a client that speaks gRPC, to an agent whose card has an interface
+    /// for `GRPC`.
+    ///
+    /// `target` is a URL, or the `host:port` that such an interface often gives
+    /// instead. Without a scheme it is taken for `https` unless the host is this
+    /// machine, so that no credential crosses a network in the clear by default.
+    /// Where the agent has no TLS, say `http://`.
+    ///
+    /// An agent card is not served over gRPC, so
+    /// [`get_agent_card`](Self::get_agent_card) finds one only where the agent
+    /// answers plain HTTP at the same address.
+    pub fn grpc(target: String, auth_token: Option<String>) -> Result<Self, A2AError> {
+        let uri = grpc_uri(&target)?;
+        // Without TLS there is no handshake to agree on HTTP/2 in, which gRPC
+        // cannot do without.
+        let transport = tls_transport(&uri)
+            .unwrap_or_else(connectrpc::client::HttpClient::plaintext_http2_only);
+        let base_url = uri.to_string();
+        let config = connect_config(uri).with_protocol(Protocol::Grpc);
+        Self::from_parts(transport, base_url, config, auth_token)
+    }
+}
+
+/// The transport for an `https` URL, and none for any other.
+fn tls_transport(uri: &http::Uri) -> Option<connectrpc::client::HttpClient> {
+    if uri.scheme_str() != Some("https") {
+        return None;
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls_config = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Some(connectrpc::client::HttpClient::with_tls(Arc::new(
+        tls_config,
+    )))
+}
+
+/// Where a gRPC agent is, which an agent card may say without a scheme.
+fn grpc_uri(target: &str) -> Result<http::Uri, A2AError> {
+    let invalid = |why: &dyn std::fmt::Display| {
+        A2AError::InvalidParams(format!("invalid gRPC target {target}: {why}"))
+    };
+    let uri = target.parse::<http::Uri>().map_err(|e| invalid(&e))?;
+    match uri.scheme_str() {
+        Some("http" | "https") => return Ok(uri),
+        Some(_) => return Err(invalid(&"neither http nor https")),
+        None => {}
+    }
+    let host = url::Host::parse(uri.host().unwrap_or_default()).map_err(|e| invalid(&e))?;
+    let scheme = if is_loopback(&host) { "http" } else { "https" };
+    let url = format!("{scheme}://{target}");
+    url.parse().map_err(|e| invalid(&e))
 }
 
 impl<T> HttpClient<T>
@@ -161,28 +192,46 @@ where
         auth_token: Option<String>,
     ) -> Result<Self, A2AError> {
         let base_url = base_uri.to_string();
-        let mut config = connectrpc::client::ClientConfig::new(base_uri)
-            .with_default_timeout(Duration::from_secs(30));
-        if let Some(token) = &auth_token {
-            config = config.with_default_header("authorization", format!("Bearer {token}"));
-        }
+        Self::from_parts(transport, base_url, connect_config(base_uri), auth_token)
+    }
+
+    fn from_parts(
+        transport: T,
+        base_url: String,
+        config: connectrpc::client::ClientConfig,
+        auth_token: Option<String>,
+    ) -> Result<Self, A2AError> {
+        let config = match &auth_token {
+            Some(token) => config.with_default_header("authorization", format!("Bearer {token}")),
+            None => config,
+        };
         Ok(Self {
             base_url,
             client: crate::adapter::error::http_client()?,
             connect_client: A2aServiceClient::new(transport, config),
             auth_token,
+            tenant: String::new(),
             timeout: 30,
         })
     }
 
-    /// Set the timeout for requests
+    /// Set the timeout for requests, in seconds. A subscription has to be
+    /// answered in that time, and then lasts as long as its task.
     pub fn with_timeout(mut self, timeout: u64) -> Self {
         self.timeout = timeout;
-        *self.connect_client.config_mut() = self
-            .connect_client
-            .config()
-            .clone()
-            .with_default_timeout(Duration::from_secs(timeout));
+        self
+    }
+
+    /// The options of a call that has one answer, which is to come in time.
+    fn one_answer(&self) -> CallOptions {
+        CallOptions::default().with_timeout(Duration::from_secs(self.timeout))
+    }
+
+    /// Send `tenant` with every request, as an agent card's interface asks for
+    /// by naming one: it is how several agents are served at one URL. Empty
+    /// sends none. A client negotiated from a card has it set already.
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = tenant.into();
         self
     }
 
@@ -193,6 +242,7 @@ where
             reqwest::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        headers.insert(VERSION_HEADER, HeaderValue::from_static(PROTOCOL_VERSION));
 
         if let Some(token) = &self.auth_token {
             let auth_value = HeaderValue::from_str(&format!("Bearer {}", token)).map_err(|e| {
@@ -260,18 +310,19 @@ where
         }
     }
 
-    /// Fetch the extended agent card using ConnectRPC
+    /// Fetch the extended agent card using ConnectRPC. `tenant` stands in for
+    /// the client's own when it is given.
     pub async fn get_extended_agent_card(
         &self,
         tenant: Option<String>,
     ) -> Result<AgentCard, A2AError> {
         let request = GetExtendedAgentCardRequest {
-            tenant: tenant.unwrap_or_default(),
+            tenant: tenant.unwrap_or_else(|| self.tenant.clone()),
             ..Default::default()
         };
         let response = self
             .connect_client
-            .get_extended_agent_card(request)
+            .get_extended_agent_card_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned())
@@ -286,7 +337,10 @@ where
     <T::ResponseBody as connectrpc::http_body::Body>::Error: std::fmt::Display,
 {
     fn protocol(&self) -> &str {
-        "CONNECTRPC"
+        match self.connect_client.config().protocol() {
+            Protocol::Grpc => PROTOCOL_BINDING_GRPC,
+            _ => PROTOCOL_BINDING_CONNECTRPC,
+        }
     }
 
     #[cfg_attr(
@@ -318,6 +372,7 @@ where
         };
 
         let request = SendMessageRequest {
+            tenant: self.tenant.clone(),
             message: ::buffa::MessageField::some(msg),
             configuration: ::buffa::MessageField::some(config),
             ..Default::default()
@@ -325,17 +380,10 @@ where
 
         let response = self
             .connect_client
-            .send_message(request)
+            .send_message_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
-        let owned_response = response.into_owned();
-
-        match owned_response.payload {
-            Some(send_message_response::Payload::Task(task)) => Ok(*task),
-            _ => Err(A2AError::Internal(
-                "Expected task in SendMessageResponse payload".to_string(),
-            )),
-        }
+        answered_task(response.into_owned())
     }
 
     #[cfg_attr(
@@ -344,13 +392,14 @@ where
     )]
     async fn get_task(&self, task_id: &str, history_length: Option<u32>) -> Result<Task, A2AError> {
         let request = GetTaskRequest {
+            tenant: self.tenant.clone(),
             id: task_id.to_string(),
             history_length: history_length.map(|l| l as i32),
             ..Default::default()
         };
         let response = self
             .connect_client
-            .get_task(request)
+            .get_task_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned())
@@ -359,12 +408,13 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip(self), fields(task_id)))]
     async fn cancel_task(&self, task_id: &str) -> Result<Task, A2AError> {
         let request = CancelTaskRequest {
+            tenant: self.tenant.clone(),
             id: task_id.to_string(),
             ..Default::default()
         };
         let response = self
             .connect_client
-            .cancel_task(request)
+            .cancel_task_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned())
@@ -374,10 +424,13 @@ where
         &self,
         config: &TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        let request = config.clone();
+        let mut request = config.clone();
+        if !self.tenant.is_empty() {
+            request.tenant = self.tenant.clone();
+        }
         let response = self
             .connect_client
-            .create_task_push_notification_config(request)
+            .create_task_push_notification_config_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned())
@@ -388,12 +441,13 @@ where
         task_id: &str,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         let request = ListTaskPushNotificationConfigsRequest {
+            tenant: self.tenant.clone(),
             task_id: task_id.to_string(),
             ..Default::default()
         };
         let response = self
             .connect_client
-            .list_task_push_notification_configs(request)
+            .list_task_push_notification_configs_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         let configs = response.into_owned().configs;
@@ -409,32 +463,11 @@ where
 
     #[cfg_attr(feature = "tracing", instrument(skip(self, params)))]
     async fn list_tasks(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError> {
-        let mut request = ListTasksRequest {
-            context_id: params.context_id.clone().unwrap_or_default(),
-            status: ::buffa::EnumValue::from(
-                params.status.unwrap_or(TaskState::TASK_STATE_UNSPECIFIED),
-            ),
-            page_size: params.page_size,
-            page_token: params.page_token.clone().unwrap_or_default(),
-            history_length: params.history_length,
-            include_artifacts: params.include_artifacts,
-            ..Default::default()
-        };
-        if let Some(ref t_str) = params.status_timestamp_after
-            && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t_str)
-        {
-            let utc_dt = dt.with_timezone(&chrono::Utc);
-            request.status_timestamp_after =
-                ::buffa::MessageField::some(::buffa_types::google::protobuf::Timestamp {
-                    seconds: utc_dt.timestamp(),
-                    nanos: utc_dt.timestamp_subsec_nanos() as i32,
-                    ..Default::default()
-                });
-        }
-
+        let mut request = list_tasks_request(params)?;
+        request.tenant = self.tenant.clone();
         let response = self
             .connect_client
-            .list_tasks(request)
+            .list_tasks_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         let owned = response.into_owned();
@@ -451,12 +484,13 @@ where
         task_id: &str,
     ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
         let request = ListTaskPushNotificationConfigsRequest {
+            tenant: self.tenant.clone(),
             task_id: task_id.to_string(),
             ..Default::default()
         };
         let response = self
             .connect_client
-            .list_task_push_notification_configs(request)
+            .list_task_push_notification_configs_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned().configs)
@@ -468,13 +502,14 @@ where
         config_id: &str,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         let request = GetTaskPushNotificationConfigRequest {
+            tenant: self.tenant.clone(),
             task_id: task_id.to_string(),
             id: config_id.to_string(),
             ..Default::default()
         };
         let response = self
             .connect_client
-            .get_task_push_notification_config(request)
+            .get_task_push_notification_config_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(response.into_owned())
@@ -486,12 +521,13 @@ where
         config_id: &str,
     ) -> Result<(), A2AError> {
         let request = DeleteTaskPushNotificationConfigRequest {
+            tenant: self.tenant.clone(),
             task_id: task_id.to_string(),
             id: config_id.to_string(),
             ..Default::default()
         };
         self.connect_client
-            .delete_task_push_notification_config(request)
+            .delete_task_push_notification_config_with_options(request, self.one_answer())
             .await
             .map_err(map_connect_err)?;
         Ok(())
@@ -504,6 +540,7 @@ where
         last_event_id: Option<&str>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent, A2AError>> + Send>>, A2AError> {
         let request = SubscribeToTaskRequest {
+            tenant: self.tenant.clone(),
             id: task_id.to_string(),
             ..Default::default()
         };
@@ -511,18 +548,19 @@ where
         // ConnectRPC has no SSE `id:` field, so ids ride in the update's
         // metadata — but only for a client that asks, since that changes the
         // payload. See the `resume` module.
-        let mut options =
-            connectrpc::client::CallOptions::default().with_header(resume::EVENT_IDS_HEADER, "1");
+        let mut options = CallOptions::default().with_header(resume::EVENT_IDS_HEADER, "1");
         if let Some(id) = last_event_id {
             options = options
                 .try_with_header("last-event-id", id)
                 .map_err(map_connect_err)?;
         }
 
-        let stream = self
+        let opening = self
             .connect_client
-            .subscribe_to_task_with_options(request, options)
+            .subscribe_to_task_with_options(request, options);
+        let stream = tokio::time::timeout(Duration::from_secs(self.timeout), opening)
             .await
+            .map_err(|_| HttpClientError::Timeout)?
             .map_err(map_connect_err)?;
 
         // A Connect streaming call answers HTTP 200 before the handler has
@@ -556,5 +594,38 @@ where
         });
 
         Ok(Box::pin(mapped))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An agent card may name a gRPC interface the way gRPC libraries take one,
+    /// and a token sent there has to stay private unless told otherwise.
+    #[test]
+    fn a_grpc_target_without_a_scheme_is_https_unless_it_is_this_machine() {
+        for (target, uri) in [
+            ("127.0.0.1:50051", "http://127.0.0.1:50051/"),
+            ("localhost:50051", "http://localhost:50051/"),
+            ("[::1]:50051", "http://[::1]:50051/"),
+            ("agent.example.com:443", "https://agent.example.com:443/"),
+            ("agent.example.com", "https://agent.example.com/"),
+            ("10.0.0.7:50051", "https://10.0.0.7:50051/"),
+            ("http://10.0.0.7:50051", "http://10.0.0.7:50051/"),
+            (
+                "https://example.com/a2a/grpc",
+                "https://example.com/a2a/grpc",
+            ),
+        ] {
+            assert_eq!(grpc_uri(target).unwrap().to_string(), uri, "{target}");
+        }
+        for target in ["", "/a2a", "grpc://example.com:443", "dns:///example.com"] {
+            let refused = grpc_uri(target);
+            assert!(
+                matches!(refused, Err(A2AError::InvalidParams(_))),
+                "{target}: {refused:?}"
+            );
+        }
     }
 }

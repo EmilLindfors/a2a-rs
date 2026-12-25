@@ -9,7 +9,10 @@ use crate::{
 };
 use a2a_rs::{
     adapter::transport::http::HttpClient,
-    domain::{AgentCard, Message, Part, Role, SendCompletion, Task, TaskStateExt, error::A2AError},
+    domain::{
+        AgentCard, Message, Part, Role, SendCompletion, Task, TaskArtifactUpdateEvent, TaskState,
+        TaskStateExt, error::A2AError,
+    },
     port::AsyncMessageHandler,
     port::client::Transport,
 };
@@ -20,7 +23,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// Metadata key under which [`AgentToMcpBridge`] records the id of the skill
 /// a call is for.
@@ -47,8 +50,24 @@ use tracing::{debug, error, info};
 /// an authorization check.
 pub const SKILL_ID_METADATA_KEY: &str = "a2a_rs_skill_id";
 
+/// The metadata key of the message with which the bridge itself says, in its copy
+/// of a task, that the call to the agent failed.
+const CALL_ERROR_METADATA_KEY: &str = "a2a_rs_call_error";
+
 /// Makes a task's id from the id of the skill the call is for.
 type MakeTaskId = dyn Fn(&str) -> String + Send + Sync;
+
+/// What an agent says about a task while it works on it.
+pub type TaskUpdates =
+    Pin<Box<dyn Stream<Item = std::result::Result<a2a_rs::StreamItem, A2AError>> + Send>>;
+
+/// The updates a subscription gives, with its failure in place of the first of
+/// them. It matters only once there is something to wait for.
+fn updates_from(
+    subscribed: std::result::Result<Option<TaskUpdates>, A2AError>,
+) -> Option<TaskUpdates> {
+    subscribed.unwrap_or_else(|e| Some(futures::stream::iter([Err(e)]).boxed()))
+}
 
 /// Backend abstraction the bridge uses to reach the wrapped A2A agent.
 ///
@@ -70,13 +89,34 @@ pub trait BridgeBackend: Send + Sync {
     async fn subscribe(
         &self,
         _task_id: &str,
-    ) -> std::result::Result<
-        Option<
-            Pin<Box<dyn Stream<Item = std::result::Result<a2a_rs::StreamItem, A2AError>> + Send>>,
-        >,
-        A2AError,
-    > {
+    ) -> std::result::Result<Option<TaskUpdates>, A2AError> {
         Ok(None)
+    }
+
+    /// Send a message as [`invoke`](Self::invoke) does, and listen to what the
+    /// agent says from then on.
+    ///
+    /// An agent may say all it has to, and end the task, before it has answered
+    /// the message, so the updates have to begin with the message. The default
+    /// subscribes once it is answered, which will do for a subscription that
+    /// opens with the task as it stands. A backend whose subscription gives only
+    /// what is new has to open it first, as [`HandlerBackend`] does.
+    ///
+    /// Returns no updates for a task that has ended, and where
+    /// [`subscribe`](Self::subscribe) has none to give.
+    async fn invoke_and_listen(
+        &self,
+        task_id: &str,
+        message: &Message,
+        context_id: Option<&str>,
+    ) -> std::result::Result<(Task, Option<TaskUpdates>), A2AError> {
+        let task = self.invoke(task_id, message, context_id).await?;
+        let updates = if TaskResultConverter::is_task_final(&task) {
+            None
+        } else {
+            updates_from(self.subscribe(&task.id).await)
+        };
+        Ok((task, updates))
     }
 
     /// Fetch the current state of a task by ID.
@@ -108,7 +148,7 @@ pub trait BridgeBackend: Send + Sync {
     }
 }
 
-/// HTTP backend for the bridge, communicating with the agent via JSON-RPC over HTTP.
+/// HTTP backend for the bridge, which reaches the agent over ConnectRPC.
 pub struct HttpBackend {
     pub client: HttpClient,
 }
@@ -198,18 +238,26 @@ where
         // agent, so there is no A2A principal to name here.
         let ctx =
             a2a_rs::port::RequestContext::anonymous().with_context(context_id.unwrap_or_default());
-        self.handler.process_message(task_id, message, &ctx).await
+        self.handler
+            .handle_message_flow(task_id, message.clone(), &ctx)
+            .await
     }
 
-    async fn subscribe(
+    async fn invoke_and_listen(
         &self,
         task_id: &str,
-    ) -> std::result::Result<
-        Option<
-            Pin<Box<dyn Stream<Item = std::result::Result<a2a_rs::StreamItem, A2AError>> + Send>>,
-        >,
-        A2AError,
-    > {
+        message: &Message,
+        context_id: Option<&str>,
+    ) -> std::result::Result<(Task, Option<TaskUpdates>), A2AError> {
+        let mut updates = updates_from(self.subscribe(task_id).await);
+        let task = self.invoke(task_id, message, context_id).await?;
+        if task.id != task_id {
+            updates = updates_from(self.subscribe(&task.id).await);
+        }
+        Ok((task, updates))
+    }
+
+    async fn subscribe(&self, task_id: &str) -> std::result::Result<Option<TaskUpdates>, A2AError> {
         if let Some(ref sh) = self.streaming_handler {
             let stream = sh.combined_update_stream(task_id, None).await?;
             let mapped = stream.map(|res| {
@@ -237,8 +285,8 @@ where
 /// The bridge can reach the agent in two ways:
 ///
 /// * **HTTP** — [`AgentToMcpBridge::new`] takes an [`HttpClient`] and speaks
-///   A2A's JSON-RPC over HTTP. Use this when the agent lives in another
-///   process or on another host.
+///   ConnectRPC. Use this when the agent lives in another process or on another
+///   host.
 /// * **In-process** — [`AgentToMcpBridge::with_handler`] takes an
 ///   [`AsyncMessageHandler`] directly and calls it without going through the
 ///   network. Use this when the bridge and the agent live in the same process
@@ -534,6 +582,10 @@ impl AgentToMcpBridge {
     }
 }
 
+/// Cancels a call's A2A task when the call is dropped before it has ended.
+///
+/// It is set before the message is sent: an agent reached over HTTP does its
+/// work before it answers that.
 struct TaskCancelGuard {
     backend: Arc<dyn BridgeBackend>,
     task_id: Option<String>,
@@ -565,6 +617,35 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500)
 /// tool that answers promptly still answers in the call.
 pub const DEFAULT_TASK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How a client's user is asked something while the client waits for a call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Elicit {
+    /// By a request to the client, which the call waits for.
+    Request,
+    /// By answering the call with the question. The client makes the call again
+    /// with its user's answer. MCP 2026-07-28 has no requests from a server to a
+    /// client, and this in their place.
+    Result,
+}
+
+/// What a call to a skill came to, for the client that waits for it.
+enum Outcome {
+    /// The tool's result. For a task that has only stopped it says how to go on
+    /// with it.
+    Result(CallToolResult),
+    /// The agent's question, see [`Elicit::Result`].
+    Question(InputRequiredResult),
+}
+
+impl From<Outcome> for CallToolResponse {
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Result(result) => result.into(),
+            Outcome::Question(question) => question.into(),
+        }
+    }
+}
+
 /// Where a call in flight reports, and what it does when the agent asks a
 /// question.
 ///
@@ -575,15 +656,15 @@ pub const DEFAULT_TASK_GRACE: std::time::Duration = std::time::Duration::from_se
 #[derive(Clone)]
 enum Drive {
     /// The request is open and this call is its answer. Progress goes on the
-    /// request's token, and `InputRequired` is elicited from the client's
-    /// user before the call returns.
+    /// request's token, and `InputRequired` is a question for the client's
+    /// user.
     InRequest {
         peer: rmcp::service::Peer<RoleServer>,
         progress: Option<ProgressToken>,
-        /// Whether the client declared elicitation. Read from the request
-        /// rather than the handshake, which the discover lifecycle does not
-        /// fill.
-        can_elicit: bool,
+        /// How to ask the client's user, `None` when the client declared no
+        /// elicitation. Read from the request rather than the handshake, which
+        /// the discover lifecycle does not fill.
+        elicit: Option<Elicit>,
     },
     /// The request has been answered with a task id and the call is still
     /// running. Every change is a `notifications/tasks`, and `InputRequired`
@@ -594,6 +675,11 @@ enum Drive {
 }
 
 impl Drive {
+    /// Whether the client is still waiting for the answer to its request.
+    fn is_in_request(&self) -> bool {
+        matches!(self, Self::InRequest { .. })
+    }
+
     /// A call whose length nobody can predict has no measurable progress, so
     /// the state stands in for one.
     fn progress_for(state: &buffa::enumeration::EnumValue<a2a_rs::domain::TaskState>) -> f64 {
@@ -658,11 +744,11 @@ impl Drive {
     /// notification is built and sent by hand. The body is the same
     /// `DetailedTask` `tasks/get` would return at this moment, which is what
     /// the extension specifies.
-    async fn task_changed(&self, task: &Task) {
+    async fn task_changed(&self, bridge: &AgentToMcpBridge, task: &Task) {
         let Self::AsTask { peer } = self else {
             return;
         };
-        let detailed = match AgentToMcpBridge::convert_to_mcp_task(task) {
+        let detailed = match bridge.convert_to_mcp_task(task) {
             Ok(detailed) => detailed,
             Err(e) => {
                 debug!("Task {} could not be described to the client: {e}", task.id);
@@ -680,34 +766,6 @@ impl Drive {
 }
 
 impl AgentToMcpBridge {
-    fn map_task_state(
-        state: &buffa::enumeration::EnumValue<a2a_rs::domain::TaskState>,
-    ) -> rmcp::model::TaskStatus {
-        match state {
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Submitted)
-            | buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Working) => {
-                rmcp::model::TaskStatus::Working
-            }
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::InputRequired) => {
-                rmcp::model::TaskStatus::InputRequired
-            }
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Completed) => {
-                rmcp::model::TaskStatus::Completed
-            }
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Failed)
-            | buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Rejected) => {
-                rmcp::model::TaskStatus::Failed
-            }
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::Canceled) => {
-                rmcp::model::TaskStatus::Cancelled
-            }
-            buffa::enumeration::EnumValue::Known(a2a_rs::domain::TaskState::AuthRequired) => {
-                rmcp::model::TaskStatus::InputRequired
-            }
-            _ => rmcp::model::TaskStatus::Working,
-        }
-    }
-
     /// The conversation `task` is in, if the agent named one.
     fn context_of(task: &Task) -> Option<&str> {
         Some(task.context_id.as_str()).filter(|id| !id.is_empty())
@@ -743,28 +801,12 @@ impl AgentToMcpBridge {
     /// returning it.
     async fn take_up(&self, task_id: &str) -> std::result::Result<String, McpError> {
         let not_waiting = || Self::task_not_waiting(task_id);
-        let task = match self.backend.get_task(task_id).await {
-            Ok(Some(task)) => task,
-            Ok(None) => return Err(not_waiting()),
-            Err(A2AError::TaskNotFound(_) | A2AError::ContextAccessDenied { .. }) => {
-                return Err(not_waiting());
-            }
-            Err(e) => {
-                debug!("Task {task_id} could not be read to answer it: {e}");
-                return Err(McpError::internal_error(
-                    format!("Failed to read task {task_id}: {e}"),
-                    None,
-                ));
-            }
-        };
-        if !task.status.state.is_interrupted() {
-            return Err(not_waiting());
-        }
-        let skill_id = task
-            .history
-            .iter()
-            .rev()
-            .find_map(Self::skill_id_of)
+        let task = self
+            .read_task(task_id)
+            .await?
+            .filter(|task| task.status.state.is_interrupted())
+            .ok_or_else(not_waiting)?;
+        let skill_id = Self::skill_of(&task)
             .filter(|id| self.agent_card.skills.iter().any(|skill| &skill.id == id))
             .ok_or_else(not_waiting)?;
         self.tasks_cache
@@ -776,6 +818,29 @@ impl AgentToMcpBridge {
             .await
             .insert(task_id.to_string(), skill_id.clone());
         Ok(skill_id)
+    }
+
+    /// A task to answer, as the backend has it. `None` when it returns none, and
+    /// the refusal for a task it says is not there, or not the caller's.
+    async fn read_task(&self, task_id: &str) -> std::result::Result<Option<Task>, McpError> {
+        match self.backend.get_task(task_id).await {
+            Ok(task) => Ok(task),
+            Err(A2AError::TaskNotFound(_) | A2AError::ContextAccessDenied { .. }) => {
+                Err(Self::task_not_waiting(task_id))
+            }
+            Err(e) => {
+                debug!("Task {task_id} could not be read to answer it: {e}");
+                Err(McpError::internal_error(
+                    format!("Failed to read task {task_id}: {e}"),
+                    None,
+                ))
+            }
+        }
+    }
+
+    /// The skill a task is for, as the last message in it that a bridge sent says.
+    fn skill_of(task: &Task) -> Option<String> {
+        task.history.iter().rev().find_map(Self::skill_id_of)
     }
 
     /// The skill `message` is for, when a bridge sent it.
@@ -798,11 +863,9 @@ impl AgentToMcpBridge {
         .expect("a string value is a valid Struct")
     }
 
-    /// The text of a task's status message, if it has one with any.
+    /// The text of what the agent says in a task's status, if there is any.
     fn status_text(task: &a2a_rs::domain::Task) -> Option<String> {
-        task.status
-            .message
-            .as_option()
+        TaskResultConverter::status_message(task)
             .map(|msg| {
                 msg.parts
                     .iter()
@@ -811,6 +874,36 @@ impl AgentToMcpBridge {
                     .join("\n")
             })
             .filter(|text| !text.is_empty())
+    }
+
+    /// Bring the bridge's copy of a task up to date with a status the agent
+    /// sent, as [`Task::update_status`] does: what is said in a status is part of
+    /// the conversation, and the next status does not repeat it.
+    fn apply_status(task: &mut Task, status: a2a_rs::domain::TaskStatus) {
+        if let Some(message) = status.message.as_option()
+            && !task
+                .history
+                .iter()
+                .any(|m| m.message_id == message.message_id)
+        {
+            task.history.push(message.clone());
+        }
+        task.status = ::buffa::MessageField::some(status);
+    }
+
+    /// Bring the bridge's copy of a task up to date with an artifact, or with
+    /// the next part of one.
+    fn apply_artifact(task: &mut Task, event: TaskArtifactUpdateEvent) {
+        if event.append.unwrap_or(false)
+            && let Some(kept) = task
+                .artifacts
+                .iter_mut()
+                .find(|kept| kept.artifact_id == event.artifact.artifact_id)
+        {
+            kept.parts.extend(event.artifact.parts);
+        } else {
+            task.put_artifact(event.artifact);
+        }
     }
 
     /// The elicitation that asks the MCP client's user what an
@@ -830,26 +923,42 @@ impl AgentToMcpBridge {
         }
     }
 
-    /// The text a `tasks/update` carries, out of the responses to the input
-    /// requests `tasks/get` surfaced.
+    /// The task's question as input requests, for a client that answers them with
+    /// its next request. There is one, under [`Self::question_key`].
+    fn input_requests_for(task: &Task) -> InputRequests {
+        let question = ElicitRequest::new(Self::elicitation_for(task));
+        InputRequests::from([(
+            Self::question_key(task),
+            InputRequest::Elicitation(question),
+        )])
+    }
+
+    /// The key of the question a task waits on: the id of the message that asks
+    /// it, or that came last.
     ///
-    /// One question is asked at a time — the `input` key of
-    /// [`Self::convert_to_mcp_task`] — so the first response is the answer,
-    /// whatever the client keyed it under. An elicitation result answers with
-    /// `{action, content}`; a client that sends the bare string it would have
-    /// typed is taken at its word rather than refused, since the A2A task
-    /// receives text either way.
+    /// A key means one question for as long as the task lives. A client does not
+    /// show its user a question under a key it has answered, and a response that
+    /// arrives twice is not the answer to the next question.
+    fn question_key(task: &Task) -> String {
+        let asks = task.status.message.as_option().or(task.history.last());
+        asks.map(|message| message.message_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| "input".to_string())
+    }
+
+    /// The text of the user's answer, out of the response to a question.
+    ///
+    /// An elicitation result answers with `{action, content}`; a client that
+    /// sends the bare string it would have typed is taken at its word rather
+    /// than refused, since the A2A task receives text either way.
     ///
     /// `None` is a refusal: the elicitation was declined or cancelled, or the
-    /// responses carry nothing.
-    fn answer_from(responses: &InputResponses) -> Option<String> {
-        let value = responses
-            .get("input")
-            .or_else(|| responses.values().next())?;
-        if let Some(text) = value.as_str() {
+    /// response carries nothing.
+    fn answer_from(response: &serde_json::Value) -> Option<String> {
+        if let Some(text) = response.as_str() {
             return Some(text.to_string());
         }
-        let object = value.as_object()?;
+        let object = response.as_object()?;
         match object.get("action").and_then(serde_json::Value::as_str) {
             Some("accept") | None => {}
             Some(_) => return None,
@@ -862,67 +971,84 @@ impl AgentToMcpBridge {
             .or_else(|| Some(content.to_string()))
     }
 
+    /// The output schema of the skill a task is for, if it declares one. The
+    /// messages in the task's history name the skill.
+    fn output_schema_of(&self, task: &Task) -> Option<&serde_json::Value> {
+        self.schemas
+            .get(&Self::skill_of(task)?)?
+            .output_schema
+            .as_ref()
+    }
+
     /// The A2A task as the tasks extension's `DetailedTask`: the state
     /// mapped, and what the state implies carried with it — the tool result
-    /// for a completed task, the failure for a failed one, the question for
-    /// one waiting on input.
+    /// for a task that has ended, the question for one waiting on input.
+    ///
+    /// A tool that failed has a result that says so, as it has in a call that
+    /// waits. The extension keeps `failed` for a request that ended in a JSON-RPC
+    /// error, which is a call the agent did not answer.
     fn convert_to_mcp_task(
+        &self,
         task: &a2a_rs::domain::Task,
     ) -> std::result::Result<DetailedTask, McpError> {
         use a2a_rs::domain::TaskState;
+        use buffa::enumeration::EnumValue::Known;
+
+        fn object(value: impl serde::Serialize) -> JsonObject {
+            serde_json::to_value(value)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default()
+        }
+
+        let payload = match task.status.state {
+            Known(TaskState::Failed) if Self::is_call_error(task) => {
+                let message = Self::status_text(task).unwrap_or_default();
+                TaskPayload::Failed {
+                    error: object(McpError::internal_error(message, None)),
+                }
+            }
+            Known(TaskState::Completed | TaskState::Failed | TaskState::Rejected) => {
+                let result = TaskResultConverter::task_to_result(task, self.output_schema_of(task))
+                    .map_err(|e| e.to_mcp_error())?;
+                TaskPayload::Completed {
+                    result: object(result),
+                }
+            }
+            Known(TaskState::Canceled) => TaskPayload::Cancelled,
+            Known(TaskState::InputRequired | TaskState::AuthRequired) => {
+                TaskPayload::InputRequired {
+                    input_requests: Self::input_requests_for(task),
+                }
+            }
+            _ => TaskPayload::Working,
+        };
+
         let updated_at_dt = task.status.timestamp_utc().unwrap_or_else(chrono::Utc::now);
         let updated_at = updated_at_dt.to_rfc3339();
-
-        let status = Self::map_task_state(&task.status.state);
+        let status = payload.status();
         let mut mcp_task =
             rmcp::model::Task::new(task.id.clone(), status, updated_at.clone(), updated_at);
         if let Some(text) = Self::status_text(task) {
             mcp_task = mcp_task.with_status_message(text);
         }
-
-        let payload = match task.status.state {
-            buffa::enumeration::EnumValue::Known(TaskState::Completed) => {
-                let result = TaskResultConverter::task_to_result(task, None)
-                    .map_err(|e| e.to_mcp_error())?;
-                let result = serde_json::to_value(result)
-                    .ok()
-                    .and_then(|v| v.as_object().cloned())
-                    .unwrap_or_default();
-                TaskPayload::Completed { result }
-            }
-            buffa::enumeration::EnumValue::Known(TaskState::Failed | TaskState::Rejected) => {
-                let message = Self::status_text(task).unwrap_or_else(|| "Task failed".to_string());
-                let error = serde_json::json!({
-                    "code": ErrorCode::INTERNAL_ERROR.0,
-                    "message": message,
-                });
-                TaskPayload::Failed {
-                    error: error.as_object().cloned().unwrap_or_default(),
-                }
-            }
-            buffa::enumeration::EnumValue::Known(TaskState::Canceled) => TaskPayload::Cancelled,
-            buffa::enumeration::EnumValue::Known(
-                TaskState::InputRequired | TaskState::AuthRequired,
-            ) => {
-                let mut input_requests = InputRequests::new();
-                input_requests.insert(
-                    "input".to_string(),
-                    InputRequest::Elicitation(ElicitRequest::new(Self::elicitation_for(task))),
-                );
-                TaskPayload::InputRequired { input_requests }
-            }
-            _ => TaskPayload::Working,
-        };
-
         Ok(DetailedTask::new(mcp_task, payload))
+    }
+
+    /// Whether [`Self::fail_task`] ended a task, and not the agent.
+    fn is_call_error(task: &Task) -> bool {
+        let says = task.status.message.as_option();
+        says.and_then(|message| message.metadata.as_option())
+            .is_some_and(|metadata| metadata.fields.contains_key(CALL_ERROR_METADATA_KEY))
     }
 
     /// The answer to a task's `InputRequired`, asked of the MCP client's user
     /// through elicitation — which is what `InputRequired` means: the agent
     /// has a question only the person can answer.
     ///
-    /// `None` when there is nobody to ask: the client did not declare the
-    /// elicitation capability, the request failed, or the user declined or
+    /// `None` for a client that is asked by [`Elicit::Result`], which answers
+    /// with its next request, and when there is nobody to ask: the client did
+    /// not declare elicitation, the request failed, or the user declined or
     /// cancelled. The caller then suspends the task and returns it with its
     /// id, which is what the bridge always did when sampling was unavailable
     /// and is now the only fallback. Sampling — asking the client's *model*
@@ -931,14 +1057,11 @@ impl AgentToMcpBridge {
     async fn ask_for_input(&self, task: &Task, drive: &Drive) -> Option<String> {
         let Drive::InRequest {
             peer,
-            can_elicit: true,
+            elicit: Some(Elicit::Request),
             ..
         } = drive
         else {
-            debug!(
-                "Task {} requires input and there is nobody this call can ask",
-                task.id
-            );
+            debug!("Task {} requires input this call cannot wait for", task.id);
             return None;
         };
 
@@ -977,6 +1100,10 @@ impl AgentToMcpBridge {
     /// `drive` says who is listening and what to do with a question; it is
     /// owned rather than borrowed from the request so this can be spawned and
     /// outlive the `tools/call` that started it.
+    ///
+    /// Where a task stands is looked at in one place, however it was heard of:
+    /// in the answer to a message, from an update, or by asking. An agent is
+    /// free to say it in any of them, and only in one.
     async fn call_skill(
         &self,
         skill_id: &str,
@@ -984,162 +1111,90 @@ impl AgentToMcpBridge {
         context_id: Option<&str>,
         parts: Vec<Part>,
         drive: Drive,
-    ) -> Result<CallToolResult> {
+    ) -> Result<Outcome> {
         debug!(
             "Calling A2A skill '{}' with {} part(s)",
             skill_id,
             parts.len()
         );
 
-        // Create an A2A message, naming the skill this call is for.
-        let message = Message::builder()
-            .role(Role::User)
-            .parts(parts)
-            .metadata(Self::skill_metadata(skill_id))
-            .message_id(uuid::Uuid::new_v4().to_string())
-            .build();
-
-        // Dispatch to the configured backend (HTTP or in-process).
-        let mut task = self
-            .backend
-            .invoke(task_id, &message, context_id)
-            .await
-            .map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))?;
-
-        debug!("A2A agent returned task: {}", task.id);
-        self.record(&task, &drive).await;
-
         let mut cancel_guard = TaskCancelGuard {
             backend: self.backend.clone(),
-            task_id: Some(task.id.clone()),
+            task_id: Some(task_id.to_string()),
         };
 
-        if !TaskResultConverter::is_task_final(&task) {
-            let stream_opt = self
-                .backend
-                .subscribe(&task.id)
-                .await
-                .map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))?;
+        let (mut task, mut updates) = match self.send(skill_id, task_id, context_id, parts).await {
+            Ok(sent) => sent,
+            Err(e) => {
+                // A message the agent refused started nothing, and the task it
+                // was for may be waiting for another.
+                cancel_guard.task_id = None;
+                return Err(e);
+            }
+        };
 
-            if let Some(mut stream) = stream_opt {
-                debug!("Subscribed to task stream for task: {}", task.id);
-                let mut last_progress: f64 = 0.0;
-                while let Some(item_res) = stream.next().await {
-                    let item =
-                        item_res.map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))?;
-                    match item {
-                        a2a_rs::StreamItem::Task(t) => {
-                            debug!("Stream initial task for {}: {:?}", t.id, t.status.state);
-                            task = t;
-                            self.record(&task, &drive).await;
-                            drive.progress(&task, &mut last_progress).await;
+        debug!("A2A agent returned task: {}", task.id);
+        cancel_guard.task_id = Some(task.id.clone());
+        self.record(&task, &drive).await;
 
-                            if task.status.state == a2a_rs::domain::TaskState::InputRequired
-                                && !self
-                                    .answer_input_required(&mut task, skill_id, task_id, &drive)
-                                    .await?
-                            {
-                                break;
-                            }
+        let answered = TaskResultConverter::is_task_final(&task);
+        let mut last_progress: f64 = 0.0;
+        let mut poll_count = 0;
+        while !TaskResultConverter::is_task_final(&task) {
+            if task.status.state == TaskState::InputRequired {
+                let Some(answer) = self.ask_for_input(&task, &drive).await else {
+                    debug!(
+                        "No input obtainable for task {}; leaving it for the caller",
+                        task.id
+                    );
+                    break;
+                };
+                let context_id = Self::context_of(&task);
+                let parts = vec![Part::text(answer)];
+                (task, updates) = self.send(skill_id, task_id, context_id, parts).await?;
+                self.record(&task, &drive).await;
+                continue;
+            }
+            // The agent may go on by itself once the user has signed in, and a
+            // task goes on listening for that. A call has to return: until it
+            // does, nobody has told the user to.
+            if task.status.state == TaskState::AuthRequired && drive.is_in_request() {
+                break;
+            }
 
-                            if TaskResultConverter::is_task_final(&task) {
-                                break;
-                            }
-                        }
-                        a2a_rs::StreamItem::StatusUpdate(event) => {
-                            debug!(
-                                "Stream status update for {}: {:?}",
-                                task.id, event.status.state
-                            );
-                            task.status = ::buffa::MessageField::some(event.status.clone());
-                            self.record(&task, &drive).await;
-                            drive.progress(&task, &mut last_progress).await;
-
-                            if task.status.state == a2a_rs::domain::TaskState::InputRequired
-                                && !self
-                                    .answer_input_required(&mut task, skill_id, task_id, &drive)
-                                    .await?
-                            {
-                                break;
-                            }
-
-                            if TaskResultConverter::is_task_final(&task) {
-                                break;
-                            }
-                        }
-                        a2a_rs::StreamItem::ArtifactUpdate(event) => {
-                            debug!(
-                                "Stream artifact update for {}: {}",
-                                task.id, event.artifact.artifact_id
-                            );
-                            if event.append.unwrap_or(false) {
-                                if let Some(existing) = task
-                                    .artifacts
-                                    .iter_mut()
-                                    .find(|a| a.artifact_id == event.artifact.artifact_id)
-                                {
-                                    existing.parts.extend(event.artifact.parts.clone());
-                                } else {
-                                    task.artifacts.push(event.artifact);
-                                }
-                            } else if let Some(pos) = task
-                                .artifacts
-                                .iter()
-                                .position(|a| a.artifact_id == event.artifact.artifact_id)
-                            {
-                                task.artifacts[pos] = event.artifact;
-                            } else {
-                                task.artifacts.push(event.artifact);
-                            }
-                            self.record(&task, &drive).await;
-                        }
+            if let Some(updates) = &mut updates {
+                let Some(update) = updates.next().await else {
+                    break;
+                };
+                match update.map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))? {
+                    a2a_rs::StreamItem::Task(now) => {
+                        task = now;
+                        drive.progress(&task, &mut last_progress).await;
+                    }
+                    a2a_rs::StreamItem::StatusUpdate(event) => {
+                        Self::apply_status(&mut task, event.status);
+                        drive.progress(&task, &mut last_progress).await;
+                    }
+                    a2a_rs::StreamItem::ArtifactUpdate(event) => {
+                        Self::apply_artifact(&mut task, event);
                     }
                 }
             } else {
-                debug!(
-                    "Streaming not supported, falling back to polling for task: {}",
-                    task.id
-                );
-                let mut last_state = task.status.state;
-                let mut poll_count = 0;
-                loop {
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                    poll_count += 1;
-                    drive.polled(poll_count).await;
-
-                    if let Ok(Some(updated_task)) = self.backend.get_task(&task.id).await {
-                        task = updated_task;
-                        self.record(&task, &drive).await;
-
-                        if task.status.state != last_state {
-                            debug!(
-                                "Polled task {} state changed to: {:?}",
-                                task.id, task.status.state
-                            );
-                            last_state = task.status.state;
-                        }
-
-                        if task.status.state == a2a_rs::domain::TaskState::InputRequired
-                            && !self
-                                .answer_input_required(&mut task, skill_id, task_id, &drive)
-                                .await?
-                        {
-                            break;
-                        }
-
-                        if TaskResultConverter::is_task_final(&task) {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+                poll_count += 1;
+                drive.polled(poll_count).await;
+                let Ok(Some(now)) = self.backend.get_task(&task.id).await else {
+                    break;
+                };
+                task = now;
             }
+            debug!("Task {} is now {:?}", task.id, task.status.state);
+            self.record(&task, &drive).await;
+        }
 
-            // Do a final query to fetch the full task history and final state if supported
-            if let Ok(Some(final_task)) = self.backend.get_task(&task.id).await {
-                task = final_task;
-            }
+        // Do a final query to fetch the full task history and final state if supported
+        if !answered && let Ok(Some(final_task)) = self.backend.get_task(&task.id).await {
+            task = final_task;
         }
 
         self.record(&task, &drive).await;
@@ -1147,59 +1202,105 @@ impl AgentToMcpBridge {
         // Defuse the cancel guard as the task has successfully completed/finished in this request
         cancel_guard.task_id = None;
 
-        // Convert task to MCP result
-        let output_schema = self
-            .schemas
-            .get(skill_id)
-            .and_then(|schema| schema.output_schema.as_ref());
-        let result = TaskResultConverter::task_to_result(&task, output_schema)?;
-
         info!(
             "A2A skill '{}' completed with state: {:?}",
             skill_id, task.status.state
         );
 
-        Ok(result)
+        self.outcome(skill_id, &task, &drive)
     }
 
-    /// A task that stopped to ask something: answered where there is somebody
-    /// to ask, parked where there is not.
+    /// What a call is answered with, now that its task has ended or stopped.
+    fn outcome(&self, skill_id: &str, task: &Task, drive: &Drive) -> Result<Outcome> {
+        if task.status.state == TaskState::InputRequired
+            && let Drive::InRequest {
+                elicit: Some(Elicit::Result),
+                ..
+            } = drive
+        {
+            return Ok(Outcome::Question(InputRequiredResult::new(
+                Some(Self::input_requests_for(task)),
+                Some(task.id.clone()),
+            )));
+        }
+        self.result_of(skill_id, task).map(Outcome::Result)
+    }
+
+    /// A task as the result of the tool that `skill_id` is served as.
+    fn result_of(&self, skill_id: &str, task: &Task) -> Result<CallToolResult> {
+        let output_schema = self
+            .schemas
+            .get(skill_id)
+            .and_then(|schema| schema.output_schema.as_ref());
+        TaskResultConverter::task_to_result(task, output_schema)
+    }
+
+    /// Go on with a call that was answered with the agent's question, now that
+    /// the client makes it again.
     ///
-    /// `true` when the answer went back to the agent and `task` now holds
-    /// what it said next, so the caller keeps driving. `false` when the
-    /// question stands — the client has no elicitation capability, the user
-    /// declined, or the call is a task, where `InputRequired` is a state the
-    /// client answers with `tasks/update` rather than a question the bridge
-    /// raises on its own.
-    async fn answer_input_required(
+    /// `task_id` is the `requestState` the question went out with. It has been
+    /// through the client, and says which task is meant and nothing more. A
+    /// client may name any task in a call's `task_id` argument, and this gives
+    /// it no more than that does. So where the backend cannot read tasks the
+    /// bridge goes by its own copy, and the agent decides whether it takes the
+    /// answer. An agent that says it has no such task would take the answer for
+    /// the first message of a new one.
+    async fn answer_question(
         &self,
-        task: &mut Task,
         skill_id: &str,
         task_id: &str,
-        drive: &Drive,
-    ) -> Result<bool> {
-        let Some(response_text) = self.ask_for_input(task, drive).await else {
-            debug!(
-                "No input obtainable for task {}; leaving it for the caller",
-                task.id
-            );
-            return Ok(false);
+        responses: &InputResponses,
+        drive: Drive,
+    ) -> std::result::Result<Outcome, McpError> {
+        let task = match self.read_task(task_id).await? {
+            Some(task) => Some(task),
+            None => self.tasks_cache.lock().await.get(task_id).cloned(),
         };
+        let task = task
+            .filter(|task| task.status.state.is_interrupted())
+            .ok_or_else(|| Self::task_not_waiting(task_id))?;
+        if let Some(asked) = Self::skill_of(&task)
+            && asked != skill_id
+        {
+            return Err(Self::task_held_by(task_id, &asked, skill_id));
+        }
 
-        let reply_msg = Message::builder()
+        let outcome = if let Some(response) = responses.get(&Self::question_key(&task)) {
+            if let Some(answer) = Self::answer_from(response) {
+                let context_id = Self::context_of(&task);
+                let parts = vec![Part::text(answer)];
+                self.call_skill(skill_id, task_id, context_id, parts, drive)
+                    .await
+            } else {
+                debug!("User declined to answer task {task_id}");
+                self.result_of(skill_id, &task).map(Outcome::Result)
+            }
+        } else {
+            debug!("No response to the question of task {task_id}; asking it again");
+            self.outcome(skill_id, &task, &drive)
+        };
+        outcome.map_err(|e| e.to_mcp_error())
+    }
+
+    /// Send the agent the user's next message on a task, naming the skill it is
+    /// for, and listen to what comes of it.
+    async fn send(
+        &self,
+        skill_id: &str,
+        task_id: &str,
+        context_id: Option<&str>,
+        parts: Vec<Part>,
+    ) -> Result<(Task, Option<TaskUpdates>)> {
+        let message = Message::builder()
             .role(Role::User)
-            .parts(vec![Part::text(response_text)])
+            .parts(parts)
             .metadata(Self::skill_metadata(skill_id))
             .message_id(uuid::Uuid::new_v4().to_string())
             .build();
-
-        *task = self
-            .backend
-            .invoke(task_id, &reply_msg, Self::context_of(task))
+        self.backend
+            .invoke_and_listen(task_id, &message, context_id)
             .await
-            .map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))?;
-        self.record(task, drive).await;
-        Ok(true)
+            .map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))
     }
 
     /// The drive for a call the request is waiting on.
@@ -1208,13 +1309,40 @@ impl AgentToMcpBridge {
     /// ride on each request rather than the handshake; `client_capabilities`
     /// reads either.
     fn in_request(ctx: &RequestContext<RoleServer>) -> Drive {
+        // The bridge asks with a form. A client that names no mode takes one,
+        // and a client that takes only links does not.
+        let takes_a_form = ctx
+            .client_capabilities()
+            .and_then(|capabilities| capabilities.elicitation)
+            .is_some_and(|modes| modes.form.is_some() || modes.url.is_none());
+        let by_result = ctx
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
         Drive::InRequest {
             peer: ctx.peer.clone(),
             progress: ctx.meta.get_progress_token(),
-            can_elicit: ctx
-                .client_capabilities()
-                .is_some_and(|caps| caps.elicitation.is_some()),
+            elicit: takes_a_form.then_some(if by_result {
+                Elicit::Result
+            } else {
+                Elicit::Request
+            }),
         }
+    }
+
+    /// Wait for `call` as long as the client waits for the answer to the
+    /// request it is for.
+    ///
+    /// rmcp leaves a handler running when its request is cancelled or its
+    /// connection ends, and says so on the request's token. Dropping the call
+    /// here is what cancels the A2A task.
+    async fn while_wanted<T>(
+        ctx: &RequestContext<RoleServer>,
+        call: impl Future<Output = T>,
+    ) -> std::result::Result<T, McpError> {
+        ctx.ct
+            .run_until_cancelled(call)
+            .await
+            .ok_or_else(|| McpError::internal_error("The request was cancelled", None))
     }
 
     /// Run the call, and answer either with its result or with the task it
@@ -1249,16 +1377,14 @@ impl AgentToMcpBridge {
                         return Err(Self::task_held_by(&task_id, held, &skill_id));
                     }
                 }
-                return match self
-                    .call_skill(
-                        &skill_id,
-                        &task_id,
-                        context_id.as_deref(),
-                        parts,
-                        Self::in_request(ctx),
-                    )
-                    .await
-                {
+                let call = self.call_skill(
+                    &skill_id,
+                    &task_id,
+                    context_id.as_deref(),
+                    parts,
+                    Self::in_request(ctx),
+                );
+                return match Self::while_wanted(ctx, call).await? {
                     Ok(result) => Ok(result.into()),
                     Err(e) => Err(e.to_mcp_error()),
                 };
@@ -1308,7 +1434,16 @@ impl AgentToMcpBridge {
             &ctx.peer,
         );
 
-        match tokio::time::timeout(grace, &mut handle).await {
+        let waited = match Self::while_wanted(ctx, tokio::time::timeout(grace, &mut handle)).await {
+            Ok(waited) => waited,
+            Err(cancelled) => {
+                // The client was not told the id it could cancel the task by.
+                handle.abort();
+                self.task_skills.lock().await.remove(&task_id);
+                return Err(cancelled);
+            }
+        };
+        match waited {
             Ok(Ok(Ok(result))) if self.has_settled(&task_id).await => Ok(result.into()),
             Ok(Ok(Ok(_))) => {
                 debug!("Task {task_id} stopped short of an answer; handing it to the client");
@@ -1341,7 +1476,7 @@ impl AgentToMcpBridge {
         context_id: Option<String>,
         parts: Vec<Part>,
         peer: &rmcp::service::Peer<RoleServer>,
-    ) -> tokio::task::JoinHandle<Result<CallToolResult>> {
+    ) -> tokio::task::JoinHandle<Result<Outcome>> {
         let driver = self.clone();
         let drive = Drive::AsTask { peer: peer.clone() };
         tokio::spawn(async move {
@@ -1380,11 +1515,16 @@ impl AgentToMcpBridge {
         if TaskResultConverter::is_task_final(&task) {
             return;
         }
-        let message = Message::builder()
+        let mut message = Message::builder()
             .role(Role::Agent)
             .parts(vec![Part::text(reason.to_string())])
             .message_id(uuid::Uuid::new_v4().to_string())
             .build();
+        message.metadata = serde_json::from_value(serde_json::json!({
+            CALL_ERROR_METADATA_KEY: true,
+        }))
+        .map(::buffa::MessageField::some)
+        .expect("a boolean is a valid Struct member");
         task.status = ::buffa::MessageField::some(a2a_rs::domain::TaskStatus::new(
             a2a_rs::domain::TaskState::Failed,
             Some(message),
@@ -1406,20 +1546,19 @@ impl AgentToMcpBridge {
     /// the bridge itself polls at as the one to poll it at.
     async fn as_task(&self, task_id: &str) -> CreateTaskResult {
         let cached = self.tasks_cache.lock().await.get(task_id).cloned();
-        let now = chrono::Utc::now().to_rfc3339();
-        let (status, message) = match &cached {
-            Some(task) => (
-                Self::map_task_state(&task.status.state),
-                Self::status_text(task),
+        let task = cached
+            .and_then(|task| self.convert_to_mcp_task(&task).ok())
+            .map(|detailed| detailed.task)
+            .unwrap_or_else(|| {
+                let now = chrono::Utc::now().to_rfc3339();
+                let status = rmcp::model::TaskStatus::Working;
+                rmcp::model::Task::new(task_id.to_string(), status, now.clone(), now)
+            });
+        CreateTaskResult::new(
+            task.with_poll_interval_ms(
+                u64::try_from(POLL_INTERVAL.as_millis()).unwrap_or(u64::MAX),
             ),
-            None => (rmcp::model::TaskStatus::Working, None),
-        };
-        let mut task = rmcp::model::Task::new(task_id.to_string(), status, now.clone(), now)
-            .with_poll_interval_ms(u64::try_from(POLL_INTERVAL.as_millis()).unwrap_or(u64::MAX));
-        if let Some(message) = message {
-            task = task.with_status_message(message);
-        }
-        CreateTaskResult::new(task)
+        )
     }
 
     /// The task as it now stands: cached, so `tasks/get` answers from it, and
@@ -1429,7 +1568,7 @@ impl AgentToMcpBridge {
             .lock()
             .await
             .insert(task.id.clone(), task.clone());
-        drive.task_changed(task).await;
+        drive.task_changed(self, task).await;
     }
 }
 
@@ -1555,6 +1694,13 @@ impl ServerHandler for AgentToMcpBridge {
                 }
             };
 
+            if let Some(task_id) = &params.request_state {
+                let responses = params.input_responses.unwrap_or_default();
+                let drive = Self::in_request(&ctx);
+                let call = self.answer_question(&skill_id, task_id, &responses, drive);
+                return Self::while_wanted(&ctx, call).await?.map(Into::into);
+            }
+
             let mut arguments = params.arguments.unwrap_or_default();
 
             let task_id = self.task_id_for(&skill_id, arguments.remove(TASK_ID_PROPERTY).as_ref());
@@ -1656,10 +1802,9 @@ impl ServerHandler for AgentToMcpBridge {
             };
 
             // Extract the message parameter from arguments
-            let message_text = request
-                .arguments
-                .as_ref()
-                .and_then(|args| args.get("message"))
+            let arguments = request.arguments.unwrap_or_default();
+            let message_text = arguments
+                .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
@@ -1671,33 +1816,25 @@ impl ServerHandler for AgentToMcpBridge {
                 ));
             }
 
-            let task_id = self.task_id_for(
-                &skill_id,
-                request
-                    .arguments
-                    .as_ref()
-                    .and_then(|args| args.get(TASK_ID_PROPERTY)),
-            );
-            let context_id = Self::named(
-                request
-                    .arguments
-                    .as_ref()
-                    .and_then(|args| args.get(CONTEXT_ID_PROPERTY)),
-            );
-
-            // Call the A2A agent skill
-            let tool_result = match self
-                .call_skill(
-                    &skill_id,
-                    &task_id,
-                    context_id.as_deref(),
-                    vec![Part::text(message_text.clone())],
-                    Self::in_request(&ctx),
-                )
-                .await
-            {
-                Ok(result) => result,
-                Err(e) => return Err(e.to_mcp_error()),
+            let drive = Self::in_request(&ctx);
+            let call = async {
+                if let Some(task_id) = &request.request_state {
+                    let responses = request.input_responses.unwrap_or_default();
+                    return self
+                        .answer_question(&skill_id, task_id, &responses, drive)
+                        .await;
+                }
+                // Call the A2A agent skill
+                let task_id = self.task_id_for(&skill_id, arguments.get(TASK_ID_PROPERTY));
+                let context_id = Self::named(arguments.get(CONTEXT_ID_PROPERTY));
+                let parts = vec![Part::text(message_text.clone())];
+                self.call_skill(&skill_id, &task_id, context_id.as_deref(), parts, drive)
+                    .await
+                    .map_err(|e| e.to_mcp_error())
+            };
+            let tool_result = match Self::while_wanted(&ctx, call).await?? {
+                Outcome::Result(result) => result,
+                Outcome::Question(question) => return Ok(question.into()),
             };
 
             // Convert tool result content to prompt messages
@@ -1913,7 +2050,7 @@ impl ServerHandler for AgentToMcpBridge {
                 McpError::invalid_params(format!("Task {} not found", request.task_id), None)
             })?;
 
-            Ok(GetTaskResult::new(Self::convert_to_mcp_task(&a2a_task)?))
+            Ok(GetTaskResult::new(self.convert_to_mcp_task(&a2a_task)?))
         }
     }
 
@@ -1928,6 +2065,10 @@ impl ServerHandler for AgentToMcpBridge {
     /// A declined or cancelled answer cancels the A2A task. The agent asked a
     /// question it cannot continue without, so leaving the task parked would
     /// leave it parked forever.
+    ///
+    /// A response to any other question than the one the task waits on is
+    /// acknowledged and ignored, as the extension has it: a client may send an
+    /// answer twice, and the agent may have asked something else since.
     fn update_task(
         &self,
         request: UpdateTaskParams,
@@ -1938,32 +2079,41 @@ impl ServerHandler for AgentToMcpBridge {
 
             let held = self.task_skills.lock().await.get(&request.task_id).cloned();
             let skill_id = match held {
-                Some(skill_id) => {
-                    let waiting = self
-                        .tasks_cache
-                        .lock()
-                        .await
-                        .get(&request.task_id)
-                        .is_some_and(|task| task.status.state.is_interrupted());
-                    if !waiting {
-                        return Err(Self::task_not_waiting(&request.task_id));
-                    }
-                    skill_id
-                }
+                Some(skill_id) => skill_id,
                 None => self.take_up(&request.task_id).await?,
             };
 
-            match Self::answer_from(&request.input_responses) {
+            let (answer, context_id) = {
+                let mut tasks_cache = self.tasks_cache.lock().await;
+                let task = tasks_cache
+                    .get_mut(&request.task_id)
+                    .filter(|task| task.status.state.is_interrupted())
+                    .ok_or_else(|| Self::task_not_waiting(&request.task_id))?;
+                let key = Self::question_key(task);
+                let Some(response) = request.input_responses.get(&key) else {
+                    warn!(
+                        "Task {} waits for an answer to '{key}', and is sent one to {:?}",
+                        request.task_id,
+                        request.input_responses.keys()
+                    );
+                    return Ok(());
+                };
+                let answer = Self::answer_from(response);
+                if answer.is_some() {
+                    // The question is answered now, however long the agent takes
+                    // to say what it makes of it.
+                    task.status = ::buffa::MessageField::some(a2a_rs::domain::TaskStatus::new(
+                        TaskState::Working,
+                        None,
+                    ));
+                }
+                (answer, Self::context_of(task).map(str::to_string))
+            };
+
+            match answer {
                 Some(answer) => {
                     // The answer goes on in the conversation the question
                     // was asked in.
-                    let context_id = self
-                        .tasks_cache
-                        .lock()
-                        .await
-                        .get(&request.task_id)
-                        .and_then(Self::context_of)
-                        .map(str::to_string);
                     self.spawn_driver(
                         skill_id,
                         request.task_id.clone(),
@@ -2128,5 +2278,28 @@ mod tests {
             assert!(value.get(envelope_key).is_none());
         }
         assert_eq!(value[SKILL_ID_METADATA_KEY], "refund");
+    }
+
+    /// A question is told from the one before it by the message that asks it, or
+    /// by the answer in between when the agent only sets the state.
+    #[test]
+    fn a_question_is_named_by_the_last_message() {
+        let message = |id: &str| Message::user_text("text".to_string(), id.to_string());
+        let key = |status: Option<Message>, history: &[&str]| {
+            let task = Task::builder()
+                .id("task".to_string())
+                .context_id("ctx".to_string())
+                .status(a2a_rs::domain::TaskStatus::new(
+                    TaskState::InputRequired,
+                    status,
+                ))
+                .history(history.iter().map(|id| message(id)).collect())
+                .build();
+            AgentToMcpBridge::question_key(&task)
+        };
+        assert_eq!(key(Some(message("asks")), &["call"]), "asks");
+        assert_eq!(key(None, &["call"]), "call");
+        assert_eq!(key(None, &["call", "answer"]), "answer");
+        assert_eq!(key(Some(message("")), &[]), "input");
     }
 }

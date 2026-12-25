@@ -122,29 +122,29 @@ project end to end*), set 2026-09-05.
         guards a context window stops guarding it. A blob's token cost is the
         provider's business (Gemini bills an image by tiles), so the estimate
         needs a per-media rule rather than a byte count.
-- [ ] **The bridge reports the caller's own question as progress.** korps
-      sets a task `Working` with the message the turn answers, as A2A
-      allows. `AgentToMcpBridge::status_text` joins a status message's text
-      whatever its role, so the first `notifications/progress` of every
-      call is the question the client just sent. korps's own relay skips a
-      status message from the user (its `tools.rs`, `relay`). Do the same
-      in `status_text`: progress and an elicitation's question are the
-      agent's. Done when a turn that starts `Working` with the user's
-      message sends no text in its first progress.
-- [ ] **A 2026-07-28 client is never asked what an agent needs.**
-      `AgentToMcpBridge::ask_for_input` answers a blocking call's
-      `InputRequired` with `create_elicitation`, a server-to-client request.
-      MCP 2026-07-28 removed those and rmcp 3.6 refuses to send one, so for a
-      client at that revision the elicitation fails and the task comes back
-      suspended with its id — the same as for a client with no elicitation
-      capability, even when it declared one. That revision's answer is an
-      `InputRequiredResult` on `tools/call`, carrying the question and the
-      task id as `requestState`, with the retry's `inputResponses` becoming
-      the next A2A message. `McpToA2ABridge` already speaks the client half.
-      Done when a discover client that declares elicitation gets the
-      agent's question from a blocking call, and `ask_for_input` no longer
-      tries a request it knows will be refused. Found on the rmcp 3.12
-      upgrade, 2026-11-30.
+- [ ] **A server does not know the tasks that `McpToA2ABridge` runs.**
+      The bridge returns the task of a tool call and stores it nowhere, so
+      `GetTask`, `SubscribeToTask` and `CancelTask` answer that it does not
+      exist, and its webhooks are not called. `ResponderMessageHandler` does all
+      of that for an agent that only replies, and drops the work when its task is
+      cancelled, which is what the bridge's cancel guards wait for. The bridge
+      could be given a store and do the same around a call. What is in the way is
+      that a call can bring artifacts, and a `Responder` returns a message and a
+      state.
+- [x] **The bridge reports the caller's own question as progress.** Done
+      2026-12-25: `AgentToMcpBridge::status_text` skips a status message from
+      the user, so a turn that starts `Working` with one sends no text in its
+      first progress, and an elicitation asks only what the agent asked. The
+      same mistake was in the result, where it cost the answer: see
+      `CHANGELOG.md`. `tests/agent_answer_test.rs` covers both in one call.
+- [x] **A 2026-07-28 client is never asked what an agent needs.** Done
+      2026-12-25: `Drive::InRequest` says how a client's user is asked, by a
+      request or by the call's result, and `ask_for_input` sends only the
+      first. A blocking `tools/call` or `prompts/get` at 2026-07-28 returns an
+      `InputRequiredResult` with the question and the task id as
+      `requestState`, and the answer of the call made again is the next A2A
+      message. `tests/stopped_task_test.rs` runs both revisions through the
+      same agent.
 
 ---
 
@@ -193,7 +193,9 @@ project end to end*), set 2026-09-05.
       turned a JSON-RPC error on the *streaming* path into an empty stream.
 - [x] Capture the matrix (which transports and SDKs interoperate) in the
       `a2acli` README — done, with the upstream commit it was run against.
-      gRPC is the gap: upstream serves it on `:50051`, we do not speak it.
+      gRPC was the gap. Done 2026-12-25: `HttpServer` answers it,
+      `HttpClient::grpc` speaks it, and both were crossed with the official
+      Python SDK.
 - [x] **A refused ConnectRPC subscription arrived as an empty stream** (#71).
       Fixed 2026-09-02: the refusal is in the END_STREAM envelope, which the
       client library parks in `ServerStream::error()` behind an `Ok(None)`, and
@@ -279,6 +281,31 @@ Real work, unscheduled. Each reshapes a surface and warrants its own pass.
         travels from the transport to the message handler, and a `tenant` field
         on it costs no new parameter. The task, notification and storage ports
         still take none.
+- [ ] **A stream cut before its first update cannot be resumed.** The task that
+      opens a stream carries no event id, so a client that loses the connection
+      while the agent is still thinking has nothing to send as `Last-Event-ID`.
+      It gets the task as it is now, and an artifact that was only streamed and
+      never kept is gone. The server knows the newest id when it opens the
+      stream and could put it on the task: an SSE `id:` for the JSON-RPC and
+      REST bindings, metadata over ConnectRPC. Done when a stream that is cut
+      right after the task resumes with everything since.
+- [ ] **A stream opens when the agent is done, if it works inside the call.** For
+      a handler that does not say `outlives_request`, `send_streaming_message`
+      waits for `process_message` to return, and then sends the finished task and
+      everything that was announced on the way at once. The stream could carry the
+      call along instead and open at the first update; a client that hangs up
+      would still drop both. But the finished task that comes first today also has
+      what the handler stored and never announced, such as an artifact, and a
+      stream that opens early has to add that at the end. Done when a client sees
+      an update while the handler that announced it is still running.
+- [ ] **A webhook that does not answer holds up the task.** Delivery is awaited
+      where an update is announced, so every update waits for the slowest of
+      the task's webhooks: 7 s for one that refuses the connection, 127 s for
+      one that never answers (30 s four times, and the waits between them).
+      Delivering in the background would free the task and lose what is not yet
+      delivered when the process stops; a table of what is still to send would
+      keep it. Done when a webhook that never answers does not delay a task, and
+      what a restart does to an update nobody has received is decided.
 - [ ] **AP2 expansion (`a2a-ap2`).** Full support for the AP2 primitives
       (Payment Request, Receipt); bridge AP2 with native LLM tool calling so a
       model can request and verify payments; tests and error handling for the

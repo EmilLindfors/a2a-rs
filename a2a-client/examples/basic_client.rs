@@ -1,85 +1,50 @@
-//! Basic HTTP client example
+//! Sends a message to an agent and shows what it answers.
 //!
-//! This example demonstrates how to use the WebA2AClient to send messages
-//! to an A2A agent and retrieve task information.
+//! # Running the example
 //!
-//! # Running the Example
-//!
-//! 1. Start an A2A agent (e.g., the reimbursement agent):
+//! 1. Start an agent, such as the one from `a2a-rs` that repeats what it is told:
 //!    ```bash
-//!    cd ../korps
-//!    cargo run -p korps --features reimbursement-agent --bin reimbursement_demo
+//!    cargo run -p a2a-rs --example jsonrpc_server --features jsonrpc-server
 //!    ```
 //!
-//! 2. Run this example:
+//! 2. Run this example with the agent's address:
 //!    ```bash
-//!    cargo run --example basic_client
+//!    cargo run -p a2a-web-client --example basic_client -- http://localhost:8137
 //!    ```
 
 use a2a_client::WebA2AClient;
-use a2a_rs::domain::{Message, Part, SendCompletion};
+use a2a_client::components::MessageView;
+use a2a_rs::domain::{Message, SendCompletion};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    println!("Starting basic A2A client example");
+    let agent = std::env::args().nth(1);
+    let agent = agent.unwrap_or_else(|| "http://localhost:8080".to_string());
 
-    // Create a client using the builder pattern
-    let client = WebA2AClient::builder()
-        .http_url("http://localhost:8080")
-        .build();
-
-    println!("Created HTTP client for http://localhost:8080");
-
-    // Create a simple message using the builder
-    let message = Message::builder()
-        .message_id(uuid::Uuid::new_v4().to_string())
-        .role(a2a_rs::domain::Role::User)
-        .parts(vec![Part::text(
-            "Hello! I'd like to submit an expense reimbursement.".to_string(),
-        )])
-        .build();
-
-    println!("Sending message to agent...");
+    // The agent's card says how to talk to it.
+    let client = WebA2AClient::auto_connect(&agent).await?;
+    println!(
+        "Talking to the agent at {agent} over {}",
+        client.transport.protocol()
+    );
 
     // `None` starts a new conversation: the server names the task and sends the
-    // id back on the response.
-    match client
+    // id back on the response. `WhenSettled` waits for the agent to finish it.
+    let id = uuid::Uuid::new_v4().to_string();
+    let message = Message::user_text("Hello!".to_string(), id);
+    let task = client
         .transport
         .send_task_message(None, &message, None, None, SendCompletion::WhenSettled)
-        .await
-    {
-        Ok(task) => {
-            println!("✓ Message sent successfully!");
-            println!("  Task ID: {}", task.id);
-            println!("  State: {:?}", task.status.state);
-            println!("  Message count: {}", task.history.len());
+        .await?;
+    println!("Task {} is {:?}", task.id, task.status.state);
 
-            // Retrieve the task to see the agent's response
-            println!("Retrieving task to see agent response...");
-            match client.transport.get_task(&task.id, None).await {
-                Ok(updated_task) => {
-                    println!("✓ Retrieved task successfully!");
-                    let history = &updated_task.history;
-                    println!("  Conversation has {} messages", history.len());
-                    if let Some(last_msg) = history.last() {
-                        println!("  Last message role: {:?}", last_msg.role);
-                        if let Some(text) = last_msg.parts.first().and_then(|p| p.get_text()) {
-                            println!("  Agent says: {}", text);
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Failed to retrieve task: {}", e);
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!("Failed to send message: {}", e);
-            return Err(e.into());
-        }
+    // The agent keeps the conversation, which can be asked for later.
+    let task = client.transport.get_task(&task.id, None).await?;
+    println!("The conversation so far:");
+    for message in task.history {
+        let message = MessageView::from_message(message);
+        println!("  {}: {}", message.role, message.content);
     }
-
-    println!("Example completed successfully!");
 
     Ok(())
 }

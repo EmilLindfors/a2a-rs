@@ -18,11 +18,12 @@ use crate::adapter::business::push_notification::{
 use crate::adapter::business::push_notification::HttpPushNotificationSender;
 #[cfg(not(feature = "http-client"))]
 use crate::adapter::business::push_notification::NoopPushNotificationSender;
+use crate::adapter::storage::page::{PagePosition, unknown_page_token};
 use crate::domain::{
     A2AError, Access, Artifact, Caller, ContextClaim, ContextId, ContextState, Conversation,
-    Digest, Message, ReadRefresh, Remembered, RetentionPolicy, Seq, SequencedMessage, StateKey,
-    StateScope, Swept, Task, TaskId, TaskPushNotificationConfig, TaskState, TaskStateExt,
-    VersionedTask,
+    Digest, ListTasksParams, ListTasksResult, Message, ReadRefresh, Remembered, RetentionPolicy,
+    Seq, SequencedMessage, StateKey, StateScope, Swept, Task, TaskId, TaskPushNotificationConfig,
+    TaskState, TaskStateExt, VersionedTask,
 };
 use crate::port::{
     AsyncContextOwnership, AsyncContextStateStore, AsyncConversationStore,
@@ -60,9 +61,9 @@ pub struct InMemoryTaskStorage {
     ///
     /// The lock order is `tasks` → `versions` → `conversations` → `digests` →
     /// `context_owners` → `context_state` → `context_touched` →
-    /// `principal_touched`. `update_status` takes the first three in that order
-    /// and [`sweep`](AsyncRetention::sweep) takes all of them; every other
-    /// caller takes one at a time.
+    /// `principal_touched`. Whatever sets a status holds the first while it takes
+    /// each of the others it needs, and [`sweep`](AsyncRetention::sweep) takes all
+    /// of them; every other caller takes one at a time.
     pub(crate) conversations: Arc<Mutex<HashMap<String, Vec<SequencedMessage>>>>,
     /// Appended digests, keyed by context id. Newest wins on load, by watermark
     /// rather than by position, since two concurrent compactions can append out
@@ -132,7 +133,10 @@ impl InMemoryTaskStorage {
         }
     }
 
-    /// Create a new task storage with a custom push notification sender
+    /// Create a new task storage with a custom push notification sender.
+    ///
+    /// `HttpPushNotificationSender::public_only` is the one for an agent that is
+    /// open to others.
     pub fn with_push_sender(push_sender: impl PushNotificationSender + 'static) -> Self {
         let push_registry = PushNotificationRegistry::new(push_sender);
 
@@ -202,6 +206,28 @@ impl InMemoryTaskStorage {
             .entry(context_id.to_string())
             .or_default()
             .push(SequencedMessage { seq, message });
+    }
+
+    /// Set the status of `task`, and all that follows from it: its next version,
+    /// the message in its context's conversation, and the context not being idle.
+    ///
+    /// Every way to set a status comes through here, with `task` borrowed from the
+    /// locked `tasks`. Each used to do its own part of this, and two of them left
+    /// the conversation out.
+    async fn set_status(
+        &self,
+        task: &mut Task,
+        state: TaskState,
+        message: Option<Message>,
+    ) -> VersionedTask {
+        task.update_status(state, message.clone());
+        let version = self.bump_version(&task.id).await;
+        // Only messages: a status that carries none has nothing to record.
+        if let Some(message) = message {
+            self.append_to_conversation(&task.context_id, message).await;
+        }
+        self.touch_context(&task.context_id).await;
+        VersionedTask::new(task.clone(), version)
     }
 
     /// Record that `context_id` was written to, for the retention sweep.
@@ -554,27 +580,10 @@ impl AsyncTaskLifecycle for InMemoryTaskStorage {
             .get_mut(task_id)
             .ok_or_else(|| A2AError::TaskNotFound(task_id.to_string()))?;
 
-        let context_id = task.context_id.clone();
-        let logged = message.clone();
-
-        // Update the task status with the optional message
-        task.update_status(state, message);
-        let updated = task.clone();
-        self.bump_version(task_id).await;
-
-        // The same message goes onto the context's conversation log, which is
-        // what a later turn reads back as history. Only messages: a status
-        // transition carrying none has nothing to record.
-        if let Some(message) = logged {
-            self.append_to_conversation(&context_id, message).await;
-        }
-        drop(tasks_guard);
-        self.touch_context(&context_id).await;
-
         // Persistence only: announcing the change to streaming subscribers is
         // the orchestration layer's job (see `TaskStatusBroadcast`), not a side
         // effect of the mutator.
-        Ok(updated)
+        Ok(self.set_status(task, state, message).await.task)
     }
 
     async fn exists(&self, id: &TaskId) -> Result<bool, A2AError> {
@@ -604,20 +613,18 @@ impl AsyncTaskLifecycle for InMemoryTaskStorage {
         let task_id = id.as_str();
         let mut tasks_guard = self.tasks.lock().await;
 
-        let Some(task) = tasks_guard.get(task_id) else {
+        let Some(task) = tasks_guard.get_mut(task_id) else {
             return Err(A2AError::TaskNotFound(task_id.to_string()));
         };
-
-        let mut updated_task = task.clone();
 
         // Anything that has not finished can be canceled — a queued
         // (`Submitted`) task most of all, and an `InputRequired` one, where
         // cancelling is how a client says "never mind". See
         // `TaskState::is_cancelable`.
-        if !updated_task.status.state.is_cancelable() {
+        if !task.status.state.is_cancelable() {
             return Err(A2AError::TaskNotCancelable(format!(
                 "Task {} has already finished in state {:?} and cannot be canceled",
-                task_id, updated_task.status.state
+                task_id, task.status.state
             )));
         }
 
@@ -630,21 +637,15 @@ impl AsyncTaskLifecycle for InMemoryTaskStorage {
             ))],
             message_id: uuid::Uuid::new_v4().to_string(),
             task_id: task_id.to_string(),
-            context_id: updated_task.context_id.clone(),
+            context_id: task.context_id.clone(),
             ..Default::default()
         };
 
-        // Update the status with the cancellation message to track in history
-        updated_task.update_status(TaskState::Canceled, Some(cancel_message));
-        let context_id = updated_task.context_id.clone();
-        tasks_guard.insert(task_id.to_string(), updated_task.clone());
-        self.bump_version(task_id).await;
-        drop(tasks_guard);
-        self.touch_context(&context_id).await;
-
         // Persistence only: the orchestration layer announces the cancellation
         // to streaming subscribers (see `TaskStatusBroadcast`).
-        Ok(updated_task)
+        let state = TaskState::Canceled;
+        let canceled = self.set_status(task, state, Some(cancel_message)).await;
+        Ok(canceled.task)
     }
 }
 
@@ -701,14 +702,14 @@ impl AsyncTaskVersioning for InMemoryTaskStorage {
         message: Option<Message>,
     ) -> Result<VersionedTask, A2AError> {
         let task_id = id.as_str();
-        // Lock order: tasks, then versions — the compare-and-swap holds both so
-        // the check and the bump are atomic against every other mutator.
+        // Every mutator holds `tasks` until it has bumped the version, so the one
+        // checked here is the one `set_status` goes on from.
         let mut tasks_guard = self.tasks.lock().await;
         let task = tasks_guard
             .get_mut(task_id)
             .ok_or_else(|| A2AError::TaskNotFound(task_id.to_string()))?;
-        let mut versions = self.versions.lock().await;
-        let current = versions.get(task_id).copied().unwrap_or(0);
+        let current = self.versions.lock().await.get(task_id).copied();
+        let current = current.unwrap_or(0);
         if current != expected {
             return Err(A2AError::VersionConflict {
                 id: task_id.to_string(),
@@ -716,186 +717,126 @@ impl AsyncTaskVersioning for InMemoryTaskStorage {
                 actual: current,
             });
         }
-        task.update_status(state, message);
-        let new_version = current + 1;
-        versions.insert(task_id.to_string(), new_version);
-        Ok(VersionedTask::new(task.clone(), new_version))
+        Ok(self.set_status(task, state, message).await)
     }
 }
 
 #[async_trait]
 impl AsyncTaskQuery for InMemoryTaskStorage {
-    async fn list(
-        &self,
-        params: &crate::domain::ListTasksParams,
-    ) -> Result<crate::domain::ListTasksResult, A2AError> {
-        use crate::domain::ListTasksResult;
-
-        let tasks_guard = self.tasks.lock().await;
-
-        // Filter tasks based on parameters
-        let mut filtered_tasks: Vec<_> = tasks_guard
-            .values()
-            .filter(|task| {
-                // Filter by context_id if provided
-                if let Some(ref context_id) = params.context_id
-                    && &task.context_id != context_id
-                {
-                    return false;
-                }
-
-                // Filter by status if provided
-                if let Some(ref status) = params.status
-                    && &task.status.state != status
-                {
-                    return false;
-                }
-
-                // Filter by status_timestamp_after if provided
-                if let Some(status_timestamp_after) = &params.status_timestamp_after
-                    && let Ok(after_dt) =
-                        chrono::DateTime::parse_from_rfc3339(status_timestamp_after)
-                    && let Some(timestamp) = task.status.timestamp_utc()
-                    && timestamp <= after_dt.with_timezone(&chrono::Utc)
-                {
-                    return false;
-                }
-
-                true
+    async fn list(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError> {
+        let page_size = params.page_limit();
+        let history_limit = params.history_limit()?;
+        let since = params.status_since()?;
+        let after = PagePosition::requested(params)?
+            .map(|position| match position.at.parse::<DateTime<Utc>>() {
+                Ok(at) => Ok((at, position.id)),
+                Err(_) => Err(unknown_page_token()),
             })
-            .cloned()
+            .transpose()?;
+
+        let tasks = self.tasks.lock().await;
+        let mut listed: Vec<(DateTime<Utc>, &Task)> = tasks
+            .values()
+            // Every status this store writes has a time. One without would be
+            // the oldest there is, which is also where the epoch sorts.
+            .map(|task| (task.status.timestamp_utc().unwrap_or_default(), task))
+            .filter(|(at, task)| {
+                params
+                    .context_id
+                    .as_ref()
+                    .is_none_or(|context_id| task.context_id == *context_id)
+                    && params.status.is_none_or(|state| task.status.state == state)
+                    && since.is_none_or(|since| *at >= since)
+            })
+            .collect();
+        let total_size = listed.len();
+
+        // Newest first, and by descending id where two share a time.
+        listed.sort_unstable_by(|a, b| (b.0, &b.1.id).cmp(&(a.0, &a.1.id)));
+
+        let start = after.map_or(0, |(after, id)| {
+            listed.partition_point(|(at, task)| (*at, &task.id) >= (after, &id))
+        });
+        let rest = &listed[start..];
+        let page = &rest[..rest.len().min(page_size as usize)];
+
+        let next_page_token = match page.last() {
+            Some((at, task)) if page.len() < rest.len() => PagePosition {
+                at: at.to_rfc3339(),
+                id: task.id.clone(),
+            }
+            .to_token(),
+            _ => String::new(),
+        };
+        let tasks = page
+            .iter()
+            .map(|(_, task)| {
+                let mut task = task.with_limited_history(Some(history_limit));
+                if !params.include_artifacts.unwrap_or(false) {
+                    task.artifacts.clear();
+                }
+                task
+            })
             .collect();
 
-        // Sort by timestamp (most recent first)
-        filtered_tasks.sort_by(|a, b| {
-            let a_time = a
-                .status
-                .timestamp_utc()
-                .map(|t| t.timestamp_millis())
-                .unwrap_or(0);
-            let b_time = b
-                .status
-                .timestamp_utc()
-                .map(|t| t.timestamp_millis())
-                .unwrap_or(0);
-            b_time.cmp(&a_time)
-        });
-
-        let total_size = filtered_tasks.len() as i32;
-
-        // Handle pagination
-        let page_size = params.page_size.unwrap_or(50).clamp(1, 100) as usize;
-        let page_start = if let Some(ref token) = params.page_token {
-            // Parse page token as a number (simple implementation)
-            token.parse::<usize>().unwrap_or(0)
-        } else {
-            0
-        };
-
-        let page_end = (page_start + page_size).min(filtered_tasks.len());
-        let has_more = page_end < filtered_tasks.len();
-
-        // Get the page of tasks
-        let mut page_tasks: Vec<_> = filtered_tasks[page_start..page_end].to_vec();
-
-        // Apply history length limit
-        let history_length = params.history_length.unwrap_or(0);
-        for task in &mut page_tasks {
-            *task = task.with_limited_history(Some(history_length as u32));
-
-            // Remove artifacts if not requested
-            if !params.include_artifacts.unwrap_or(false) {
-                task.artifacts.clear();
-            }
-        }
-
-        // Generate next page token
-        let next_page_token = if has_more {
-            page_end.to_string()
-        } else {
-            String::new()
-        };
-
         Ok(ListTasksResult {
-            tasks: page_tasks,
-            total_size,
-            page_size: page_size as i32,
+            tasks,
+            total_size: total_size.try_into().unwrap_or(i32::MAX),
+            page_size,
             next_page_token,
         })
     }
 }
 
-// AsyncNotificationManager implementation.
-//
-// In-memory storage keeps a single config per task in the push-notification
-// registry, so the multi-config CRUD surface is expressed in those terms.
 #[async_trait]
 impl AsyncNotificationManager for InMemoryTaskStorage {
     async fn set_config(
         &self,
         config: &TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        #[cfg(feature = "tracing")]
-        tracing::info!(
-            task_id = %config.task_id,
-            url = %config.url,
-            "🚀 Registering push notification config for task"
-        );
-
-        // Register with the push notification registry
+        // Before anything is said of the task: one that is missing is made for the
+        // webhook of a message, and is not wanted if the webhook is refused.
+        self.push_notification_registry.check(config)?;
+        // Held until the webhook is set, or a sweep could take the task in
+        // between and leave the webhook behind.
+        let tasks = self.tasks.lock().await;
+        if !tasks.contains_key(&config.task_id) {
+            return Err(A2AError::TaskNotFound(config.task_id.clone()));
+        }
         self.push_notification_registry
             .register(&config.task_id, config.clone())
-            .await?;
-
-        #[cfg(feature = "tracing")]
-        tracing::info!(
-            task_id = %config.task_id,
-            "✅ Push notification config registered successfully"
-        );
-
-        Ok(config.clone())
+            .await
     }
 
     async fn get_config(
         &self,
         params: &crate::domain::GetTaskPushNotificationConfigParams,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        match self
-            .push_notification_registry
-            .get_config(&params.id)
+        let wanted = params.push_notification_config_id.as_deref();
+        self.push_notification_registry
+            .configs(&params.id)
             .await?
-        {
-            Some(config) => Ok(config),
-            None => Err(A2AError::PushNotificationNotSupported),
-        }
+            .into_iter()
+            .find(|config| wanted.is_none_or(|id| config.id == id))
+            .ok_or_else(|| params.not_found())
     }
 
     async fn list_configs(
         &self,
         params: &crate::domain::ListTaskPushNotificationConfigsParams,
     ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
-        // In-memory storage supports one config per task; return it as a
-        // single-item vec (or empty if none registered).
-        match self
-            .push_notification_registry
-            .get_config(&params.id)
-            .await?
-        {
-            Some(config) => Ok(vec![config]),
-            None => Ok(vec![]),
-        }
+        self.push_notification_registry.configs(&params.id).await
     }
 
     async fn delete_config(
         &self,
         params: &crate::domain::DeleteTaskPushNotificationConfigParams,
     ) -> Result<(), A2AError> {
-        // In-memory storage keeps a single config per task, so config_id is
-        // not used for lookup. Idempotent per the v1.0.0 spec.
-        self.push_notification_registry
-            .unregister(&params.id)
-            .await?;
-        Ok(())
+        let registry = &self.push_notification_registry;
+        match params.push_notification_config_id.as_str() {
+            "" => registry.unregister(&params.id).await,
+            id => registry.unregister_config(&params.id, id).await,
+        }
     }
 }
 

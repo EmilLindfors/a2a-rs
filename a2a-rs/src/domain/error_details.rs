@@ -1,12 +1,13 @@
-//! Typed error details, surfaced in the JSON-RPC `error.data` array.
+//! Typed error details, surfaced in the JSON-RPC `error.data` array and the
+//! HTTP+JSON `error.details` one.
 //!
 //! The A2A spec (following the Go/C#/Python SDKs) carries machine-readable error
-//! details as a list of Google-RPC `Any`-shaped objects in `error.data`. Each
-//! entry is tagged by an `@type` URL (`type.googleapis.com/google.rpc.*`). We
-//! model the two A2A actually uses — [`ErrorDetail::BadRequest`] for field-level
-//! validation failures and [`ErrorDetail::ErrorInfo`] for a stable machine
-//! `reason` code — as plain serde types so the adapter layer can attach them
-//! without hand-writing JSON, and the client can round-trip them back.
+//! details as a list of Google-RPC `Any`-shaped objects. Each entry is tagged by
+//! an `@type` URL (`type.googleapis.com/google.rpc.*`). We model the two A2A
+//! actually uses — [`ErrorDetail::BadRequest`] for field-level validation
+//! failures and [`ErrorDetail::ErrorInfo`] for a stable machine `reason` code —
+//! as plain serde types so the adapter layer can attach them without
+//! hand-writing JSON, and the client can round-trip them back.
 //!
 //! These are pure domain value objects: no I/O, no framework types. The
 //! [`A2AError`](crate::domain::A2AError) ⇄ wire mapping lives in the transport
@@ -46,7 +47,7 @@ impl FieldViolation {
 pub struct ErrorInfo {
     /// Stable reason code, unique within `domain`.
     pub reason: String,
-    /// Logical owner of the reason namespace (always `"a2a-rs"` here).
+    /// Logical owner of the reason namespace: [`A2A_DOMAIN`] or [`DOMAIN`].
     pub domain: String,
     /// Additional structured context; omitted from the wire when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -63,6 +64,12 @@ impl ErrorInfo {
         }
     }
 
+    /// Put the reason in another namespace (builder-style).
+    pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
+        self.domain = domain.into();
+        self
+    }
+
     /// Attach a metadata key/value pair (builder-style).
     pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.insert(key.into(), value.into());
@@ -70,10 +77,15 @@ impl ErrorInfo {
     }
 }
 
-/// The `domain` namespace for every [`ErrorInfo`] this crate emits.
+/// The `domain` of a reason that is the protocol's own. The specification has a
+/// server name an A2A error this way, and a client may look for nothing else.
+pub const A2A_DOMAIN: &str = "a2a-protocol.org";
+
+/// The `domain` of a reason that is this crate's own, for an error the protocol
+/// has no name for.
 pub const DOMAIN: &str = "a2a-rs";
 
-/// One typed entry of the JSON-RPC `error.data` array.
+/// One typed entry of the `error.data` or `error.details` array.
 ///
 /// Serializes as a Google-RPC `Any`: an `@type` discriminator plus the payload
 /// fields inline (`{"@type": "…/google.rpc.ErrorInfo", "reason": …}`), exactly

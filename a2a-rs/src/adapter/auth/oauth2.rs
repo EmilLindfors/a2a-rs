@@ -23,6 +23,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "auth")]
+use crate::adapter::error::describe_error;
 use crate::{
     adapter::auth::Credential,
     domain::{
@@ -117,6 +119,25 @@ fn oauth_http(
                 .map_err(|e| HttpClientError::Request(format!("invalid response: {e}")))
         })
     }
+}
+
+/// How long the authorization server or the OIDC provider gets to answer. A request
+/// to the agent is waiting for it.
+#[cfg(feature = "auth")]
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The client for calls to the server that says who a caller is.
+///
+/// It follows no redirects. The endpoint is named by configuration or by the
+/// provider's own metadata, and a redirect would send what the call carries
+/// somewhere else.
+#[cfg(feature = "auth")]
+fn provider_client() -> Result<reqwest::Client, A2AError> {
+    reqwest::ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(ANSWER_TIMEOUT)
+        .build()
+        .map_err(|e| A2AError::Internal(format!("Failed to build HTTP client: {}", e)))
 }
 
 /// Where and how to ask the authorization server about a token.
@@ -258,12 +279,10 @@ impl OAuth2Authenticator {
     ///
     /// Redirects are not followed, for the same reason OIDC discovery does not
     /// follow them: the endpoint is named by configuration and a redirect would
-    /// send the client credentials somewhere else.
+    /// send the client credentials somewhere else. A server that has not answered
+    /// after ten seconds is taken not to vouch for the token.
     pub fn with_introspection(mut self, url: IntrospectionUrl) -> Result<Self, A2AError> {
-        let http = reqwest::ClientBuilder::new()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| A2AError::Internal(format!("Failed to build HTTP client: {}", e)))?;
+        let http = provider_client()?;
         self.introspection = Some(Introspection { url, http });
         Ok(self)
     }
@@ -302,7 +321,7 @@ impl OAuth2Authenticator {
             .map_err(|e| {
                 A2AError::Internal(format!(
                     "OAuth2 token introspection failed: {}",
-                    crate::adapter::error::describe_transport_error(&e)
+                    describe_error(&e)
                 ))
             })?;
 
@@ -331,12 +350,13 @@ impl OAuth2Authenticator {
 
         // `sub` first, since that is the identity that outlives the token.
         // `client_id` is the honest subject of a client-credentials token,
-        // which has no end user at all.
-        let subject = claims
-            .sub
-            .clone()
-            .or_else(|| claims.username.clone())
-            .or_else(|| claims.client_id.clone())
+        // which has no end user at all. An empty one names nobody, and a server
+        // that sends it does so for every token that has none.
+        let subject = [&claims.sub, &claims.username, &claims.client_id]
+            .into_iter()
+            .flatten()
+            .find(|subject| !subject.is_empty())
+            .cloned()
             .ok_or_else(|| {
                 A2AError::Internal(
                     "OAuth2 token introspection named no subject (`sub`, `username` or \
@@ -450,44 +470,38 @@ impl Authenticator for OAuth2Authenticator {
 struct SigningKeys {
     jwks_uri: JsonWebKeySetUrl,
     http: reqwest::Client,
-    state: RwLock<KeyState>,
-}
-
-#[cfg(feature = "auth")]
-struct KeyState {
-    set: CoreJsonWebKeySet,
-    fetched_at: Instant,
+    set: RwLock<CoreJsonWebKeySet>,
+    /// When the provider last answered, or failed to. Held while it is being asked,
+    /// so that whoever needs the new keys meanwhile waits for that one answer.
+    asked_at: futures::lock::Mutex<Instant>,
 }
 
 #[cfg(feature = "auth")]
 impl SigningKeys {
     fn current(&self) -> CoreJsonWebKeySet {
-        self.read().set.clone()
-    }
-
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, KeyState> {
         // A panic while holding the lock leaves the last fetched set behind,
         // which is still the best answer available.
-        self.state.read().unwrap_or_else(|e| e.into_inner())
+        self.set.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Fetch the set again, unless that happened within `min_interval`. `None`
-    /// means the caller should keep the answer it has.
-    async fn refetch(&self, min_interval: Duration) -> Result<Option<CoreJsonWebKeySet>, A2AError> {
-        if self.read().fetched_at.elapsed() < min_interval {
-            return Ok(None);
+    /// The set as the provider has it now, or as it was if the provider has been
+    /// asked within `min_interval`.
+    async fn refetch(&self, min_interval: Duration) -> Result<CoreJsonWebKeySet, A2AError> {
+        let mut asked_at = self.asked_at.lock().await;
+        if asked_at.elapsed() < min_interval {
+            return Ok(self.current());
         }
 
-        let set = CoreJsonWebKeySet::fetch_async(&self.jwks_uri, &oauth_http(self.http.clone()))
-            .await
-            .map_err(|e| {
-                A2AError::Internal(format!("Failed to fetch the OIDC provider's keys: {}", e))
-            })?;
-
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        state.set = set.clone();
-        state.fetched_at = Instant::now();
-        Ok(Some(set))
+        let http = oauth_http(self.http.clone());
+        let answer = CoreJsonWebKeySet::fetch_async(&self.jwks_uri, &http).await;
+        // Only now, so that a caller who hangs up halfway is not counted.
+        *asked_at = Instant::now();
+        let set = answer.map_err(|e| {
+            let why = describe_error(&e);
+            A2AError::Internal(format!("Failed to fetch the OIDC provider's keys: {why}"))
+        })?;
+        *self.set.write().unwrap_or_else(|e| e.into_inner()) = set.clone();
+        Ok(set)
     }
 }
 
@@ -533,7 +547,8 @@ pub struct OpenIdConnectAuthenticator {
     /// authorize_url reconstruction.
     client_id: ClientId,
     /// Optional client secret. Its presence decides whether the verifier is a
-    /// confidential-client one, which is what admits shared-secret signatures.
+    /// confidential-client one, which is what admits shared-secret signatures,
+    /// from a provider that says it makes them.
     client_secret: Option<ClientSecret>,
     /// The issuer an ID token has to name.
     issuer: IssuerUrl,
@@ -564,18 +579,16 @@ impl OpenIdConnectAuthenticator {
         client_secret: Option<ClientSecret>,
         redirect_url: RedirectUrl,
     ) -> Result<Self, A2AError> {
-        // Discover OpenID Connect provider metadata.
-        // Disable redirects to prevent SSRF during OIDC discovery.
-        let http_client = reqwest::ClientBuilder::new()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| A2AError::Internal(format!("Failed to build HTTP client: {}", e)))?;
+        let http_client = provider_client()?;
         let provider_metadata = CoreProviderMetadata::discover_async(
             issuer_url.clone(),
             &oauth_http(http_client.clone()),
         )
         .await
-        .map_err(|e| A2AError::Internal(format!("Failed to discover OIDC provider: {}", e)))?;
+        .map_err(|e| {
+            let why = describe_error(&e);
+            A2AError::Internal(format!("Failed to discover OIDC provider: {why}"))
+        })?;
 
         let scheme = SecurityScheme::open_id_connect(
             issuer_url.as_str().to_string(),
@@ -585,10 +598,8 @@ impl OpenIdConnectAuthenticator {
         let keys = SigningKeys {
             jwks_uri: provider_metadata.jwks_uri().clone(),
             http: http_client,
-            state: RwLock::new(KeyState {
-                set: provider_metadata.jwks().clone(),
-                fetched_at: Instant::now(),
-            }),
+            set: RwLock::new(provider_metadata.jwks().clone()),
+            asked_at: futures::lock::Mutex::new(Instant::now()),
         };
 
         Ok(Self {
@@ -620,6 +631,12 @@ impl OpenIdConnectAuthenticator {
         id_token: &'t CoreIdToken,
         keys: CoreJsonWebKeySet,
     ) -> Result<&'t CoreIdTokenClaims, ClaimsVerificationError> {
+        // The provider says what it signs with. Left to itself, the verifier takes
+        // RS256 and nothing else.
+        let algorithms = self
+            .provider_metadata
+            .id_token_signing_alg_values_supported()
+            .clone();
         let verifier = match &self.client_secret {
             Some(secret) => CoreIdTokenVerifier::new_confidential_client(
                 self.client_id.clone(),
@@ -632,7 +649,8 @@ impl OpenIdConnectAuthenticator {
                 self.issuer.clone(),
                 keys,
             ),
-        };
+        }
+        .set_allowed_algs(algorithms);
 
         id_token.claims(&verifier, any_nonce)
     }
@@ -672,25 +690,24 @@ impl Authenticator for OpenIdConnectAuthenticator {
         })?;
 
         let mut failure = match self.verified(&id_token, self.keys.current()) {
-            Ok(claims) => return Ok(principal_from(claims)),
+            Ok(claims) => return principal_from(claims),
             Err(e) => e,
         };
 
         // Signed by a key we have not seen: the provider may have rotated since
         // discovery. Ask once for the current set, and let the second answer
         // stand whichever way it goes.
-        if is_missing_key(&failure)
-            && let Some(rotated) = self.keys.refetch(self.key_refetch_interval).await?
-        {
-            match self.verified(&id_token, rotated) {
-                Ok(claims) => return Ok(principal_from(claims)),
+        if is_missing_key(&failure) {
+            let current = self.keys.refetch(self.key_refetch_interval).await?;
+            match self.verified(&id_token, current) {
+                Ok(claims) => return principal_from(claims),
                 Err(e) => failure = e,
             }
         }
 
         Err(A2AError::Internal(format!(
             "Invalid OpenID Connect ID token: {}",
-            failure
+            describe_error(&failure)
         )))
     }
 
@@ -713,11 +730,14 @@ impl Authenticator for OpenIdConnectAuthenticator {
 
 /// What the agent knows about the caller, from the claims the provider signed.
 #[cfg(feature = "auth")]
-fn principal_from(claims: &CoreIdTokenClaims) -> AuthPrincipal {
-    let mut principal = AuthPrincipal::new(
-        claims.subject().as_str().to_string(),
-        "openidconnect".to_string(),
-    );
+fn principal_from(claims: &CoreIdTokenClaims) -> Result<AuthPrincipal, A2AError> {
+    let subject = claims.subject().as_str();
+    if subject.is_empty() {
+        return Err(A2AError::Internal(
+            "Invalid OpenID Connect ID token: the token names no subject (`sub`)".to_string(),
+        ));
+    }
+    let mut principal = AuthPrincipal::new(subject.to_string(), "openidconnect".to_string());
 
     principal = principal.with_attribute("iss".to_string(), claims.issuer().as_str().to_string());
     principal = principal.with_attribute(
@@ -731,7 +751,7 @@ fn principal_from(claims: &CoreIdTokenClaims) -> AuthPrincipal {
         principal =
             principal.with_attribute("preferred_username".to_string(), username.to_string());
     }
-    principal
+    Ok(principal)
 }
 
 /// OAuth2/OIDC token extractor

@@ -14,19 +14,17 @@ use crate::port::streaming_handler::{SeqEvent, UpdateEvent};
 pub const DEFAULT_CAPACITY: usize = 256;
 
 /// One task's retained tail.
+///
+/// It grows with what the task says instead of starting out at the full
+/// capacity, because it is kept for as long as the task is and most tasks say
+/// only a few things.
+#[derive(Default)]
 struct TaskLog {
     next_id: u64,
     events: VecDeque<SeqEvent>,
 }
 
 impl TaskLog {
-    fn new(capacity: usize) -> Self {
-        Self {
-            next_id: 0,
-            events: VecDeque::with_capacity(capacity),
-        }
-    }
-
     fn append(&mut self, event: UpdateEvent, capacity: usize) -> SeqEvent {
         self.next_id += 1;
         let seq = SeqEvent::new(self.next_id, event);
@@ -93,7 +91,7 @@ impl AsyncEventLog for InMemoryEventLog {
         let mut guard = self.tasks.lock().await;
         Ok(guard
             .entry(task_id.to_string())
-            .or_insert_with(|| TaskLog::new(self.capacity))
+            .or_default()
             .append(event, self.capacity))
     }
 
