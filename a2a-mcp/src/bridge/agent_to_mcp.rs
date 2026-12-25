@@ -660,11 +660,11 @@ impl Drive {
     /// notification is built and sent by hand. The body is the same
     /// `DetailedTask` `tasks/get` would return at this moment, which is what
     /// the extension specifies.
-    async fn task_changed(&self, task: &Task) {
+    async fn task_changed(&self, bridge: &AgentToMcpBridge, task: &Task) {
         let Self::AsTask { peer } = self else {
             return;
         };
-        let detailed = match AgentToMcpBridge::convert_to_mcp_task(task) {
+        let detailed = match bridge.convert_to_mcp_task(task) {
             Ok(detailed) => detailed,
             Err(e) => {
                 debug!("Task {} could not be described to the client: {e}", task.id);
@@ -877,11 +877,19 @@ impl AgentToMcpBridge {
             .or_else(|| Some(content.to_string()))
     }
 
+    /// The output schema of the skill a task is for, if it declares one. The
+    /// messages in the task's history name the skill.
+    fn output_schema_of(&self, task: &Task) -> Option<&serde_json::Value> {
+        let skill_id = task.history.iter().rev().find_map(Self::skill_id_of)?;
+        self.schemas.get(&skill_id)?.output_schema.as_ref()
+    }
+
     /// The A2A task as the tasks extension's `DetailedTask`: the state
     /// mapped, and what the state implies carried with it — the tool result
     /// for a completed task, the failure for a failed one, the question for
     /// one waiting on input.
     fn convert_to_mcp_task(
+        &self,
         task: &a2a_rs::domain::Task,
     ) -> std::result::Result<DetailedTask, McpError> {
         use a2a_rs::domain::TaskState;
@@ -897,7 +905,7 @@ impl AgentToMcpBridge {
 
         let payload = match task.status.state {
             buffa::enumeration::EnumValue::Known(TaskState::Completed) => {
-                let result = TaskResultConverter::task_to_result(task, None)
+                let result = TaskResultConverter::task_to_result(task, self.output_schema_of(task))
                     .map_err(|e| e.to_mcp_error())?;
                 let result = serde_json::to_value(result)
                     .ok()
@@ -1444,7 +1452,7 @@ impl AgentToMcpBridge {
             .lock()
             .await
             .insert(task.id.clone(), task.clone());
-        drive.task_changed(task).await;
+        drive.task_changed(self, task).await;
     }
 }
 
@@ -1928,7 +1936,7 @@ impl ServerHandler for AgentToMcpBridge {
                 McpError::invalid_params(format!("Task {} not found", request.task_id), None)
             })?;
 
-            Ok(GetTaskResult::new(Self::convert_to_mcp_task(&a2a_task)?))
+            Ok(GetTaskResult::new(self.convert_to_mcp_task(&a2a_task)?))
         }
     }
 
