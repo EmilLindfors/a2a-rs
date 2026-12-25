@@ -53,6 +53,13 @@ type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, A2AError>> + Se
 /// none and leaves the stream open.
 const REPLAY_WAIT: Duration = Duration::from_secs(5);
 
+/// How long an agent may say nothing before it is asked again.
+///
+/// A connection that died without a word, as when a computer slept or a router
+/// forgot it, looks the same as an agent that has no news, and the ConnectRPC
+/// client has no way to tell. Asking again costs one request and is right for both.
+const SILENCE: Duration = Duration::from_secs(5 * 60);
+
 /// Subscribe to a task's updates with automatic reconnect + backoff.
 ///
 /// The returned stream forwards [`StreamEvent`]s until the task reaches a
@@ -62,6 +69,11 @@ const REPLAY_WAIT: Duration = Duration::from_secs(5);
 /// server replays the missed tail. After `policy.max_retries` consecutive failed
 /// reconnects it yields a final error, which says why the last one failed, and
 /// ends.
+///
+/// It re-subscribes as well when it has heard nothing for five minutes, since the
+/// connection may have died without a word. That does not count as a failure. The
+/// agent's answer to it opens with the task as it is, so a task that is quiet for
+/// long is seen unchanged now and then.
 ///
 /// An agent that turns the subscription down is not asked again: its answer,
 /// such as [`A2AError::TaskNotFound`], is the one error the stream yields.
@@ -129,7 +141,11 @@ impl Subscription {
                 return self.end(Err(self.gave_up()));
             }
             let failure = match self.receive().await {
-                Ok(event) => return Some(Ok(event)),
+                Ok(Some(event)) => return Some(Ok(event)),
+                Ok(None) => {
+                    self.inner = None;
+                    continue;
+                }
                 Err(_) if self.finished => break,
                 Err(failure) => failure,
             };
@@ -160,7 +176,8 @@ impl Subscription {
     }
 
     /// The next event off the connection, opening one first if there is none.
-    async fn receive(&mut self) -> Result<StreamEvent, A2AError> {
+    /// `None` is a connection that has been silent for too long to trust it.
+    async fn receive(&mut self) -> Result<Option<StreamEvent>, A2AError> {
         let inner = match &mut self.inner {
             Some(inner) => inner,
             None => {
@@ -177,12 +194,11 @@ impl Subscription {
             }
         };
 
-        let next = if self.finished {
-            tokio::time::timeout(REPLAY_WAIT, inner.next())
-                .await
-                .unwrap_or(None)
-        } else {
-            inner.next().await
+        let wait = if self.finished { REPLAY_WAIT } else { SILENCE };
+        let next = match tokio::time::timeout(wait, inner.next()).await {
+            Ok(next) => next,
+            Err(_) if self.finished => None,
+            Err(_) => return Ok(None),
         };
         let event = next.unwrap_or_else(|| {
             Err(A2AError::Internal(
@@ -204,7 +220,7 @@ impl Subscription {
                 self.done = true;
             }
         }
-        Ok(event)
+        Ok(Some(event))
     }
 
     /// The task as the agent has it now.

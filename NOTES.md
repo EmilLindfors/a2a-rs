@@ -413,6 +413,12 @@ client sets a default: a request with one answer brings its timeout along, and a
 subscription has to be opened in that time and then has none. It took this long
 to be seen because `subscribe_resilient` reconnects, resumes and says nothing.
 
+What the deadline did do was notice a connection that had died without a word.
+That is now said as what it is: `subscribe_resilient` subscribes again after five
+minutes of silence. It cannot be left to the socket, because `connectrpc`'s client
+has no TCP keepalive and no way to ask for it (reqwest, under the JSON-RPC
+client, turns it on by itself).
+
 **An answer without a task is a completed task without an id.** (2026-12-25)
 
 `Transport::send_task_message` returns a `Task`, and an agent is free to answer

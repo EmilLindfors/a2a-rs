@@ -357,6 +357,47 @@ async fn a_finished_task_ends_the_stream_even_if_the_agent_does_not() {
     assert_eq!(count, 1);
 }
 
+/// A connection that has died without a word looks like an agent that has
+/// nothing to say. Asking again is right for both, and is not a failure: this
+/// policy allows none.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_has_gone_quiet_is_opened_again() {
+    let transport = FakeTransport {
+        inner: Arc::new(FakeInner {
+            scripts: Mutex::new(
+                vec![
+                    Some(vec![Ok(working(1))]),
+                    Some(vec![]),
+                    Some(vec![]),
+                    Some(vec![Ok(terminal_task())]),
+                ]
+                .into(),
+            ),
+            hold_open: true,
+            ..Default::default()
+        }),
+    };
+    let mut stream =
+        subscribe_resilient(Arc::new(transport.clone()), "t", None, None, fast_policy(0));
+
+    let hour = Duration::from_secs(60 * 60);
+    let items = tokio::time::timeout(hour, collect(&mut stream))
+        .await
+        .expect("the subscription went on listening to a dead connection");
+
+    assert_eq!(items.len(), 2);
+    let resumed_from = Some("1".to_string());
+    assert_eq!(
+        transport.seen_resume(),
+        [
+            None,
+            resumed_from.clone(),
+            resumed_from.clone(),
+            resumed_from
+        ]
+    );
+}
+
 async fn collect(stream: &mut EventStream) -> Vec<StreamItem> {
     let mut out = Vec::new();
     while let Some(item) = stream.next().await {
