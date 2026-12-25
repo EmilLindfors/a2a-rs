@@ -100,8 +100,8 @@ jobs:
   postgres:
     name: PostgreSQL storage
     runs-on: ubuntu-latest
-    # The SQLite half of `SqlxTaskStorage` runs in the job above. This is the
-    # other backend, and it is the one that needs a server: the schema, the two
+    # Both halves of `SqlxTaskStorage`. SQLite needs only the feature that the
+    # job above leaves off. PostgreSQL needs a server: the schema, the two
     # upserts, the placeholder rewrite, the retention sweep and every column the
     # driver decodes are per-dialect, and nothing else proves them.
     services:
@@ -132,6 +132,14 @@ jobs:
         # clippy but do not run there. Run them here, where `full` is already
         # built for the PostgreSQL test targets.
         run: cargo test -p a2a-rs --features full --locked --lib
+
+      - name: Run the suites that need SQLite
+        # Empty or nearly so in the workspace test job, for the same reason.
+        run: >-
+          cargo test -p a2a-rs --features full --locked
+          --test sqlx_storage_test --test context_state_test
+          --test durable_event_log_test --test storage_parity_test
+          --test agent_caller_test
 
       - name: Run the PostgreSQL storage tests
         env:
