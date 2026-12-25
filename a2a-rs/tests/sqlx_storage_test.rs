@@ -305,6 +305,57 @@ mod sqlx_tests {
         Ok(())
     }
 
+    /// Two conversations of one agent write to one file. SQLite refuses a
+    /// transaction that has read and then wants to write while another writes,
+    /// and does so at once, whatever the busy timeout: `database is locked`. A
+    /// file, because connections share an in-memory database in another way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_state_writes_wait_for_each_other() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use a2a_rs::domain::Remembered;
+
+        let file = std::env::temp_dir().join(format!("a2a-state-{}.db", Uuid::new_v4()));
+        let config = DatabaseConfig::builder()
+            .url(format!("sqlite:{}?mode=rwc", file.display()))
+            .max_connections(8)
+            .build();
+        let storage = Arc::new(SqlxStorageBuilder::from_config(&config).connect().await?);
+
+        let mut writers = tokio::task::JoinSet::new();
+        for n in 0..8 {
+            let storage = storage.clone();
+            writers.spawn(async move {
+                let context = cid(&format!("c{n}"));
+                let mut previous = None;
+                for turn in 0..25 {
+                    let turn = turn.to_string();
+                    let wrote = storage
+                        .remember(&context, Caller::Anonymous, &key("turns"), &turn)
+                        .await?;
+                    assert_eq!(
+                        wrote,
+                        match previous.replace(turn) {
+                            None => Remembered::Stored,
+                            Some(previous) => Remembered::Replaced { previous },
+                        }
+                    );
+                }
+                Ok::<_, A2AError>(())
+            });
+        }
+        let mut refused = Vec::new();
+        while let Some(result) = writers.join_next().await {
+            if let Err(e) = result? {
+                refused.push(e.to_string());
+            }
+        }
+        for end in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+        }
+        assert!(refused.is_empty(), "{refused:?}");
+        Ok(())
+    }
+
     /// An agent with no authenticator has no principal to claim with, and its
     /// conversations stay readable. Refusing here would break every
     /// unauthenticated deployment.
