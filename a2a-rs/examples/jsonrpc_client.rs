@@ -5,8 +5,8 @@
 //! transport from the interfaces it advertises ([`connect`] +
 //! [`default_registry`]), and fall back to a direct [`JsonRpcClient`] if the card
 //! can't be fetched or negotiated. Then it drives the negotiated
-//! [`Transport`](a2a_rs::Transport) port through a full task lifecycle: send a
-//! message, read the task back, subscribe to its SSE stream, and cancel it.
+//! [`Transport`](a2a_rs::Transport) port through two tasks: one is sent, read
+//! back and followed over SSE until it is done, and the other is canceled.
 //!
 //! Start the server in one terminal:
 //! ```sh
@@ -18,8 +18,6 @@
 //! cargo run -p a2a-rs --example jsonrpc_client --features jsonrpc-client
 //! cargo run -p a2a-rs --example jsonrpc_client --features jsonrpc-client -- http://127.0.0.1:8137
 //! ```
-
-use std::time::Duration;
 
 use futures::StreamExt;
 
@@ -46,15 +44,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // 2. Send a message — the server creates (or updates) the task and echoes it.
+    // 2. Send a message. The agent makes a task of it, and `WhenCreated` has it
+    //    answer with the task right away, while it is still at work.
+    let hello = Message::user_text("hello".to_string(), "m1".to_string());
     let task = transport
-        .send_task_message(
-            None,
-            &Message::user_text("hello".to_string(), "m1".to_string()),
-            None,
-            None,
-            SendCompletion::WhenSettled,
-        )
+        .send_task_message(None, &hello, None, None, SendCompletion::WhenCreated)
         .await?;
     println!("📨 sent message; task id = {}", task.id);
 
@@ -62,30 +56,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fetched = transport.get_task(&task.id, None).await?;
     println!("📥 get_task → state {:?}", fetched.status.state);
 
-    // 4. Subscribe to the task's SSE stream and print the first few events. The
-    //    first event is the initial task snapshot; live updates follow.
+    // 4. Follow the task over SSE. The first event is the task as it is now, live
+    //    updates come after it, and the stream ends with the task.
+    println!("📡 following the task…");
     let mut stream = transport.subscribe_to_task(&task.id, None, None).await?;
-    println!("📡 subscribing (up to 3 events / 5s)…");
-    for _ in 0..3 {
-        match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
-            Ok(Some(Ok(event))) => match &event.item {
-                StreamItem::Task(t) => {
-                    println!("   • snapshot: task {} ({:?})", t.id, t.status.state)
+    while let Some(event) = stream.next().await {
+        match event?.item {
+            StreamItem::Task(t) => println!("   • snapshot: {:?}", t.status.state),
+            StreamItem::StatusUpdate(u) => {
+                println!("   • status: {:?}", u.status.state);
+                for text in u.status.message.parts.iter().filter_map(|p| p.get_text()) {
+                    println!("     {text}");
                 }
-                StreamItem::StatusUpdate(u) => println!("   • status: {:?}", u.status.state),
-                StreamItem::ArtifactUpdate(_) => println!("   • artifact update"),
-            },
-            Ok(Some(Err(e))) => {
-                println!("   • stream error: {e}");
-                break;
             }
-            Ok(None) => break, // stream ended
-            Err(_) => break,   // timed out waiting for the next event
+            StreamItem::ArtifactUpdate(_) => println!("   • artifact update"),
         }
     }
-    drop(stream);
 
-    // 5. Cancel the task.
+    // 5. Send another and cancel it before it is done.
+    let again = Message::user_text("never mind".to_string(), "m2".to_string());
+    let task = transport
+        .send_task_message(None, &again, None, None, SendCompletion::WhenCreated)
+        .await?;
     let canceled = transport.cancel_task(&task.id).await?;
     println!("🛑 canceled; final state {:?}", canceled.status.state);
 

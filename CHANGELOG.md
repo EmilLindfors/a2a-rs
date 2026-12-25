@@ -261,6 +261,8 @@ they were written with. Released sections below are untouched.
 
 - **A new stream is not reported as one that lost events (`a2a-rs`)**: every message sent and every first subscription logged a warning, "event log no longer covers the requested resume point", though neither had asked to resume anything. Only a client that resumes and has missed something is logged now.
 
+- **The examples run (`a2a-rs`)**: `jsonrpc_client` ended in an error and `http_client_server` in "Client failed", because each followed or canceled a task that its echo agent had already finished. `jsonrpc_server` gave its adapter another streaming handler than its agent, so a subscriber would have heard nothing. The agent takes a second over its answer now, both are composed as in the README, and CI runs all of them.
+
 - **An error reads the same on both sides (`a2a-rs`)**: the message on the wire starts with what the error is, and the client put the same in front of it again, so a refused cancel read "Task not cancelable: Task not cancelable: …". `A2AError::TaskNotCancelable` and the others now hold the text they held in the agent. Another SDK's message is left as it came.
   - An error of the agent's own, `A2AError::JsonRpc { code, message, data }`, was sent as "JSON-RPC error: -32050 - out of credit", and its `data` was replaced. Both go out as the agent gave them, which is also how an agent passes on the error of an agent it asked.
 

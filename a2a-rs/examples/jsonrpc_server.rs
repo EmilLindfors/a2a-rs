@@ -33,55 +33,60 @@ use std::sync::Arc;
 
 use axum::{Json, Router, extract::State, response::IntoResponse, routing::get};
 
+use a2a_rs::adapter::business::ResponderMessageHandler;
 use a2a_rs::adapter::{
-    InMemoryTaskStorage, JsonRpcAdapter, SimpleAgentInfo, jsonrpc_router, rest_router,
-    streaming::InMemoryStreamingHandler,
+    InMemoryStreamingHandler, InMemoryTaskStorage, JsonRpcAdapter, SimpleAgentInfo, jsonrpc_router,
+    rest_router,
 };
 use a2a_rs::services::server::AgentInfoProvider;
 
 mod common;
-use common::SimpleAgentHandler;
+use common::SlowEcho;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = "127.0.0.1:8137";
 
-    // 1. Inner application: an in-memory handler behind the JSON-RPC adapter.
-    //    The streaming backend is what makes `SendStreamingMessage` and
-    //    `SubscribeToTask` work — without it both methods answer
-    //    `UnsupportedOperation`, and this server exists for clients to point at.
-    let handler = SimpleAgentHandler::with_storage(InMemoryTaskStorage::new());
-    let adapter_card =
-        SimpleAgentInfo::new("jsonrpc-agent".to_string(), format!("http://{address}"));
-    let adapter = Arc::new(
-        JsonRpcAdapter::with_handler(handler, adapter_card)
-            .with_streaming_handler(InMemoryStreamingHandler::new()),
-    );
-
-    // 2. Agent card served for client transport negotiation. The primary
-    //    interface (from `new`) already advertises JSON-RPC at `base`; we add the
-    //    REST binding so an official client reading `supportedInterfaces` can
-    //    negotiate to either endpoint this server mounts.
+    // 1. Agent card served for client transport negotiation. The primary
+    //    interface advertises JSON-RPC at `base`; we add the REST binding so an
+    //    official client reading `supportedInterfaces` can negotiate to either
+    //    endpoint this server mounts.
     let base = format!("http://{address}");
-    let card_info = Arc::new(
-        SimpleAgentInfo::new("Example JSON-RPC A2A Agent".to_string(), base.clone())
-            .with_description("Wire-compatible JSON-RPC 2.0 + HTTP+JSON A2A server".to_string())
-            .with_streaming()
-            .with_preferred_transport("JSONRPC".to_string())
-            .add_interface(base, "HTTP+JSON".to_string())
-            .add_skill(
-                "echo".to_string(),
-                "Echo".to_string(),
-                Some("Echoes input".to_string()),
-                vec!["echo".to_string()],
-            ),
+    let card = SimpleAgentInfo::new("Example JSON-RPC A2A Agent".to_string(), base.clone())
+        .with_description("Wire-compatible JSON-RPC 2.0 + HTTP+JSON A2A server".to_string())
+        .with_streaming()
+        .with_preferred_transport("JSONRPC".to_string())
+        .add_interface(base, "HTTP+JSON".to_string())
+        .add_skill(
+            "echo".to_string(),
+            "Echo".to_string(),
+            Some("Echoes input".to_string()),
+            vec!["echo".to_string()],
+        );
+
+    // 2. Inner application: an in-memory agent behind the JSON-RPC adapter. The
+    //    streaming handler is what makes `SendStreamingMessage` and
+    //    `SubscribeToTask` work. The adapter and the agent have to share it: one
+    //    has the subscribers, and the other tells them.
+    let storage = InMemoryTaskStorage::new();
+    let streaming = InMemoryStreamingHandler::new();
+    let handler = ResponderMessageHandler::new(
+        storage.clone(),
+        streaming.clone(),
+        storage.push_notifier(),
+        SlowEcho,
+    );
+    let adapter = Arc::new(
+        JsonRpcAdapter::new(handler, storage.clone(), storage.clone(), card.clone())
+            .with_streaming_handler(streaming)
+            .with_push_notifier(storage.push_notifier()),
     );
 
     // 3. Composition at the edge: both transports + the agent card on one server.
     //    Each sub-router carries its own state, so they merge as `Router<()>`.
     let card_router = Router::new()
         .route("/.well-known/agent-card.json", get(agent_card))
-        .with_state(card_info);
+        .with_state(Arc::new(card));
     let app: Router = jsonrpc_router(adapter.clone())
         .merge(rest_router(adapter))
         .merge(card_router);

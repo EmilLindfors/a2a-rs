@@ -113,9 +113,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  ✅ Persistent data");
         println!("  ✅ Multi-process support");
         println!("  ✅ ACID transactions");
-        println!("  ✅ Supports SQLite, PostgreSQL, MySQL");
+        println!("  ✅ Supports SQLite and PostgreSQL");
         println!("  ❌ Requires database setup");
-        println!("  ❌ Slightly slower than in-memory");
+        println!("  ❌ Slower: every change is written to the database");
         println!();
     }
 

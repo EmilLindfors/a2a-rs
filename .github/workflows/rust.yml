@@ -143,6 +143,22 @@ jobs:
         # No `--test`: a list of files leaves out the next one.
         run: cargo test -p a2a-rs --features full --locked
 
+      # The step above only compiles them, and they are what a reader copies.
+      - name: Run the a2a-rs examples
+        run: |
+          cargo build -p a2a-rs --features full --locked --examples
+          cd target/debug/examples
+          for example in quickstart http_client_server builder_patterns \
+            v03_security_example sqlx_storage_demo storage_comparison; do
+            echo "::group::$example"
+            timeout 60 "./$example"
+            echo "::endgroup::"
+          done
+          ./jsonrpc_server &
+          curl --silent --show-error --retry 20 --retry-connrefused --retry-delay 1 \
+            http://127.0.0.1:8137/.well-known/agent-card.json
+          timeout 60 ./jsonrpc_client
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
