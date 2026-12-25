@@ -800,11 +800,9 @@ impl AgentToMcpBridge {
         .expect("a string value is a valid Struct")
     }
 
-    /// The text of a task's status message, if it has one with any.
+    /// The text of what the agent says in a task's status, if there is any.
     fn status_text(task: &a2a_rs::domain::Task) -> Option<String> {
-        task.status
-            .message
-            .as_option()
+        TaskResultConverter::status_message(task)
             .map(|msg| {
                 msg.parts
                     .iter()
@@ -813,6 +811,21 @@ impl AgentToMcpBridge {
                     .join("\n")
             })
             .filter(|text| !text.is_empty())
+    }
+
+    /// Bring the bridge's copy of a task up to date with a status the agent
+    /// sent, as [`Task::update_status`] does: what is said in a status is part of
+    /// the conversation, and the next status does not repeat it.
+    fn apply_status(task: &mut Task, status: a2a_rs::domain::TaskStatus) {
+        if let Some(message) = status.message.as_option()
+            && !task
+                .history
+                .iter()
+                .any(|m| m.message_id == message.message_id)
+        {
+            task.history.push(message.clone());
+        }
+        task.status = ::buffa::MessageField::some(status);
     }
 
     /// The elicitation that asks the MCP client's user what an
@@ -1053,7 +1066,7 @@ impl AgentToMcpBridge {
                                 "Stream status update for {}: {:?}",
                                 task.id, event.status.state
                             );
-                            task.status = ::buffa::MessageField::some(event.status.clone());
+                            Self::apply_status(&mut task, event.status);
                             self.record(&task, &drive).await;
                             drive.progress(&task, &mut last_progress).await;
 
