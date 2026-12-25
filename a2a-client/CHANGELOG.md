@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/EmilLindfors/a2a-rs/compare/a2a-web-client-v0.8.2...a2a-web-client-v0.9.0) - 2026-12-25
+
+### Documentation
+
+- *(a2a-web-client)* Describe the client there is
+
+### Fixed
+
+- *(a2a-web-client)* Count the characters of a preview, not its bytes
+- *(a2a-web-client)* Show what an agent says as text in the example page
+- *(a2a-web-client)* Tell a page about its task until it is over
+- *(a2a-rs)* A subscription ends when its task does, and says so when it is refused
+
 ## [0.8.2](https://github.com/EmilLindfors/a2a-rs/compare/a2a-web-client-v0.8.1...a2a-web-client-v0.8.2) - 2026-12-19
 
 ### Other

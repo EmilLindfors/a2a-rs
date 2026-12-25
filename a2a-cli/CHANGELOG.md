@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/EmilLindfors/a2a-rs/compare/a2acli-v0.8.11...a2acli-v0.9.0) - 2026-12-25
+
+### Added
+
+- *(a2a-rs)* Speak gRPC, as server and client
+
+### Documentation
+
+- *(a2acli)* Record the official Python client against our server
+
+### Fixed
+
+- *(a2a-rs)* A refusal says over every binding what the specification has it say
+- *(a2a-rs)* A subscription ends when its task does, and says so when it is refused
+- *(a2a-rs)* Our clients can call an agent on the official Python SDK
+
+### Other
+
+- Merge pull request #150 from EmilLindfors/claude/laughing-archimedes-f7e3qd
+
 ## [0.8.11](https://github.com/EmilLindfors/a2a-rs/compare/a2acli-v0.8.10...a2acli-v0.8.11) - 2026-12-25
 
 ### Other

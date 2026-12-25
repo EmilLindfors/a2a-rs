@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.6](https://github.com/EmilLindfors/a2a-rs/compare/a2a-mcp-v0.11.5...a2a-mcp-v0.11.6) - 2026-12-25
+
+### Documentation
+
+- Say what a server does not do for a handler
+
+### Fixed
+
+- *(a2a-mcp)* What a server says is part of the A2A conversation
+- *(a2a-mcp)* A tool that fails as a task has a result that says so
+- *(a2a-mcp)* Do not ask the A2A side again what it has answered
+- *(a2a-mcp)* Each question of a task has a key of its own
+- *(a2a-mcp)* Ask a 2026-07-28 client what the agent needs
+- *(a2a-mcp)* A tool call does not wait for what the agent has already said
+- *(a2a-mcp)* A tool call its client gives up stops the agent
+- *(a2a-mcp)* A typed tool that becomes a task keeps its structured result
+- *(a2a-mcp)* A tool's answer is what the agent said, not the question
+- *(a2a-rs)* A handler's checks and changes to a message are made
+
+### Other
+
+- Merge branch 'master' into claude/laughing-archimedes-f7e3qd
+- Drop dependencies that nothing uses
+- *(a2a-mcp)* Watch a long tool call on the paused clock
+
 ## [0.11.5](https://github.com/EmilLindfors/a2a-rs/compare/a2a-mcp-v0.11.4...a2a-mcp-v0.11.5) - 2026-12-19
 
 ### Added
