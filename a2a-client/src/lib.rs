@@ -110,6 +110,7 @@
 
 pub mod components;
 pub mod error;
+mod follow;
 pub mod utils;
 
 // Re-export commonly used types
@@ -292,9 +293,10 @@ impl WebA2AClient {
     /// beyond the A2A v1.0 spec: it works against an a2a-rs server and degrades
     /// gracefully (reconnect-from-current-state) against any spec-compliant one.
     ///
-    /// This is the reusable core that [`create_sse_stream`](components::create_sse_stream)
-    /// builds on; framework-agnostic, so non-Axum frontends can consume it
-    /// directly.
+    /// An agent that does not let anyone subscribe is not asked again: its
+    /// refusal is the one error of the stream. See
+    /// [`follow`](WebA2AClient::follow) for a stream that goes on without a
+    /// subscription.
     pub fn subscribe_resilient(
         &self,
         task_id: &str,
@@ -308,7 +310,34 @@ impl WebA2AClient {
             policy,
         )
     }
+
+    /// Everything there is to see of a task until it is over, whatever the agent
+    /// can do.
+    ///
+    /// This is [`subscribe_resilient`](WebA2AClient::subscribe_resilient) for as
+    /// long as the agent lets anyone subscribe. An agent without streaming does
+    /// not, and no agent does once the task has finished. The task is then read,
+    /// and read again every two seconds until it has finished, and each time it
+    /// has changed the stream yields it as a whole.
+    ///
+    /// The stream ends with the task, or with an error if the agent cannot be
+    /// reached or does not know the task. `last_event_id` is the last
+    /// [`StreamEvent::event_id`] the caller has had, if it has followed the task
+    /// before.
+    ///
+    /// This is what [`create_sse_stream`](components::create_sse_stream) sends to a
+    /// browser. It needs no web framework, so other frontends can use it directly.
+    pub fn follow(
+        &self,
+        task_id: &str,
+        last_event_id: Option<u64>,
+        policy: RetryPolicy,
+    ) -> Pin<Box<dyn Stream<Item = std::result::Result<StreamEvent, A2AError>> + Send>> {
+        let transport = self.transport.clone();
+        follow::follow(transport, task_id.to_string(), last_event_id, policy)
+    }
 }
+
 /// Application state for Axum web applications.
 ///
 /// This struct provides a convenient way to share the A2A client and

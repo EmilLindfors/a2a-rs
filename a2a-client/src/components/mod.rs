@@ -63,5 +63,5 @@ pub mod streaming;
 pub mod task_viewer;
 
 #[cfg(feature = "axum-components")]
-pub use streaming::create_sse_stream;
+pub use streaming::{create_sse_stream, resume_sse_stream};
 pub use task_viewer::{MessageView, TaskView};

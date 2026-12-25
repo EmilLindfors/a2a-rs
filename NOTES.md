@@ -419,6 +419,23 @@ after a disconnect fetches the task and ends the stream with it. On the first
 attempt it is passed on, since a caller that subscribes to a finished task has
 made a mistake and `Transport::subscribe_to_task` says so too.
 
+**A page asks for a task that is already over, and that is no mistake.** (2026-12-25)
+
+It sends a message, is told the id of the task, and asks for its updates. An agent
+that answers at once is done in between. So `WebA2AClient::follow` reads the task
+after any refusal, without a look at which one it is. An agent without streaming
+refuses, every agent does once the task is over, and the Python SDK's older
+handler calls a task unknown that nobody is at work on. How the task stands
+settles all three.
+
+It goes on reading until the task has ended. `a2acli` stops when the task has
+settled, because it has shown the question by then and exits. A page stays open,
+and the answer may come from another one.
+
+Only when the task cannot be read either is there an error, and then it is the
+refusal. The page gets its name and code and the log the rest, because an error's
+text can hold an address or a path, and a page is where anyone can read it.
+
 **One table of errors, and it is 1.0.1's.** (2026-12-25)
 
 The specification gives each error a JSON-RPC code, a gRPC status and an HTTP
