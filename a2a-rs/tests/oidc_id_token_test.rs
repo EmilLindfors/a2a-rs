@@ -9,17 +9,19 @@
 
 #![cfg(all(feature = "auth", feature = "http-server"))]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use a2a_rs::adapter::OpenIdConnectAuthenticator;
 use a2a_rs::port::{AuthContext, Authenticator};
-use axum::{Json, Router, extract::State, routing::get};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use chrono::{Duration as ChronoDuration, Utc};
 use oauth2::{ClientId, RedirectUrl};
 use openidconnect::core::{
-    CoreIdToken, CoreIdTokenClaims, CoreJsonWebKeySet, CoreJwsSigningAlgorithm,
-    CoreProviderMetadata, CoreResponseType, CoreRsaPrivateSigningKey, CoreSubjectIdentifierType,
+    CoreEdDsaPrivateSigningKey, CoreIdToken, CoreIdTokenClaims, CoreJsonWebKey, CoreJsonWebKeySet,
+    CoreJwsSigningAlgorithm, CoreProviderMetadata, CoreResponseType, CoreRsaPrivateSigningKey,
+    CoreSubjectIdentifierType,
 };
 use openidconnect::{
     Audience, EmptyAdditionalClaims, EmptyAdditionalProviderMetadata, EndUserEmail, IssuerUrl,
@@ -88,6 +90,9 @@ OfLF8QKBgQCP7mq2lesZHOrnHd0+3n8YrmtxE2KaHdXukULoxPbXWYus+fJOT/tk
 EV/sBYhNiGImfxmkDZgRVlTXbVuvH8p3nWmd2zTczbuJNXQwQ05v9cVbuAISQIuU
 2QNaF/jdF8oeAt/CsWBGsuJZlUgW56z0YL32XIVadSOmZGzKAE3hkg==";
 
+/// An Ed25519 key, for a provider that does not sign with RSA.
+const ED25519_KEY: &str = "MC4CAQAwBQYDK2VwBCIEIHTyhT/AVBJLDmFQ4/8uKtaB2bVX7aU6WGT6m2p/KDYr";
+
 const CLIENT_ID: &str = "a2a-agent";
 
 fn pem(body: &str) -> String {
@@ -105,6 +110,10 @@ fn key(body: &str, kid: &str) -> CoreRsaPrivateSigningKey {
 struct Provider {
     issuer: IssuerUrl,
     jwks: Arc<RwLock<CoreJsonWebKeySet>>,
+    /// What it says it signs with.
+    signs_with: CoreJwsSigningAlgorithm,
+    /// How often it was asked for its keys.
+    asked: Arc<AtomicUsize>,
 }
 
 async fn discovery(State(provider): State<Provider>) -> Json<CoreProviderMetadata> {
@@ -114,27 +123,45 @@ async fn discovery(State(provider): State<Provider>) -> Json<CoreProviderMetadat
         JsonWebKeySetUrl::new(format!("{}/jwks", provider.issuer.as_str())).unwrap(),
         vec![ResponseTypes::new(vec![CoreResponseType::Code])],
         vec![CoreSubjectIdentifierType::Public],
-        vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
+        vec![provider.signs_with],
         EmptyAdditionalProviderMetadata {},
     );
     Json(metadata)
 }
 
-async fn jwks(State(provider): State<Provider>) -> Json<CoreJsonWebKeySet> {
-    Json(provider.jwks.read().unwrap().clone())
+/// Takes its time, as a provider at the other end of a network does. One with no
+/// keys is one that is down.
+async fn jwks(State(provider): State<Provider>) -> Result<Json<CoreJsonWebKeySet>, StatusCode> {
+    provider.asked.fetch_add(1, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let keys = provider.jwks.read().unwrap().clone();
+    match keys.keys().is_empty() {
+        true => Err(StatusCode::SERVICE_UNAVAILABLE),
+        false => Ok(Json(keys)),
+    }
 }
 
 /// A running OIDC provider publishing `kid`, and an authenticator that has
 /// discovered it.
 async fn provider_and_authenticator(kid: &str) -> (Provider, OpenIdConnectAuthenticator) {
+    let algorithm = CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256;
+    provider_signing_with(&key(SIGNING_KEY, kid), algorithm).await
+}
+
+async fn provider_signing_with(
+    signing_key: &impl PrivateSigningKey<VerificationKey = CoreJsonWebKey>,
+    signs_with: CoreJwsSigningAlgorithm,
+) -> (Provider, OpenIdConnectAuthenticator) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = IssuerUrl::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
 
     let provider = Provider {
         issuer: issuer.clone(),
         jwks: Arc::new(RwLock::new(CoreJsonWebKeySet::new(vec![
-            key(SIGNING_KEY, kid).as_verification_key(),
+            signing_key.as_verification_key(),
         ]))),
+        signs_with,
+        asked: Arc::default(),
     };
 
     let app = Router::new()
@@ -164,7 +191,17 @@ fn id_token(provider: &Provider, signing_key: &CoreRsaPrivateSigningKey, audienc
 
 fn signed(
     provider: &Provider,
-    signing_key: &CoreRsaPrivateSigningKey,
+    signing_key: &impl PrivateSigningKey<VerificationKey = CoreJsonWebKey>,
+    audience: &str,
+    valid_for: ChronoDuration,
+) -> String {
+    signed_for("user-42", provider, signing_key, audience, valid_for)
+}
+
+fn signed_for(
+    subject: &str,
+    provider: &Provider,
+    signing_key: &impl PrivateSigningKey<VerificationKey = CoreJsonWebKey>,
     audience: &str,
     valid_for: ChronoDuration,
 ) -> String {
@@ -174,20 +211,14 @@ fn signed(
         vec![Audience::new(audience.to_string())],
         now + valid_for,
         now,
-        StandardClaims::new(SubjectIdentifier::new("user-42".to_string()))
+        StandardClaims::new(SubjectIdentifier::new(subject.to_string()))
             .set_email(Some(EndUserEmail::new("kari@example.com".to_string()))),
         EmptyAdditionalClaims {},
     );
 
-    CoreIdToken::new(
-        claims,
-        signing_key,
-        CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
-        None,
-        None,
-    )
-    .expect("the ID token signs")
-    .to_string()
+    CoreIdToken::new(claims, signing_key, provider.signs_with.clone(), None, None)
+        .expect("the ID token signs")
+        .to_string()
 }
 
 fn presenting(token: &str) -> AuthContext {
@@ -255,6 +286,19 @@ async fn a_token_for_another_client_is_refused() {
         .expect_err("a token for another audience must not authenticate");
 
     assert!(error.to_string().contains("audience"), "{error}");
+}
+
+/// An empty name is nobody's, and everybody whose token has one would share it.
+#[tokio::test]
+async fn an_empty_subject_is_no_subject() {
+    let (provider, authenticator) = provider_and_authenticator("k1").await;
+    let signing_key = key(SIGNING_KEY, "k1");
+    let hour = ChronoDuration::hours(1);
+    let token = signed_for("", &provider, &signing_key, CLIENT_ID, hour);
+
+    let refusal = authenticator.authenticate(&presenting(&token)).await;
+    let message = refusal.unwrap_err().to_string();
+    assert!(message.contains("no subject"), "{message}");
 }
 
 #[tokio::test]
@@ -339,6 +383,95 @@ async fn a_rotation_is_not_chased_on_every_bad_token() {
         error.to_string().contains("Invalid OpenID Connect"),
         "{error}"
     );
+}
+
+/// Not every provider signs with RSA. Its metadata says what it signs with, and a
+/// token signed with something else is not one of its own.
+#[tokio::test]
+async fn a_token_is_signed_the_way_the_provider_says_it_signs() {
+    let armoured =
+        format!("-----BEGIN PRIVATE KEY-----\n{ED25519_KEY}\n-----END PRIVATE KEY-----\n");
+    let kid = Some(JsonWebKeyId::new("e1".to_string()));
+    let ed25519 = CoreEdDsaPrivateSigningKey::from_ed25519_pem(&armoured, kid).unwrap();
+    let hour = ChronoDuration::hours(1);
+
+    let algorithm = CoreJwsSigningAlgorithm::EdDsa;
+    let (provider, authenticator) = provider_signing_with(&ed25519, algorithm.clone()).await;
+    let token = signed(&provider, &ed25519, CLIENT_ID, hour);
+    let principal = authenticator.authenticate(&presenting(&token)).await;
+    assert_eq!(principal.expect("its own signature").id, "user-42");
+
+    let (mut provider, authenticator) = provider_and_authenticator("k1").await;
+    provider.signs_with = algorithm;
+    let token = signed(&provider, &ed25519, CLIENT_ID, hour);
+    let refusal = authenticator.authenticate(&presenting(&token)).await;
+    let message = refusal.unwrap_err().to_string();
+    assert!(
+        message.contains("Disallowed signature algorithm"),
+        "{message}"
+    );
+}
+
+/// The agent does not start without its provider, and has to say what is wrong.
+#[tokio::test]
+async fn a_provider_that_cannot_be_reached_is_named_with_the_cause() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+
+    let authenticator = OpenIdConnectAuthenticator::new(
+        IssuerUrl::new(issuer.clone()).unwrap(),
+        ClientId::new(CLIENT_ID.to_string()),
+        None,
+        RedirectUrl::new("http://localhost/callback".to_string()).unwrap(),
+    );
+    let message = authenticator
+        .await
+        .err()
+        .expect("nobody is there")
+        .to_string();
+    for said in [issuer.as_str(), "Connection refused"] {
+        assert_eq!(message.matches(said).count(), 1, "{message}");
+    }
+}
+
+/// Every caller has a new token after a rotation, and they do not come one by one.
+/// The first to come has the keys fetched for all of them.
+#[tokio::test]
+async fn callers_share_what_a_rotation_takes() {
+    let (provider, authenticator) = provider_and_authenticator("k1").await;
+    let interval = Duration::from_millis(300);
+    let authenticator = authenticator.with_key_refetch_interval(interval);
+    let rotated = key(SIGNING_KEY, "k2");
+    *provider.jwks.write().unwrap() = CoreJsonWebKeySet::new(vec![rotated.as_verification_key()]);
+    provider.asked.store(0, Ordering::SeqCst);
+    tokio::time::sleep(interval).await;
+
+    let token = id_token(&provider, &rotated, CLIENT_ID);
+    let context = presenting(&token);
+    let callers = (0..8).map(|_| authenticator.authenticate(&context));
+    for answer in futures::future::join_all(callers).await {
+        assert_eq!(answer.expect("the rotated key is fetched").id, "user-42");
+    }
+    assert_eq!(provider.asked.load(Ordering::SeqCst), 1);
+}
+
+/// A provider that is down is not helped by being asked for every bad token.
+#[tokio::test]
+async fn a_provider_that_is_down_is_not_asked_again_and_again() {
+    let (provider, authenticator) = provider_and_authenticator("k1").await;
+    let interval = Duration::from_millis(300);
+    let authenticator = authenticator.with_key_refetch_interval(interval);
+    let forged = id_token(&provider, &key(OTHER_KEY, "forged"), CLIENT_ID);
+    *provider.jwks.write().unwrap() = CoreJsonWebKeySet::new(vec![]);
+    provider.asked.store(0, Ordering::SeqCst);
+    tokio::time::sleep(interval).await;
+
+    for _ in 0..5 {
+        let answer = authenticator.authenticate(&presenting(&forged)).await;
+        assert!(answer.is_err(), "{answer:?}");
+    }
+    assert_eq!(provider.asked.load(Ordering::SeqCst), 1);
 }
 
 /// A bearer header is labelled `oauth2` by the extractor that reads it, and an

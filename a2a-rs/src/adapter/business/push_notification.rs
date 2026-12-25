@@ -15,7 +15,7 @@ use reqwest::{
 use tokio::sync::Mutex;
 
 #[cfg(feature = "http-client")]
-use crate::adapter::error::describe_transport_error;
+use crate::adapter::error::describe_error;
 #[cfg(feature = "http-client")]
 use crate::domain::generated::StreamResponse;
 use crate::domain::{
@@ -180,10 +180,7 @@ impl HttpPushNotificationSender {
                     )
                 }
                 Err(e) => (
-                    format!(
-                        "Failed to send push notification: {}",
-                        describe_transport_error(&e)
-                    ),
+                    format!("Failed to send push notification: {}", describe_error(&e)),
                     false,
                 ),
             };

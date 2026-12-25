@@ -569,6 +569,13 @@ most once a minute. That failure is what a rotation looks like — and also what
 flood of junk tokens looks like, which is why the floor is there rather than a
 refetch per failure.
 
+Amended 2026-12-25: the floor counted the fetches that succeeded. A provider that
+was down was asked again for every junk token, and callers who came together
+after a rotation each made a request. A failure counts now, and whoever comes
+while the provider is being asked waits for that answer. The algorithm is checked
+against what the provider's metadata lists, since `openidconnect` takes RS256
+alone unless it is told more. It refuses an unsigned token whatever the list says.
+
 **`load` returns the digest and the tail together.** Splitting the conversation
 into an `AsyncContextHistory` port and an `AsyncContextDigest` port reads
 tidier and is wrong: a digest written between the two reads leaves either a gap
@@ -1626,6 +1633,11 @@ not start doing so for eight lines. It takes
 `&dyn Error` rather than `&reqwest::Error` so the SSE stream's
 `EventStreamError` wrapper is covered by the same rule — a wrapper is exactly
 where a cause chain gets lost.
+
+Amended 2026-12-25: it is `describe_error` in `a2a-rs`, and used for what
+`openidconnect` returns as well. A provider that could not be reached was
+`Request failed`, and a token signed with an algorithm that is not accepted was
+`Signature verification failed`.
 
 **A ConnectRPC stream error is the end of the stream.** (2026-09-23)
 From `connectrpc` 0.9, `ServerStream::message()` returns every terminal

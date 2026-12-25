@@ -48,6 +48,11 @@ async fn introspect(Form(request): Form<IntrospectRequest>) -> Json<serde_json::
         }),
         // A machine token: no end user, and `client_id` is the honest subject.
         "machine" => serde_json::json!({ "active": true, "client_id": "batch-runner" }),
+        // The same from a server that writes every member down, empty or not.
+        "blank" => serde_json::json!({
+            "active": true, "sub": "", "username": "", "client_id": "batch-runner",
+        }),
+        "all-blank" => serde_json::json!({ "active": true, "sub": "", "client_id": "" }),
         // Active, and the server will not say whose it is.
         "anonymous" => serde_json::json!({ "active": true }),
         _ => serde_json::json!({ "active": false }),
@@ -150,6 +155,39 @@ async fn a_machine_token_is_identified_by_its_client() {
         .expect("an active machine token authenticates");
 
     assert_eq!(principal.id, "batch-runner");
+}
+
+/// An empty name is nobody's. Taken for a subject, it would make one caller of every
+/// client whose tokens come with one.
+#[tokio::test]
+async fn an_empty_subject_is_no_subject() {
+    let authenticator = authenticator().await;
+
+    let blank = authenticator.authenticate(&presenting("blank")).await;
+    assert_eq!(blank.unwrap().id, "batch-runner");
+    let error = authenticator.authenticate(&presenting("all-blank")).await;
+    let message = error.unwrap_err().to_string();
+    assert!(message.contains("no subject"), "{message}");
+}
+
+/// A request is waiting for the answer, and so is everything it holds.
+#[tokio::test(start_paused = true)]
+async fn an_authorization_server_that_hangs_is_given_up_on() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/introspect", listener.local_addr().unwrap());
+    let authenticator = authenticator()
+        .await
+        .with_introspection(IntrospectionUrl::new(url).unwrap())
+        .unwrap();
+
+    // Connections are taken by the kernel, and nobody ever reads from them.
+    let start = tokio::time::Instant::now();
+    let context = presenting("live-abc");
+    let hour = std::time::Duration::from_secs(3600);
+    let answer = tokio::time::timeout(hour, authenticator.authenticate(&context)).await;
+    assert!(answer.expect("it gives up").is_err());
+    assert_eq!(start.elapsed().as_secs(), 10);
+    drop(listener);
 }
 
 #[tokio::test]
