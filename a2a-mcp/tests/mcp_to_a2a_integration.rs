@@ -876,8 +876,9 @@ async fn test_mcp_to_a2a_progress_streaming() {
     .unwrap();
 
     // Call the tool via bridge
-    let tool_call_msg =
+    let mut tool_call_msg =
         create_tool_call_message("calculator", serde_json::json!({ "expression": "2 + 2" }));
+    tool_call_msg.context_id = "ctx-calc".to_string();
     let task = bridge
         .process_message(
             "task-calc-1",
@@ -901,6 +902,7 @@ async fn test_mcp_to_a2a_progress_streaming() {
         assert!(updates.len() >= 2);
         // Verify first update
         assert_eq!(updates[0].task_id, "task-calc-1");
+        assert_eq!(updates[0].context_id, "ctx-calc");
         assert_eq!(updates[0].status.state, TaskState::Working);
         assert_eq!(
             updates[0]
@@ -912,7 +914,7 @@ async fn test_mcp_to_a2a_progress_streaming() {
                 .iter()
                 .find_map(|p| p.get_text().map(|t| t.to_string()))
                 .unwrap(),
-            "Progress: 50"
+            "Progress: 50 (Step 1 done)"
         );
 
         // Verify second update
@@ -928,7 +930,7 @@ async fn test_mcp_to_a2a_progress_streaming() {
                 .iter()
                 .find_map(|p| p.get_text().map(|t| t.to_string()))
                 .unwrap(),
-            "Progress: 100"
+            "Progress: 100 (Step 2 done)"
         );
     }
     drop(mcp_client);
@@ -1040,6 +1042,66 @@ async fn a_long_tool_call_is_one_task_the_caller_can_watch() {
         .await
         .unwrap();
     assert_eq!(result.into_model_text(), "2 nodes built");
+
+    drop(mcp_client);
+    let _ = server_task.await;
+}
+
+/// A client goes on in the context its task names, and may ask for a task without
+/// the history. So whatever the server says, it is said in the context of the
+/// message that asked for it, and the task's status says it too.
+#[tokio::test(start_paused = true)]
+async fn what_the_server_says_is_part_of_the_conversation() {
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let mcp_server = TestMcpServer::new();
+    let server_task = tokio::spawn(async move {
+        let running = mcp_server.serve(server_io).await.unwrap();
+        running.waiting().await.unwrap();
+    });
+    let mcp_client = tasks_client(client_io).await;
+    let streaming_handler = TestStreamingHandler::default();
+    let bridge = McpToA2ABridge::with_streaming(
+        mcp_client.peer().clone(),
+        NoOpHandler,
+        ProgressDispatcher::new(),
+        Arc::new(streaming_handler.clone()),
+    )
+    .await
+    .unwrap();
+    let ctx = a2a_rs::port::RequestContext::anonymous();
+
+    let nothing = serde_json::json!({});
+    let tool = |name: &str| create_tool_call_message(name, nothing.clone());
+    let asked = [
+        (tool("calculator"), "42"),
+        (tool("run"), "2 nodes built"),
+        (tool("run_after_asking"), "Build the warehouse now?"),
+        (
+            Message::user_text("yes".to_string(), "yes-1".to_string()),
+            "2 nodes built",
+        ),
+        (
+            create_prompt_call_message("test_prompt", nothing.clone()),
+            "Prompt output message",
+        ),
+        (create_resource_read_message("catalogue://views"), "# Views"),
+    ];
+    for (mut message, says) in asked {
+        message.context_id = "ctx-1".to_string();
+        let task = bridge.process_message("t", &message, &ctx).await.unwrap();
+        assert_eq!(task.context_id, "ctx-1", "{says}");
+        let said = task.status.message.as_option().expect(says);
+        assert!(said.parts[0].get_text().unwrap().starts_with(says));
+        assert_eq!((&*said.task_id, &*said.context_id), ("t", "ctx-1"));
+        assert_eq!(task.history, [message, said.clone()]);
+    }
+
+    let heard = streaming_handler.updates.lock().unwrap().clone();
+    assert!(!heard.is_empty());
+    for update in heard {
+        let said = update.status.message.as_option().unwrap();
+        assert_eq!((&*update.context_id, &*said.context_id), ("ctx-1", "ctx-1"));
+    }
 
     drop(mcp_client);
     let _ = server_task.await;

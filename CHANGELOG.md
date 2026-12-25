@@ -329,6 +329,10 @@ they were written with. Released sections below are untouched.
 
 - **A server does not grow by every task it has streamed (`a2a-rs`)**: `StreamingFanout` kept a channel of 68 KiB for each task that had ever sent an update, whoever was listening, until the process ended. A durable event log did not change that. A channel now goes when its last listener does. `InMemoryEventLog` set aside as much again for each task it had heard of, and now takes what the task's updates need: 2000 finished tasks held 158 MiB and hold 6.
 
+- **What an MCP server says is part of the A2A conversation (`a2a-mcp`)**: `McpToA2ABridge` gave each task it returned and each progress update a new `contextId`, so a client that went on with the one it was given started another conversation. They have the message's now.
+  - The status of a finished task says what the server said. That was only in the history, so a client that asked for none got no answer.
+  - A progress update has the server's `message` next to the numbers: `Progress: 50 (Step 1 done)`.
+
 - **A tool's answer is what the agent said, not the question it was asked (`a2a-mcp`)**: `TaskResultConverter::task_to_result` read the last agent message in the task's history, and without one took the last message, which is the caller's. An agent that answered with its status had the answer dropped and the question returned as the tool's result. That is every agent behind `AgentToMcpBridge::with_handler_and_streaming` that replies with an update.
   - The answer is the agent's message in the task's status, or else its last one in the history. The caller's own message is never part of a result.
   - A task that has only artifacts is answered with those. With no message in its history it was an error, `No messages in task history`.
