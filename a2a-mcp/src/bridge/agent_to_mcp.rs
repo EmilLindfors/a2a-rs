@@ -536,6 +536,10 @@ impl AgentToMcpBridge {
     }
 }
 
+/// Cancels a call's A2A task when the call is dropped before it has ended.
+///
+/// It is set before the message is sent: an agent reached over HTTP does its
+/// work before it answers that.
 struct TaskCancelGuard {
     backend: Arc<dyn BridgeBackend>,
     task_id: Option<String>,
@@ -1022,20 +1026,25 @@ impl AgentToMcpBridge {
             .message_id(uuid::Uuid::new_v4().to_string())
             .build();
 
-        // Dispatch to the configured backend (HTTP or in-process).
-        let mut task = self
-            .backend
-            .invoke(task_id, &message, context_id)
-            .await
-            .map_err(|e| A2aMcpError::AgentCommunication(e.to_string()))?;
-
-        debug!("A2A agent returned task: {}", task.id);
-        self.record(&task, &drive).await;
-
         let mut cancel_guard = TaskCancelGuard {
             backend: self.backend.clone(),
-            task_id: Some(task.id.clone()),
+            task_id: Some(task_id.to_string()),
         };
+
+        // Dispatch to the configured backend (HTTP or in-process).
+        let mut task = match self.backend.invoke(task_id, &message, context_id).await {
+            Ok(task) => task,
+            Err(e) => {
+                // A message the agent refused started nothing, and the task it
+                // was for may be waiting for another.
+                cancel_guard.task_id = None;
+                return Err(A2aMcpError::AgentCommunication(e.to_string()));
+            }
+        };
+
+        debug!("A2A agent returned task: {}", task.id);
+        cancel_guard.task_id = Some(task.id.clone());
+        self.record(&task, &drive).await;
 
         if !TaskResultConverter::is_task_final(&task) {
             let stream_opt = self
@@ -1240,6 +1249,22 @@ impl AgentToMcpBridge {
         }
     }
 
+    /// Wait for `call` as long as the client waits for the answer to the
+    /// request it is for.
+    ///
+    /// rmcp leaves a handler running when its request is cancelled or its
+    /// connection ends, and says so on the request's token. Dropping the call
+    /// here is what cancels the A2A task.
+    async fn while_wanted<T>(
+        ctx: &RequestContext<RoleServer>,
+        call: impl Future<Output = T>,
+    ) -> std::result::Result<T, McpError> {
+        ctx.ct
+            .run_until_cancelled(call)
+            .await
+            .ok_or_else(|| McpError::internal_error("The request was cancelled", None))
+    }
+
     /// Run the call, and answer either with its result or with the task it
     /// became.
     ///
@@ -1272,16 +1297,14 @@ impl AgentToMcpBridge {
                         return Err(Self::task_held_by(&task_id, held, &skill_id));
                     }
                 }
-                return match self
-                    .call_skill(
-                        &skill_id,
-                        &task_id,
-                        context_id.as_deref(),
-                        parts,
-                        Self::in_request(ctx),
-                    )
-                    .await
-                {
+                let call = self.call_skill(
+                    &skill_id,
+                    &task_id,
+                    context_id.as_deref(),
+                    parts,
+                    Self::in_request(ctx),
+                );
+                return match Self::while_wanted(ctx, call).await? {
                     Ok(result) => Ok(result.into()),
                     Err(e) => Err(e.to_mcp_error()),
                 };
@@ -1331,7 +1354,16 @@ impl AgentToMcpBridge {
             &ctx.peer,
         );
 
-        match tokio::time::timeout(grace, &mut handle).await {
+        let waited = match Self::while_wanted(ctx, tokio::time::timeout(grace, &mut handle)).await {
+            Ok(waited) => waited,
+            Err(cancelled) => {
+                // The client was not told the id it could cancel the task by.
+                handle.abort();
+                self.task_skills.lock().await.remove(&task_id);
+                return Err(cancelled);
+            }
+        };
+        match waited {
             Ok(Ok(Ok(result))) if self.has_settled(&task_id).await => Ok(result.into()),
             Ok(Ok(Ok(_))) => {
                 debug!("Task {task_id} stopped short of an answer; handing it to the client");
@@ -1709,19 +1741,16 @@ impl ServerHandler for AgentToMcpBridge {
             );
 
             // Call the A2A agent skill
-            let tool_result = match self
-                .call_skill(
-                    &skill_id,
-                    &task_id,
-                    context_id.as_deref(),
-                    vec![Part::text(message_text.clone())],
-                    Self::in_request(&ctx),
-                )
-                .await
-            {
-                Ok(result) => result,
-                Err(e) => return Err(e.to_mcp_error()),
-            };
+            let call = self.call_skill(
+                &skill_id,
+                &task_id,
+                context_id.as_deref(),
+                vec![Part::text(message_text.clone())],
+                Self::in_request(&ctx),
+            );
+            let tool_result = Self::while_wanted(&ctx, call)
+                .await?
+                .map_err(|e| e.to_mcp_error())?;
 
             // Convert tool result content to prompt messages
             let mut prompt_messages = vec![PromptMessage::new(

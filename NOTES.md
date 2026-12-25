@@ -1188,6 +1188,11 @@ task when the request future is dropped, and that only works while the call
 cancel-on-disconnect. A task-mode call gives it up deliberately: the task
 outlives the request by design, and `tasks/cancel` is how it is stopped.
 
+Amended 2026-12-25: rmcp never drops that future. It spawns each handler, and a
+cancelled request or a closed connection only cancels the request's token. So
+`while_wanted` watches the token and drops the call itself. Before that, the only
+calls the guard cancelled were those that failed halfway.
+
 `Drive` is what the two paths differ by — `InRequest` with the peer, the
 progress token and whether the client can be elicited, or `AsTask` with the
 peer. It is owned rather than borrowed from the `RequestContext` so the call
