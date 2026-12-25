@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-rs"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "arbitrary",
  "async-trait",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "a2acli"
-version = "0.8.10"
+version = "0.8.11"
 dependencies = [
  "a2a-rs",
  "anyhow",

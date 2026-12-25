@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.3](https://github.com/EmilLindfors/a2a-rs/compare/a2a-rs-v0.12.2...a2a-rs-v0.12.3) - 2026-12-25
+
+### Fixed
+
+- *(a2a-rs)* Two state writes at once wait for each other on SQLite
+
 ## [0.12.2](https://github.com/EmilLindfors/a2a-rs/compare/a2a-rs-v0.12.1...a2a-rs-v0.12.2) - 2026-12-21
 
 ### Added
