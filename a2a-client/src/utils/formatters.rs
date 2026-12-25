@@ -62,12 +62,11 @@ pub fn format_message_content(parts: &[Part]) -> String {
         .join("\n")
 }
 
-/// Truncate text for preview display
+/// The first `max_len` characters of a text, with `...` after them if there are more.
 pub fn truncate_preview(text: &str, max_len: usize) -> String {
-    if text.len() <= max_len {
-        text.to_string()
-    } else {
-        format!("{}...", text.chars().take(max_len).collect::<String>())
+    match text.char_indices().nth(max_len) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
     }
 }
 
@@ -123,7 +122,8 @@ mod tests {
         assert_eq!(truncate_preview("ExactLength", 11), "ExactLength");
         assert_eq!(truncate_preview("This is too long", 10), "This is to...");
 
-        // Multi-byte character test
+        // Characters are counted, and not the bytes they take.
         assert_eq!(truncate_preview("你好世界", 2), "你好...");
+        assert_eq!(truncate_preview("你好世界", 4), "你好世界");
     }
 }
