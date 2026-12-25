@@ -86,14 +86,20 @@ impl Credential {
     }
 
     /// The credential in `credentials` whose secret is `presented`.
+    ///
+    /// How long it takes does not depend on how much of `presented` is right, which
+    /// would let a caller work a secret out one character at a time.
     #[cfg(any(feature = "http-server", feature = "auth"))]
     pub(crate) fn matching<'a>(
         credentials: &'a [Credential],
         presented: &str,
     ) -> Option<&'a Credential> {
+        use subtle::ConstantTimeEq;
+
+        let presented = presented.as_bytes();
         credentials
             .iter()
-            .find(|credential| credential.secret == presented)
+            .find(|credential| credential.secret.as_bytes().ct_eq(presented).into())
     }
 }
 
