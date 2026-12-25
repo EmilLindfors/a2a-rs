@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to this project will be documented in this file.
+## [0.8.2](https://github.com/EmilLindfors/a2a-rs/compare/a2a-llm-v0.8.1...a2a-llm-v0.8.2) - 2026-12-25
+
+### Documentation
+
+- *(a2a-rs)* Describe the crate as it is, and compile what is shown
+
 ## [0.8.1](https://github.com/EmilLindfors/a2a-rs/compare/a2a-llm-v0.8.0...a2a-llm-v0.8.1) - 2026-12-02
 
 ### Other

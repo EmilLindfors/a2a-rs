@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/EmilLindfors/a2a-rs/compare/a2a-rs-v0.12.3...a2a-rs-v0.13.0) - 2026-12-25
+
+### Added
+
+- *(a2a-rs)* Speak gRPC, as server and client
+- *(a2a-rs)* A sender that calls webhooks on public addresses only
+
+### Documentation
+
+- *(a2a-rs)* Describe the crate as it is, and compile what is shown
+- Say what a server does not do for a handler
+
+### Fixed
+
+- *(a2a-rs)* Notice a subscription whose connection died without a word
+- *(a2a-rs)* Make the SQLite file that a URL names
+- *(a2a-rs)* Make the examples run, and have CI run them
+- *(a2a-rs)* Do not warn about a gap nobody asked to resume over
+- *(a2a-rs)* An error reads the same on both sides
+- *(a2a-rs)* A subscription lasts as long as its task
+- *(a2a-rs)* Do not follow a webhook's redirect
+- *(a2a-rs)* Refuse a JWT that leaves out a required issuer or audience
+- *(a2a-rs)* Compare a configured credential in constant time
+- *(a2a-rs)* Read a credential from where the card says it is
+- *(a2a-rs)* Take what an OpenID Connect provider signs with
+- *(a2a-rs)* A Responder's reply names the task it is on
+- *(a2a-rs)* The in-memory store keeps the whole conversation
+- *(a2a-rs)* A Responder's work is not part of the request
+- *(a2a-rs)* A server does not grow by every task it has streamed
+- *(a2a-rs)* A handler's checks and changes to a message are made
+- *(a2a-rs)* A request in another version of the protocol is refused
+- *(a2a-rs)* A refusal says over every binding what the specification has it say
+- *(a2a-rs)* A subscription ends when its task does, and says so when it is refused
+- *(a2a-rs)* Our clients can call an agent on the official Python SDK
+- *(a2a-rs)* Every webhook of a task is called, with what a stream carries
+- *(a2a-rs)* Paging through tasks returns each of them once
+- *(a2a-rs)* Two turns can remember something at once on SQLite
+- *(a2a-rs)* Two writers to one SQL-stored task do not lose each other's changes
+- *(a2a-rs)* A task read from SQL storage carries the time its status was set
+
+### Other
+
+- Merge pull request #150 from EmilLindfors/claude/laughing-archimedes-f7e3qd
+- Merge branch 'master' into claude/laughing-archimedes-f7e3qd
+- Drop dependencies that nothing uses
+- Run every test of a2a-rs
+
 ## [0.12.3](https://github.com/EmilLindfors/a2a-rs/compare/a2a-rs-v0.12.2...a2a-rs-v0.12.3) - 2026-12-25
 
 ### Fixed
