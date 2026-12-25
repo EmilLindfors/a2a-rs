@@ -1101,6 +1101,18 @@ the shape that avoids the question entirely — a feature per framework *version
 so the dependent picks — and is worth copying if this crate ever grows a second
 integration.
 
+**A test behind a feature passes by not being there.** (2026-12-25)
+`storage_parity_test` exists to hold the stores to each other, and CI ran it with
+the in-memory store alone. The workspace job builds a2a-rs with whatever features
+the other crates turn on, which leaves out `auth`, `sqlite` and `postgres`, and a
+`#[cfg]` that is off does not say so: the file compiles, and fewer tests pass. The
+PostgreSQL job had the features and a list of files to run. 159 of 570 tests ran in
+neither. That job runs all of them now, and without a list.
+
+What the count of a green job is worth has to be compared with something.
+`cargo test -p a2a-rs --features full` is the whole suite, and the workspace job
+is not.
+
 **Cargo silently skips a binary whose `required-features` are not all enabled.**
 It does not warn on `cargo install`; you simply do not get the binary. This is
 why `required-features` for `a2a` must stay a subset of `default`, pinned by a

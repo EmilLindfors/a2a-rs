@@ -235,14 +235,15 @@ MSRV job that holds it to that).
 
 ```bash
 cargo build --workspace
-cargo test --workspace --all-targets
+cargo test --workspace
 cargo clippy -p a2a-rs --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
 
-# The PostgreSQL backend needs a server; without A2A_TEST_POSTGRES_URL its
-# tests skip. CI runs them against a postgres:17 service.
+# The tests for `auth` and SQL storage need those features, and the PostgreSQL
+# ones a server too; without A2A_TEST_POSTGRES_URL they skip. CI runs them
+# against a postgres:17 service.
 A2A_TEST_POSTGRES_URL=postgres://postgres:a2a@localhost:5432/a2a \
-  cargo test -p a2a-rs --features full --test postgres_storage_test
+  cargo test -p a2a-rs --features full
 ```
 
 The suite has unit, integration, property-based and spec-compliance tests, and

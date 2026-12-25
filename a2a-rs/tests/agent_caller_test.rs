@@ -14,7 +14,8 @@
 //! SQL adapter keeps its claim cache on, as it does by default, so a cached
 //! answer that should have changed would show here.
 
-#![cfg(feature = "server")]
+// The authenticator that a client's principal comes from is the HTTP server's.
+#![cfg(feature = "http-server")]
 
 use a2a_rs::adapter::auth::{BearerTokenAuthenticator, Credential};
 use a2a_rs::adapter::storage::InMemoryTaskStorage;

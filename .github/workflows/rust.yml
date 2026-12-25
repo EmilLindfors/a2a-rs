@@ -33,6 +33,10 @@ jobs:
       - name: Run tests
         run: cargo test --verbose --workspace --locked --all-targets
 
+      # `--all-targets` is every target but the examples in the documentation.
+      - name: Run the documentation tests
+        run: cargo test --workspace --locked --doc
+
   features-off:
     name: Optional features are actually optional
     runs-on: ubuntu-latest
@@ -73,6 +77,11 @@ jobs:
             echo "::endgroup::"
           done
 
+      # What `cargo test -p a2a-rs` compiles, which the workspace job does not
+      # show either: there a test may use a feature it never asks for.
+      - name: Check a2a-rs's tests with its default features
+        run: cargo check -p a2a-rs --tests --locked
+
   msrv:
     name: MSRV (1.96)
     runs-on: ubuntu-latest
@@ -100,10 +109,11 @@ jobs:
   postgres:
     name: PostgreSQL storage
     runs-on: ubuntu-latest
-    # The SQLite half of `SqlxTaskStorage` runs in the job above. This is the
-    # other backend, and it is the one that needs a server: the schema, the two
-    # upserts, the placeholder rewrite, the retention sweep and every column the
-    # driver decodes are per-dialect, and nothing else proves them.
+    # Every test of a2a-rs, with every feature. The workspace job has only the
+    # features that the other crates turn on, so what needs `auth`, `sqlite` or
+    # `postgres` compiles to nothing there and passes. PostgreSQL is what needs a
+    # server: the schema, the two upserts, the placeholder rewrite, the retention
+    # sweep and every column the driver decodes are per-dialect.
     services:
       postgres:
         image: postgres:17
@@ -126,23 +136,12 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run a2a-rs unit tests with full features
-        # The workspace test job never enables `sqlite`, so unit tests gated on
-        # it — including the SQL adapter's persistence tests — compile under
-        # clippy but do not run there. Run them here, where `full` is already
-        # built for the PostgreSQL test targets.
-        run: cargo test -p a2a-rs --features full --locked --lib
-
-      - name: Run the PostgreSQL storage tests
+      - name: Run the a2a-rs tests with every feature
         env:
+          # Without it the PostgreSQL cases skip themselves and pass.
           A2A_TEST_POSTGRES_URL: postgres://postgres:a2a@localhost:5432/a2a
-        # `retention_test` skips its PostgreSQL cases without the URL, so it runs
-        # in the job above too — with only the in-memory and SQLite stores. Here
-        # it creates a database per case (the sweep is global) and sweeps for
-        # real.
-        run: |
-          cargo test -p a2a-rs --features full --locked --test postgres_storage_test
-          cargo test -p a2a-rs --features full --locked --test retention_test
+        # No `--test`: a list of files leaves out the next one.
+        run: cargo test -p a2a-rs --features full --locked
 
   clippy:
     name: Clippy
