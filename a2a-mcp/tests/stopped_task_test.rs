@@ -44,6 +44,8 @@ struct Scripted {
     streaming: InMemoryStreamingHandler,
     /// Every message it got: the conversation it was sent in, and its text.
     heard: Arc<Mutex<Vec<(String, String)>>>,
+    /// Held while the agent is not to answer.
+    busy: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Scripted {
@@ -52,25 +54,27 @@ impl Scripted {
             turns,
             streaming: InMemoryStreamingHandler::new(),
             heard: Arc::default(),
+            busy: Arc::default(),
         }
     }
 }
 
-fn status((state, text): Says) -> TaskStatus {
+/// What the agent says in a turn. Said twice in one turn it is one message.
+fn status(turn: usize, (state, text): Says) -> TaskStatus {
     let message = Message::builder()
         .role(Role::Agent)
         .parts(vec![Part::text(text.to_string())])
-        .message_id(text.to_string())
+        .message_id(format!("{turn}: {text}"))
         .build();
     TaskStatus::new(state, (!text.is_empty()).then_some(message))
 }
 
-async fn update(streaming: &InMemoryStreamingHandler, task_id: &str, says: Says) {
+async fn update(streaming: &InMemoryStreamingHandler, task_id: &str, turn: usize, says: Says) {
     let update = TaskStatusUpdateEvent {
         task_id: task_id.to_string(),
         context_id: "ctx-1".to_string(),
         kind: "status-update".to_string(),
-        status: status(says),
+        status: status(turn, says),
         metadata: None,
     };
     let sent = streaming.broadcast_status_update(task_id, update).await;
@@ -92,14 +96,15 @@ impl AsyncMessageHandler for Scripted {
             heard.push((ctx.context_id().unwrap_or_default().to_string(), text));
             heard.len() - 1
         };
+        drop(self.busy.lock().await);
         let (updates, returned) = self.turns[turn];
         for says in updates {
-            update(&self.streaming, task_id, *says).await;
+            update(&self.streaming, task_id, turn, *says).await;
         }
         Ok(Task::builder()
             .id(task_id.to_string())
             .context_id("ctx-1".to_string())
-            .status(status(returned))
+            .status(status(turn, returned))
             .history(vec![message.clone()])
             .build())
     }
@@ -302,34 +307,39 @@ async fn a_question_is_answered_by_making_the_call_again() {
         (&[], (FAILS, "The task had ended.")),
     ];
     let (client, agent) = connect(TURNS, true, WithDiscover, elicits()).await;
-    let again = |state: &str, answer: Option<serde_json::Value>| {
-        let responses = answer.map(|answer| ("input".to_string(), answer));
+    let again = |state: &str, key: &str, answer: serde_json::Value| {
         how_deep()
             .with_request_state(state)
-            .with_input_responses(InputResponses::from_iter(responses))
+            .with_input_responses(InputResponses::from([(key.to_string(), answer)]))
     };
+    let answer = serde_json::json!({ "action": "accept", "content": { "answer": "Lyse" } });
 
-    let mut call = how_deep();
-    // Twice, for a call made again without an answer leaves the question open.
-    for _ in 0..2 {
+    let mut key = String::new();
+    // A call made again without an answer to the question leaves it open.
+    for call in [
+        how_deep(),
+        how_deep().with_request_state("task-1"),
+        again("task-1", "another question", answer.clone()),
+    ] {
         let answer = client.call_tool_once(call).await.unwrap();
         let CallToolResponse::InputRequired(question) = answer else {
             panic!("the agent asks: {answer:?}");
         };
         let requests = question.input_requests.unwrap();
-        let [InputRequest::Elicitation(asked)] = requests.values().collect::<Vec<_>>()[..] else {
+        let [(asks, InputRequest::Elicitation(asked))] = requests.iter().collect::<Vec<_>>()[..]
+        else {
             panic!("one question for the user: {requests:?}");
         };
         let asked = serde_json::to_value(&asked.params).unwrap();
         assert_eq!(asked["message"], "Which fjord?");
         assert_eq!(asked["requestedSchema"]["required"][0], "answer");
         assert_eq!(question.request_state.as_deref(), Some("task-1"));
-        call = again("task-1", None);
+        key = asks.clone();
     }
 
     // A user who does not say leaves the task waiting, as at every revision.
     for action in ["decline", "cancel"] {
-        let refusal = again("task-1", Some(serde_json::json!({ "action": action })));
+        let refusal = again("task-1", &key, serde_json::json!({ "action": action }));
         let result = client.call_tool(refusal).await.unwrap();
         let texts = result.content.iter().filter_map(|c| c.as_text());
         let texts: Vec<_> = texts.map(|c| c.text.as_str()).collect();
@@ -338,24 +348,23 @@ async fn a_question_is_answered_by_making_the_call_again() {
     }
 
     // The state is the client's to send, and is not taken for more than it is.
-    let answer = serde_json::json!({ "action": "accept", "content": { "answer": "Lyse" } });
-    let elsewhere = client.call_tool_once(again("task-2", Some(answer.clone())));
+    let elsewhere = client.call_tool_once(again("task-2", &key, answer.clone()));
     let error = elsewhere.await.unwrap_err().to_string();
     assert!(error.contains("task-2 is not waiting"), "{error}");
-    let mut width = again("task-1", Some(answer.clone()));
+    let mut width = again("task-1", &key, answer.clone());
     width.name = "fjord_width".into();
     let error = client.call_tool_once(width).await.unwrap_err().to_string();
     assert!(error.contains("belongs to skill 'depth'"), "{error}");
     assert_eq!(agent.heard.lock().unwrap().len(), 1, "nothing was answered");
 
-    let result = client.call_tool(again("task-1", Some(answer.clone())));
+    let result = client.call_tool(again("task-1", &key, answer.clone()));
     let result = result.await.unwrap();
     assert_eq!(result.content[0].as_text().unwrap().text, "1308 metres");
     let heard = agent.heard.lock().unwrap().clone();
     assert_eq!(heard[1], ("ctx-1".to_string(), "Lyse".to_string()));
 
     // Sent twice, the same answer is not a message to the task that has ended.
-    let late = client.call_tool_once(again("task-1", Some(answer)));
+    let late = client.call_tool_once(again("task-1", &key, answer));
     let error = late.await.unwrap_err().to_string();
     assert!(error.contains("task-1 is not waiting"), "{error}");
 }
@@ -495,7 +504,7 @@ async fn a_task_goes_on_listening_for_an_authorization() {
     let answer = client.call_tool_once(how_deep()).await.unwrap();
     assert!(matches!(answer, CallToolResponse::Task(_)), "{answer:?}");
 
-    update(&agent.streaming, "task-1", (DONE, "1308 metres")).await;
+    update(&agent.streaming, "task-1", 1, (DONE, "1308 metres")).await;
     let payload = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let task = client.get_task(GetTaskParams::new("task-1")).await.unwrap();
@@ -509,4 +518,71 @@ async fn a_task_goes_on_listening_for_an_authorization() {
         panic!("the task completes");
     };
     assert_eq!(result["content"][0]["text"], "1308 metres");
+}
+
+/// Poll a task until it waits for something else than `answered`, and return what
+/// it asks and the key to answer under.
+async fn asked(client: &RunningService<RoleClient, Client>, answered: &[&str]) -> (String, String) {
+    let question = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let task = client.get_task(GetTaskParams::new("task-1")).await.unwrap();
+            if let TaskPayload::InputRequired { input_requests } = task.task.payload
+                && let Some((key, request)) = input_requests
+                    .into_iter()
+                    .find(|(key, _)| !answered.contains(&key.as_str()))
+            {
+                let request = serde_json::to_value(&request).unwrap();
+                break (key, request["params"]["message"].as_str().unwrap().into());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    question.await.expect("a question")
+}
+
+/// A key is one question's for as long as the task lives. A client skips the
+/// questions it has answered, and an answer that arrives twice is not taken for
+/// the answer to the next one.
+#[tokio::test]
+async fn each_question_of_a_task_has_its_own_key() {
+    const TURNS: &[Turn] = &[
+        (&[], (ASKS, "Which fjord?")),
+        (&[], (ASKS, "Which fjord?")),
+        (&[], (DONE, "1308 metres")),
+    ];
+    let tasks = ClientCapabilities::builder().enable_tasks().build();
+    let (client, agent) = connect(TURNS, true, WithDiscover, tasks).await;
+    let answer = client.call_tool_once(how_deep()).await.unwrap();
+    assert!(matches!(answer, CallToolResponse::Task(_)), "{answer:?}");
+    let say = |key: &str, answer: &str| {
+        let answer = serde_json::json!({ "action": "accept", "content": { "answer": answer } });
+        let answers = InputResponses::from_iter([(key.to_string(), answer)]);
+        client.update_task(UpdateTaskParams::new("task-1", answers))
+    };
+
+    let (first, _) = asked(&client, &[]).await;
+    let busy = agent.busy.lock().await;
+    say(&first, "The deep one").await.unwrap();
+    let task = client.get_task(GetTaskParams::new("task-1")).await.unwrap();
+    assert_eq!(task.task.payload, TaskPayload::Working, "it is answered");
+    drop(busy);
+
+    let (second, question) = asked(&client, &[&first]).await;
+    assert_eq!(question, "Which fjord?");
+    say(&first, "The deep one").await.unwrap();
+    say(&second, "Sognefjord").await.unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let task = client.get_task(GetTaskParams::new("task-1")).await.unwrap();
+            if let TaskPayload::Completed { result } = task.task.payload {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let result = done.await.expect("the task ends");
+    assert_eq!(result["content"][0]["text"], "1308 metres");
+    let heard = agent.heard.lock().unwrap().clone();
+    let heard: Vec<_> = heard.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(heard, ["How deep is it?", "The deep one", "Sognefjord"]);
 }

@@ -1746,19 +1746,9 @@ async fn an_input_required_task_is_answered_by_tasks_update() {
             asking.task.payload
         );
     };
-    assert!(
-        input_requests.contains_key("input"),
-        "the question is keyed 'input': {input_requests:?}"
-    );
+    assert_eq!(input_requests.len(), 1, "one question: {input_requests:?}");
 
-    let mut answers = InputResponses::new();
-    answers.insert(
-        "input".to_string(),
-        serde_json::json!({
-            "action": "accept",
-            "content": { "answer": "sampled response: 42" },
-        }),
-    );
+    let answers = answer_to(&peer, "ask-1", "sampled response: 42").await;
     peer.update_task(UpdateTaskParams::new("ask-1", answers))
         .await
         .expect("tasks/update is acknowledged");
@@ -2131,14 +2121,7 @@ async fn the_answer_to_a_tasks_update_carries_the_skill_id_that_asked() {
         .unwrap();
     assert_eq!(asking.task.status(), rmcp::model::TaskStatus::InputRequired);
 
-    let mut answers = InputResponses::new();
-    answers.insert(
-        "input".to_string(),
-        serde_json::json!({
-            "action": "accept",
-            "content": { "answer": "sampled response: 42" },
-        }),
-    );
+    let answers = answer_to(&peer, "skill-ask-1", "sampled response: 42").await;
     peer.update_task(UpdateTaskParams::new("skill-ask-1", answers))
         .await
         .expect("tasks/update is acknowledged");
@@ -2234,14 +2217,7 @@ async fn a_task_id_in_flight_cannot_move_to_another_skill() {
         "the refusal names the skill that holds the task: {reason}"
     );
 
-    let mut answers = InputResponses::new();
-    answers.insert(
-        "input".to_string(),
-        serde_json::json!({
-            "action": "accept",
-            "content": { "answer": "sampled response: 42" },
-        }),
-    );
+    let answers = answer_to(&peer, "skill-rebind-1", "sampled response: 42").await;
     peer.update_task(UpdateTaskParams::new("skill-rebind-1", answers))
         .await
         .expect("tasks/update is acknowledged");
@@ -2366,6 +2342,21 @@ fn an_answer() -> InputResponses {
     answers
 }
 
+/// The answer to what a task asks, under the key it asks by.
+async fn answer_to(
+    peer: &rmcp::service::Peer<rmcp::RoleClient>,
+    task_id: &str,
+    answer: &str,
+) -> InputResponses {
+    let asking = peer.get_task(GetTaskParams::new(task_id)).await.unwrap();
+    let TaskPayload::InputRequired { input_requests } = asking.task.payload else {
+        panic!("{task_id} asks something: {:?}", asking.task.payload);
+    };
+    let answer = serde_json::json!({ "action": "accept", "content": { "answer": answer } });
+    let keys = input_requests.into_keys();
+    keys.map(|key| (key, answer.clone())).collect()
+}
+
 /// A host that routes a task by its id makes the ids itself. The client is
 /// told the id that was made, the agent is asked under it, and an id the
 /// client names is the client's.
@@ -2439,9 +2430,10 @@ async fn a_question_asked_before_a_restart_is_answered_after_it() {
     drop(before);
 
     let after = tasks_client(bridge()).await;
+    let answers = answer_to(after.peer(), "kept-1", "yes").await;
     after
         .peer()
-        .update_task(UpdateTaskParams::new("kept-1", an_answer()))
+        .update_task(UpdateTaskParams::new("kept-1", answers))
         .await
         .expect("the answer is taken");
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -2524,9 +2516,10 @@ async fn a_task_waiting_for_auth_is_taken_up_after_a_restart() {
         .await
         .unwrap();
     assert_eq!(shown.task.status(), rmcp::model::TaskStatus::InputRequired);
+    let answers = answer_to(after.peer(), "auth-restart-1", "yes").await;
     after
         .peer()
-        .update_task(UpdateTaskParams::new("auth-restart-1", an_answer()))
+        .update_task(UpdateTaskParams::new("auth-restart-1", answers))
         .await
         .expect("a task waiting for auth is answered like one waiting for input");
     tokio::time::timeout(std::time::Duration::from_secs(5), async {

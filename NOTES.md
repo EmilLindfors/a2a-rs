@@ -1227,6 +1227,14 @@ The call does not raise an elicitation for it, as it does for `InputRequired`.
 MCP forbids asking for a credential with a form, and the agent's text may do just
 that.
 
+**A question is named by the message that asks it.** (2026-12-25) The tasks
+extension wants a key for each question that is not used for another while the
+task lives. A counter is the obvious one, and somebody has to keep it: a bridge
+forgets it at a restart, and two bridges in front of one agent count apart. The
+A2A message that asks has an id of its own, and whoever reads the task finds the
+same one. An agent that asks again under an id it has used gets what the fixed
+key got, a client that takes the question for answered.
+
 **A detached call has to write down what happened to it.** (2026-09-07) Two
 holes, both from nobody waiting on the return value. The task id is handed to
 the client before the agent has replied, so `tasks/get` had nothing to answer

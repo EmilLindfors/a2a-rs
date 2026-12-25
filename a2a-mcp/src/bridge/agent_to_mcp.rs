@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// Metadata key under which [`AgentToMcpBridge`] records the id of the skill
 /// a call is for.
@@ -948,31 +948,41 @@ impl AgentToMcpBridge {
     }
 
     /// The task's question as input requests, for a client that answers them with
-    /// its next request. There is one, under `input`.
+    /// its next request. There is one, under [`Self::question_key`].
     fn input_requests_for(task: &Task) -> InputRequests {
         let question = ElicitRequest::new(Self::elicitation_for(task));
-        InputRequests::from([("input".to_string(), InputRequest::Elicitation(question))])
+        InputRequests::from([(
+            Self::question_key(task),
+            InputRequest::Elicitation(question),
+        )])
     }
 
-    /// The text of the user's answer, out of the responses to the input requests
-    /// of [`Self::input_requests_for`].
+    /// The key of the question a task waits on: the id of the message that asks
+    /// it, or that came last.
     ///
-    /// One question is asked at a time, so the first response is the answer,
-    /// whatever the client keyed it under. An elicitation result answers with
-    /// `{action, content}`; a client that sends the bare string it would have
-    /// typed is taken at its word rather than refused, since the A2A task
-    /// receives text either way.
+    /// A key means one question for as long as the task lives. A client does not
+    /// show its user a question under a key it has answered, and a response that
+    /// arrives twice is not the answer to the next question.
+    fn question_key(task: &Task) -> String {
+        let asks = task.status.message.as_option().or(task.history.last());
+        asks.map(|message| message.message_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| "input".to_string())
+    }
+
+    /// The text of the user's answer, out of the response to a question.
+    ///
+    /// An elicitation result answers with `{action, content}`; a client that
+    /// sends the bare string it would have typed is taken at its word rather
+    /// than refused, since the A2A task receives text either way.
     ///
     /// `None` is a refusal: the elicitation was declined or cancelled, or the
-    /// responses carry nothing.
-    fn answer_from(responses: &InputResponses) -> Option<String> {
-        let value = responses
-            .get("input")
-            .or_else(|| responses.values().next())?;
-        if let Some(text) = value.as_str() {
+    /// response carries nothing.
+    fn answer_from(response: &serde_json::Value) -> Option<String> {
+        if let Some(text) = response.as_str() {
             return Some(text.to_string());
         }
-        let object = value.as_object()?;
+        let object = response.as_object()?;
         match object.get("action").and_then(serde_json::Value::as_str) {
             Some("accept") | None => {}
             Some(_) => return None,
@@ -1268,19 +1278,19 @@ impl AgentToMcpBridge {
             return Err(Self::task_held_by(task_id, &asked, skill_id));
         }
 
-        let outcome = match Self::answer_from(responses) {
-            Some(answer) => {
+        let outcome = if let Some(response) = responses.get(&Self::question_key(&task)) {
+            if let Some(answer) = Self::answer_from(response) {
                 let context_id = Self::context_of(&task);
                 let parts = vec![Part::text(answer)];
                 self.call_skill(skill_id, task_id, context_id, parts, drive)
                     .await
-            }
-            // Without a response, the question stands and is asked again.
-            None if responses.is_empty() => self.outcome(skill_id, &task, &drive),
-            None => {
+            } else {
                 debug!("User declined to answer task {task_id}");
                 self.result_of(skill_id, &task).map(Outcome::Result)
             }
+        } else {
+            debug!("No response to the question of task {task_id}; asking it again");
+            self.outcome(skill_id, &task, &drive)
         };
         outcome.map_err(|e| e.to_mcp_error())
     }
@@ -2064,6 +2074,10 @@ impl ServerHandler for AgentToMcpBridge {
     /// A declined or cancelled answer cancels the A2A task. The agent asked a
     /// question it cannot continue without, so leaving the task parked would
     /// leave it parked forever.
+    ///
+    /// A response to any other question than the one the task waits on is
+    /// acknowledged and ignored, as the extension has it: a client may send an
+    /// answer twice, and the agent may have asked something else since.
     fn update_task(
         &self,
         request: UpdateTaskParams,
@@ -2074,32 +2088,41 @@ impl ServerHandler for AgentToMcpBridge {
 
             let held = self.task_skills.lock().await.get(&request.task_id).cloned();
             let skill_id = match held {
-                Some(skill_id) => {
-                    let waiting = self
-                        .tasks_cache
-                        .lock()
-                        .await
-                        .get(&request.task_id)
-                        .is_some_and(|task| task.status.state.is_interrupted());
-                    if !waiting {
-                        return Err(Self::task_not_waiting(&request.task_id));
-                    }
-                    skill_id
-                }
+                Some(skill_id) => skill_id,
                 None => self.take_up(&request.task_id).await?,
             };
 
-            match Self::answer_from(&request.input_responses) {
+            let (answer, context_id) = {
+                let mut tasks_cache = self.tasks_cache.lock().await;
+                let task = tasks_cache
+                    .get_mut(&request.task_id)
+                    .filter(|task| task.status.state.is_interrupted())
+                    .ok_or_else(|| Self::task_not_waiting(&request.task_id))?;
+                let key = Self::question_key(task);
+                let Some(response) = request.input_responses.get(&key) else {
+                    warn!(
+                        "Task {} waits for an answer to '{key}', and is sent one to {:?}",
+                        request.task_id,
+                        request.input_responses.keys()
+                    );
+                    return Ok(());
+                };
+                let answer = Self::answer_from(response);
+                if answer.is_some() {
+                    // The question is answered now, however long the agent takes
+                    // to say what it makes of it.
+                    task.status = ::buffa::MessageField::some(a2a_rs::domain::TaskStatus::new(
+                        TaskState::Working,
+                        None,
+                    ));
+                }
+                (answer, Self::context_of(task).map(str::to_string))
+            };
+
+            match answer {
                 Some(answer) => {
                     // The answer goes on in the conversation the question
                     // was asked in.
-                    let context_id = self
-                        .tasks_cache
-                        .lock()
-                        .await
-                        .get(&request.task_id)
-                        .and_then(Self::context_of)
-                        .map(str::to_string);
                     self.spawn_driver(
                         skill_id,
                         request.task_id.clone(),
@@ -2264,5 +2287,28 @@ mod tests {
             assert!(value.get(envelope_key).is_none());
         }
         assert_eq!(value[SKILL_ID_METADATA_KEY], "refund");
+    }
+
+    /// A question is told from the one before it by the message that asks it, or
+    /// by the answer in between when the agent only sets the state.
+    #[test]
+    fn a_question_is_named_by_the_last_message() {
+        let message = |id: &str| Message::user_text("text".to_string(), id.to_string());
+        let key = |status: Option<Message>, history: &[&str]| {
+            let task = Task::builder()
+                .id("task".to_string())
+                .context_id("ctx".to_string())
+                .status(a2a_rs::domain::TaskStatus::new(
+                    TaskState::InputRequired,
+                    status,
+                ))
+                .history(history.iter().map(|id| message(id)).collect())
+                .build();
+            AgentToMcpBridge::question_key(&task)
+        };
+        assert_eq!(key(Some(message("asks")), &["call"]), "asks");
+        assert_eq!(key(None, &["call"]), "call");
+        assert_eq!(key(None, &["call", "answer"]), "answer");
+        assert_eq!(key(Some(message("")), &[]), "input");
     }
 }

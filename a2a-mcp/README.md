@@ -229,8 +229,9 @@ all name the same task on both sides.
 
 An agent that stops on `InputRequired` has a question for the user.
 `AgentToMcpBridge` asks the user of the MCP client, with a form of one field,
-and the answer is the next A2A message on the task. How it is asked depends on
-the client:
+and the answer is the next A2A message on the task. The key of the question in
+`inputRequests` is the id of the agent's message, and the answer has to come
+under it. How it is asked depends on the client:
 
 - A client that holds the task finds the question in `tasks/get` and answers it
   with `tasks/update`.
