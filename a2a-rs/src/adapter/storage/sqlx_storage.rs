@@ -832,9 +832,44 @@ impl SqlxTaskStorage {
     /// whole, so selecting a column nobody reads fails the query on PostgreSQL.
     fn task_columns(&self) -> String {
         format!(
-            "id, context_id, status_state, status_message, metadata, artifacts, {}",
+            "id, context_id, status_state, status_message, metadata, artifacts, version, {}",
             self.dialect.status_at()
         )
+    }
+
+    /// One task's row, with the version it was read at.
+    ///
+    /// Both from one statement. A version read after its task would vouch for a
+    /// write the caller never saw, and the conditional update that followed
+    /// would be accepted and write over it: the lost update versioning exists
+    /// to prevent.
+    async fn read_task(&self, task_id: &str) -> Result<VersionedTask, A2AError> {
+        let query = format!("SELECT {} FROM tasks WHERE id = ?", self.task_columns());
+        let row = sqlx::query(self.sql(&query))
+            .bind(task_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| A2AError::DatabaseError(format!("Failed to get task: {}", e)))?
+            .ok_or_else(|| A2AError::TaskNotFound(task_id.to_string()))?;
+        Self::row_to_versioned_task(&row)
+    }
+
+    /// Add what a task's own row does not hold: its artifacts and its history.
+    async fn fill_task(
+        &self,
+        mut task: Task,
+        history_length: Option<u32>,
+    ) -> Result<Task, A2AError> {
+        task.artifacts = self.load_artifacts(&task.id).await?;
+        task.history = self.load_task_history(&task.id, history_length).await?;
+        Ok(task)
+    }
+
+    fn row_to_versioned_task(row: &sqlx::any::AnyRow) -> Result<VersionedTask, A2AError> {
+        let version: i64 = row
+            .try_get("version")
+            .map_err(|e| A2AError::DatabaseError(format!("Failed to get version: {}", e)))?;
+        Ok(VersionedTask::new(Self::row_to_task(row)?, version as u64))
     }
 
     /// Convert database row to Task
@@ -989,16 +1024,19 @@ impl SqlxTaskStorage {
     /// stopped there — would pair the new state with the last one's time, and
     /// the conversation would be missing a message the task carries.
     ///
-    /// `expected` makes the write conditional on the stored version. Answers
-    /// whether it applied; `false` is a task that is not there, or not at that
-    /// version.
+    /// `expected` makes the write conditional on the stored version. `None` back
+    /// is a task that is not there, or not at that version.
+    ///
+    /// What comes back otherwise is the task as this write left it, read before
+    /// the transaction lets anybody else at the row. The caller announces that
+    /// status, and one read afterwards could already be another writer's.
     async fn write_status(
         &self,
         task_id: &str,
         expected: Option<u64>,
         state: TaskState,
         message: Option<&Message>,
-    ) -> Result<bool, A2AError> {
+    ) -> Result<Option<VersionedTask>, A2AError> {
         let message = message_json(message)?;
         let failed =
             |e: sqlx::Error| A2AError::DatabaseError(format!("Failed to update task status: {e}"));
@@ -1028,7 +1066,7 @@ impl SqlxTaskStorage {
         }
         let updated = update.execute(&mut *tx).await.map_err(failed)?;
         if updated.rows_affected() == 0 {
-            return Ok(false);
+            return Ok(None);
         }
 
         sqlx::query(self.dialect.insert_status())
@@ -1040,8 +1078,15 @@ impl SqlxTaskStorage {
             .await
             .map_err(failed)?;
 
+        let written = format!("SELECT {} FROM tasks WHERE id = ?", self.task_columns());
+        let written = sqlx::query(self.sql(&written))
+            .bind(task_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(failed)?;
+
         tx.commit().await.map_err(failed)?;
-        Ok(true)
+        Self::row_to_versioned_task(&written).map(Some)
     }
 
     /// Claim `context_id` for `caller` if nobody holds it, then refuse a caller
@@ -1297,17 +1342,14 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
         message: Option<Message>,
     ) -> Result<Task, A2AError> {
         let task_id = id.as_str();
-        if !self
-            .write_status(task_id, None, state, message.as_ref())
-            .await?
-        {
-            return Err(A2AError::TaskNotFound(task_id.to_string()));
-        }
-
         // Persistence only: announcing the change to streaming subscribers is
         // the orchestration layer's job (see `TaskStatusBroadcast`), not a side
         // effect of the mutator.
-        self.get(id, None).await
+        let written = self
+            .write_status(task_id, None, state, message.as_ref())
+            .await?
+            .ok_or_else(|| A2AError::TaskNotFound(task_id.to_string()))?;
+        self.fill_task(written.task, None).await
     }
 
     async fn exists(&self, id: &TaskId) -> Result<bool, A2AError> {
@@ -1325,64 +1367,52 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
     }
 
     async fn get(&self, id: &TaskId, history_length: Option<u32>) -> Result<Task, A2AError> {
-        let task_id = id.as_str();
-        // Get task from database
-        let query_str = format!("SELECT {} FROM tasks WHERE id = ?", self.task_columns());
-        let sql = self.sql(&query_str);
-        let row = sqlx::query(sql)
-            .bind(task_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| A2AError::DatabaseError(format!("Failed to get task: {}", e)))?;
-
-        let Some(row) = row else {
-            return Err(A2AError::TaskNotFound(task_id.to_string()));
-        };
-
-        let mut task = Self::row_to_task(&row)?;
-        task.artifacts = self.load_artifacts(task_id).await?;
-
-        // Load history
-        if history_length.is_some() || history_length.is_none() {
-            let history = self.load_task_history(task_id, history_length).await?;
-            task.history = history;
-        }
-
-        Ok(task)
+        let task = self.read_task(id.as_str()).await?.task;
+        self.fill_task(task, history_length).await
     }
 
     async fn cancel(&self, id: &TaskId) -> Result<Task, A2AError> {
         let task_id = id.as_str();
-        // Get current task
-        let task = self.get(id, None).await?;
+        loop {
+            let VersionedTask { task, version } = self.read_task(task_id).await?;
 
-        // Anything that has not finished can be canceled — a queued
-        // (`Submitted`) task most of all, and an `InputRequired` one, where
-        // cancelling is how a client says "never mind". See
-        // `TaskState::is_cancelable`.
-        if !task.status.state.is_cancelable() {
-            return Err(A2AError::TaskNotCancelable(format!(
-                "Task {} has already finished in state {:?} and cannot be canceled",
-                task_id, task.status.state
-            )));
+            // Anything that has not finished can be canceled — a queued
+            // (`Submitted`) task most of all, and an `InputRequired` one, where
+            // cancelling is how a client says "never mind". See
+            // `TaskState::is_cancelable`.
+            if !task.status.state.is_cancelable() {
+                return Err(A2AError::TaskNotCancelable(format!(
+                    "Task {} has already finished in state {:?} and cannot be canceled",
+                    task_id, task.status.state
+                )));
+            }
+
+            // Create a cancellation message
+            let mut cancel_message = Message::agent_text(
+                format!("Task {} canceled.", task_id),
+                uuid::Uuid::new_v4().to_string(),
+            );
+            cancel_message.task_id = task_id.to_string();
+            cancel_message.context_id = task.context_id;
+
+            // Persistence only: the orchestration layer announces the
+            // cancellation to streaming subscribers (see `TaskStatusBroadcast`).
+            //
+            // At the version just checked, so a task that finished in the
+            // meantime stays finished: the write is refused, and the next look
+            // at it says why it cannot be canceled.
+            if let Some(canceled) = self
+                .write_status(
+                    task_id,
+                    Some(version),
+                    TaskState::Canceled,
+                    Some(&cancel_message),
+                )
+                .await?
+            {
+                return self.fill_task(canceled.task, None).await;
+            }
         }
-
-        // Create a cancellation message
-        let mut cancel_message = Message::agent_text(
-            format!("Task {} canceled.", task_id),
-            uuid::Uuid::new_v4().to_string(),
-        );
-        cancel_message.task_id = task_id.to_string();
-        cancel_message.context_id = task.context_id.clone();
-
-        // The cancellation message is the status message, which is what the
-        // in-memory store does by handing it to `Task::update_status`.
-        self.write_status(task_id, None, TaskState::Canceled, Some(&cancel_message))
-            .await?;
-
-        // Persistence only: the orchestration layer announces the cancellation
-        // to streaming subscribers (see `TaskStatusBroadcast`).
-        self.get(id, None).await
     }
 }
 
@@ -1422,8 +1452,8 @@ impl AsyncTaskVersioning for SqlxTaskStorage {
         id: &TaskId,
         history_length: Option<u32>,
     ) -> Result<VersionedTask, A2AError> {
-        let task = self.get(id, history_length).await?;
-        let version = self.version(id).await?;
+        let VersionedTask { task, version } = self.read_task(id.as_str()).await?;
+        let task = self.fill_task(task, history_length).await?;
         Ok(VersionedTask::new(task, version))
     }
 
@@ -1436,12 +1466,12 @@ impl AsyncTaskVersioning for SqlxTaskStorage {
     ) -> Result<VersionedTask, A2AError> {
         let task_id = id.as_str();
 
-        // Conditional update: both backends apply it atomically, so the row
-        // count tells us whether the version matched without a separate lock.
-        if !self
+        // Conditional update: both backends apply it atomically, so whether a
+        // row matched tells us whether the version did, without a separate lock.
+        let Some(VersionedTask { task, version }) = self
             .write_status(task_id, Some(expected), state, message.as_ref())
             .await?
-        {
+        else {
             // No row matched: either the task is gone or the version moved on.
             return match self.current_version(task_id).await? {
                 Some(actual) => Err(A2AError::VersionConflict {
@@ -1451,10 +1481,10 @@ impl AsyncTaskVersioning for SqlxTaskStorage {
                 }),
                 None => Err(A2AError::TaskNotFound(task_id.to_string())),
             };
-        }
+        };
 
-        let task = self.get(id, None).await?;
-        Ok(VersionedTask::new(task, expected + 1))
+        let task = self.fill_task(task, None).await?;
+        Ok(VersionedTask::new(task, version))
     }
 }
 

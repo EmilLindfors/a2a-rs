@@ -285,6 +285,107 @@ where
     }
 }
 
+/// The loop `AsyncTaskVersioning` documents — read, decide, write at the version
+/// read, try again on a conflict — loses no update however many callers run it
+/// at once.
+///
+/// The SQL store read the task and then, in another statement, its version. A
+/// write landing between the two paired an old task with the new version, so
+/// the conditional update that followed was accepted and wrote over a change
+/// its caller had never seen.
+async fn a_versioned_write_loses_no_update<S>(storage: &S, label: &str)
+where
+    S: AsyncTaskLifecycle + AsyncTaskVersioning,
+{
+    const WRITERS: usize = 8;
+    const EACH: usize = 5;
+
+    let id = tid("counted");
+    storage.create(&id, &cid("ctx-counted")).await.unwrap();
+
+    let count_up = async || {
+        for _ in 0..EACH {
+            loop {
+                let read = storage.get_versioned(&id, None).await.unwrap();
+                let seen: usize = status_text(&read.task).map_or(0, |text| text.parse().unwrap());
+                let next = agent_says(&(seen + 1).to_string());
+                match storage
+                    .update_status_checked(&id, read.version, TaskState::Working, Some(next))
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(A2AError::VersionConflict { .. }) => continue,
+                    Err(e) => panic!("[{label}] {e}"),
+                }
+            }
+        }
+    };
+    futures::future::join_all((0..WRITERS).map(|_| count_up())).await;
+
+    let task = storage.get(&id, None).await.unwrap();
+    assert_eq!(
+        status_text(&task),
+        Some((WRITERS * EACH).to_string()),
+        "[{label}] every increment has to be in the final count"
+    );
+}
+
+/// A task that finishes while it is being canceled stays finished.
+///
+/// Whichever write lands first, the task ends up completed: a cancel that comes
+/// second is refused, and one that comes first is written over. The SQL store
+/// checked the state in one statement and wrote the cancellation in another
+/// without looking again, so a completion between them was lost.
+async fn a_cancel_does_not_undo_a_task_that_finished(
+    storage: &impl AsyncTaskLifecycle,
+    label: &str,
+) {
+    for round in 0..20 {
+        let id = tid(&format!("race-{round}"));
+        storage.create(&id, &cid("ctx-race")).await.unwrap();
+
+        let (canceled, completed) = futures::join!(
+            storage.cancel(&id),
+            storage.update_status(&id, TaskState::Completed, Some(agent_says("done"))),
+        );
+        completed.unwrap();
+        assert!(
+            matches!(canceled, Ok(_) | Err(A2AError::TaskNotCancelable(_))),
+            "[{label}] {canceled:?}"
+        );
+
+        let task = storage.get(&id, None).await.unwrap();
+        assert_eq!(
+            task.status.state,
+            TaskState::Completed,
+            "[{label}] the cancel wrote over a finished task"
+        );
+    }
+}
+
+/// A status write answers with the status it wrote, not with whatever another
+/// writer has set by the time it looks. The answer is what gets announced to
+/// streams and webhooks, so a status missing from it is never announced.
+async fn a_write_answers_with_the_status_it_wrote(storage: &impl AsyncTaskLifecycle, label: &str) {
+    let id = tid("announced");
+    storage.create(&id, &cid("ctx-announced")).await.unwrap();
+
+    let writes = (0..10).map(|n| {
+        let text = format!("step {n}");
+        let id = &id;
+        async move {
+            let written = storage
+                .update_status(id, TaskState::Working, Some(agent_says(&text)))
+                .await
+                .unwrap();
+            (text, status_text(&written))
+        }
+    });
+    for (wrote, answered) in futures::future::join_all(writes).await {
+        assert_eq!(answered, Some(wrote), "[{label}]");
+    }
+}
+
 /// Every backend runs every assertion above. A backend added later gets one
 /// call here and inherits the lot.
 ///
@@ -302,6 +403,9 @@ macro_rules! parity_suite {
             a_canceled_task_says_why(&storage, $label).await;
             a_kept_artifact_is_read_back(&storage, $label).await;
             a_status_keeps_the_time_it_was_set(&storage, $label).await;
+            a_versioned_write_loses_no_update(&storage, $label).await;
+            a_cancel_does_not_undo_a_task_that_finished(&storage, $label).await;
+            a_write_answers_with_the_status_it_wrote(&storage, $label).await;
         }
     };
 }
