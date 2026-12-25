@@ -148,7 +148,7 @@ pub trait BridgeBackend: Send + Sync {
     }
 }
 
-/// HTTP backend for the bridge, communicating with the agent via JSON-RPC over HTTP.
+/// HTTP backend for the bridge, which reaches the agent over ConnectRPC.
 pub struct HttpBackend {
     pub client: HttpClient,
 }
@@ -285,8 +285,8 @@ where
 /// The bridge can reach the agent in two ways:
 ///
 /// * **HTTP** — [`AgentToMcpBridge::new`] takes an [`HttpClient`] and speaks
-///   A2A's JSON-RPC over HTTP. Use this when the agent lives in another
-///   process or on another host.
+///   ConnectRPC. Use this when the agent lives in another process or on another
+///   host.
 /// * **In-process** — [`AgentToMcpBridge::with_handler`] takes an
 ///   [`AsyncMessageHandler`] directly and calls it without going through the
 ///   network. Use this when the bridge and the agent live in the same process

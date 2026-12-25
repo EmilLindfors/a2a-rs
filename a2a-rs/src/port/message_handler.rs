@@ -37,8 +37,10 @@ pub trait AsyncMessageHandler: Send + Sync {
     /// ignore it.
     ///
     /// The call is part of the request. A client that hangs up drops it, and work
-    /// that is done in it ends there. See [`outlives_request`] for a handler whose
-    /// work does not.
+    /// that is done in it ends there. Until it returns that client hears nothing,
+    /// not even when it streams. So an agent that takes its time does the work in a
+    /// tokio task of its own, and returns the A2A task as `Working`. A handler that
+    /// does so may also say that its work [`outlives_request`].
     ///
     /// [`outlives_request`]: Self::outlives_request
     async fn process_message(

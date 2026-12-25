@@ -1002,6 +1002,12 @@ draft the TODO item was written against: there is no per-call opt-in, so
 declaring the extension means any tool may answer with a task, and the
 bridge handles one wherever it calls a tool.
 
+Amended 2026-12-25: the transport stores nothing of what `process_message`
+returns. A client is handed the bridge's task, and `GetTask` then says that there
+is none. `SubscribeToTask` says the same, so over the wire nobody can read the
+updates while the call runs. The call still has to be watched inside the request,
+as there is nowhere to put its result later. `TODO.md` has what it would take.
+
 **A 2026-07-28 client's capabilities are on the request, not the
 handshake.** (2026-09-07) Under the discover lifecycle
 `Peer::peer_info()` is not filled from `initialize`; each request carries

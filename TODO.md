@@ -122,6 +122,15 @@ project end to end*), set 2026-09-05.
         guards a context window stops guarding it. A blob's token cost is the
         provider's business (Gemini bills an image by tiles), so the estimate
         needs a per-media rule rather than a byte count.
+- [ ] **A server does not know the tasks that `McpToA2ABridge` runs.**
+      The bridge returns the task of a tool call and stores it nowhere, so
+      `GetTask`, `SubscribeToTask` and `CancelTask` answer that it does not
+      exist, and its webhooks are not called. `ResponderMessageHandler` does all
+      of that for an agent that only replies, and drops the work when its task is
+      cancelled, which is what the bridge's cancel guards wait for. The bridge
+      could be given a store and do the same around a call. What is in the way is
+      that a call can bring artifacts, and a `Responder` returns a message and a
+      state.
 - [x] **The bridge reports the caller's own question as progress.** Done
       2026-12-25: `AgentToMcpBridge::status_text` skips a status message from
       the user, so a turn that starts `Working` with one sends no text in its
@@ -278,6 +287,15 @@ Real work, unscheduled. Each reshapes a surface and warrants its own pass.
       stream and could put it on the task: an SSE `id:` for the JSON-RPC and
       REST bindings, metadata over ConnectRPC. Done when a stream that is cut
       right after the task resumes with everything since.
+- [ ] **A stream opens when the agent is done, if it works inside the call.** For
+      a handler that does not say `outlives_request`, `send_streaming_message`
+      waits for `process_message` to return, and then sends the finished task and
+      everything that was announced on the way at once. The stream could carry the
+      call along instead and open at the first update; a client that hangs up
+      would still drop both. But the finished task that comes first today also has
+      what the handler stored and never announced, such as an artifact, and a
+      stream that opens early has to add that at the end. Done when a client sees
+      an update while the handler that announced it is still running.
 - [ ] **A webhook that does not answer holds up the task.** Delivery is awaited
       where an update is announced, so every update waits for the slowest of
       the task's webhooks: 7 s for one that refuses the connection, 127 s for
