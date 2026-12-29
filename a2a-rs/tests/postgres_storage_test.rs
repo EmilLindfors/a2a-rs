@@ -183,10 +183,13 @@ async fn a_task_without_history_is_listed_after_a_restart() {
     for _ in 0..2 {
         let storage = storage_or_skip!();
         let listed = storage
-            .list(&ListTasksParams {
-                context_id: Some(context.to_string()),
-                ..Default::default()
-            })
+            .list(
+                &ListTasksParams {
+                    context_id: Some(context.to_string()),
+                    ..Default::default()
+                },
+                Caller::Agent,
+            )
             .await
             .expect("list");
         assert_eq!(listed.tasks.len(), 1);
@@ -243,12 +246,15 @@ async fn listing_filters_by_context_status_and_time() {
         .expect("update");
 
     let listed = storage
-        .list(&ListTasksParams {
-            context_id: Some(context.as_str().to_string()),
-            status: Some(TaskState::Working),
-            status_timestamp_after: Some(before.to_rfc3339()),
-            ..Default::default()
-        })
+        .list(
+            &ListTasksParams {
+                context_id: Some(context.as_str().to_string()),
+                status: Some(TaskState::Working),
+                status_timestamp_after: Some(before.to_rfc3339()),
+                ..Default::default()
+            },
+            Caller::Agent,
+        )
         .await
         .expect("list");
 
@@ -266,13 +272,16 @@ async fn a_future_timestamp_filter_matches_nothing() {
     storage.create(&tid(), &context).await.expect("create");
 
     let listed = storage
-        .list(&ListTasksParams {
-            context_id: Some(context.as_str().to_string()),
-            status_timestamp_after: Some(
-                (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
-            ),
-            ..Default::default()
-        })
+        .list(
+            &ListTasksParams {
+                context_id: Some(context.as_str().to_string()),
+                status_timestamp_after: Some(
+                    (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                ),
+                ..Default::default()
+            },
+            Caller::Agent,
+        )
         .await
         .expect("list");
 
@@ -518,11 +527,14 @@ async fn an_artifact_is_upserted_in_its_place() {
     ];
     assert_eq!(kept(&storage.get(&id, None).await.unwrap()), expected);
     let listed = storage
-        .list(&ListTasksParams {
-            context_id: Some(context.as_str().to_string()),
-            include_artifacts: Some(true),
-            ..Default::default()
-        })
+        .list(
+            &ListTasksParams {
+                context_id: Some(context.as_str().to_string()),
+                include_artifacts: Some(true),
+                ..Default::default()
+            },
+            Caller::Agent,
+        )
         .await
         .unwrap();
     assert_eq!(kept(&listed.tasks[0]), expected);

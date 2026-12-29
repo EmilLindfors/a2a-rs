@@ -52,7 +52,7 @@ use serde_json::Value;
 use crate::{
     application::TaskService,
     domain::{
-        A2AError, TaskId, TaskPushNotificationConfig,
+        self, A2AError, TaskId, TaskPushNotificationConfig,
         core::task::history_limit,
         generated::{
             CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
@@ -248,15 +248,16 @@ impl JsonRpcAdapter {
         params: Option<Value>,
         caller: Option<AuthPrincipal>,
     ) -> Result<Value, A2AError> {
+        let acting = acting_for(caller.as_ref());
         match method {
-            methods::GET_TASK => self.get_task(params).await,
-            methods::LIST_TASKS => self.list_tasks(params).await,
-            methods::CANCEL_TASK => self.cancel_task(params).await,
+            methods::GET_TASK => self.get_task(params, acting).await,
+            methods::LIST_TASKS => self.list_tasks(params, acting).await,
+            methods::CANCEL_TASK => self.cancel_task(params, acting).await,
             methods::SEND_MESSAGE => self.send_message(params, caller).await,
-            methods::CREATE_PUSH_CONFIG => self.create_push_config(params).await,
-            methods::GET_PUSH_CONFIG => self.get_push_config(params).await,
-            methods::LIST_PUSH_CONFIGS => self.list_push_configs(params).await,
-            methods::DELETE_PUSH_CONFIG => self.delete_push_config(params).await,
+            methods::CREATE_PUSH_CONFIG => self.create_push_config(params, acting).await,
+            methods::GET_PUSH_CONFIG => self.get_push_config(params, acting).await,
+            methods::LIST_PUSH_CONFIGS => self.list_push_configs(params, acting).await,
+            methods::DELETE_PUSH_CONFIG => self.delete_push_config(params, acting).await,
             methods::GET_EXTENDED_AGENT_CARD => self.extended_card().await,
             methods::SEND_STREAMING_MESSAGE | methods::SUBSCRIBE_TO_TASK => Err(
                 A2AError::InvalidParams("streaming method requires SSE transport".to_string()),
@@ -265,19 +266,30 @@ impl JsonRpcAdapter {
         }
     }
 
-    async fn get_task(&self, params: Option<Value>) -> Result<Value, A2AError> {
+    async fn get_task(
+        &self,
+        params: Option<Value>,
+        caller: domain::Caller<'_>,
+    ) -> Result<Value, A2AError> {
         let req: GetTaskRequest = parse_params(params)?;
         let id: TaskId = req.id.parse()?;
         let task = self
             .service
-            .get(&id, history_limit(req.history_length)?)
+            .get(&id, history_limit(req.history_length)?, caller)
             .await?;
         to_value(&task)
     }
 
-    async fn list_tasks(&self, params: Option<Value>) -> Result<Value, A2AError> {
+    async fn list_tasks(
+        &self,
+        params: Option<Value>,
+        caller: domain::Caller<'_>,
+    ) -> Result<Value, A2AError> {
         let req: ListTasksRequest = parse_params(params)?;
-        let result = self.service.list(&list_request_to_params(req)?).await?;
+        let result = self
+            .service
+            .list(&list_request_to_params(req)?, caller)
+            .await?;
         let mut response = to_value(&ListTasksResponse {
             tasks: result.tasks,
             next_page_token: result.next_page_token,
@@ -299,10 +311,14 @@ impl JsonRpcAdapter {
         Ok(response)
     }
 
-    async fn cancel_task(&self, params: Option<Value>) -> Result<Value, A2AError> {
+    async fn cancel_task(
+        &self,
+        params: Option<Value>,
+        caller: domain::Caller<'_>,
+    ) -> Result<Value, A2AError> {
         let req: CancelTaskRequest = parse_params(params)?;
         let id: TaskId = req.id.parse()?;
-        let task = self.service.cancel(&id).await?;
+        let task = self.service.cancel(&id, caller).await?;
         to_value(&task)
     }
 
@@ -320,30 +336,45 @@ impl JsonRpcAdapter {
         to_value(&response)
     }
 
-    async fn create_push_config(&self, params: Option<Value>) -> Result<Value, A2AError> {
+    async fn create_push_config(
+        &self,
+        params: Option<Value>,
+        caller: domain::Caller<'_>,
+    ) -> Result<Value, A2AError> {
         let config: TaskPushNotificationConfig = parse_params(params)?;
-        let created = self.service.set_push_config(&config).await?;
+        let created = self.service.set_push_config(&config, caller).await?;
         to_value(&created)
     }
 
-    async fn get_push_config(&self, params: Option<Value>) -> Result<Value, A2AError> {
+    async fn get_push_config(
+        &self,
+        params: Option<Value>,
+        caller: domain::Caller<'_>,
+    ) -> Result<Value, A2AError> {
         let req: GetTaskPushNotificationConfigRequest = parse_params(params)?;
         let domain_params = crate::domain::GetTaskPushNotificationConfigParams {
             id: req.task_id,
             push_notification_config_id: Some(req.id),
             metadata: None,
         };
-        let config = self.service.get_push_config(&domain_params).await?;
+        let config = self.service.get_push_config(&domain_params, caller).await?;
         to_value(&config)
     }
 
-    async fn list_push_configs(&self, params: Option<Value>) -> Result<Value, A2AError> {
+    async fn list_push_configs(
+        &self,
+        params: Option<Value>,
+        caller: domain::Caller<'_>,
+    ) -> Result<Value, A2AError> {
         let req: ListTaskPushNotificationConfigsRequest = parse_params(params)?;
         let domain_params = crate::domain::ListTaskPushNotificationConfigsParams {
             id: req.task_id,
             metadata: None,
         };
-        let configs = self.service.list_push_configs(&domain_params).await?;
+        let configs = self
+            .service
+            .list_push_configs(&domain_params, caller)
+            .await?;
         let response = ListTaskPushNotificationConfigsResponse {
             configs,
             ..Default::default()
@@ -351,14 +382,20 @@ impl JsonRpcAdapter {
         to_value(&response)
     }
 
-    async fn delete_push_config(&self, params: Option<Value>) -> Result<Value, A2AError> {
+    async fn delete_push_config(
+        &self,
+        params: Option<Value>,
+        caller: domain::Caller<'_>,
+    ) -> Result<Value, A2AError> {
         let req: DeleteTaskPushNotificationConfigRequest = parse_params(params)?;
         let domain_params = crate::domain::DeleteTaskPushNotificationConfigParams {
             id: req.task_id,
             push_notification_config_id: req.id,
             metadata: None,
         };
-        self.service.delete_push_config(&domain_params).await?;
+        self.service
+            .delete_push_config(&domain_params, caller)
+            .await?;
         Ok(serde_json::json!({}))
     }
 
@@ -422,7 +459,10 @@ impl JsonRpcAdapter {
             }
             methods::SUBSCRIBE_TO_TASK => {
                 let req: SubscribeToTaskRequest = parse_params(params)?;
-                let (task, updates) = self.service.subscribe(&req.id, from_event_id).await?;
+                let (task, updates) = self
+                    .service
+                    .subscribe(&req.id, from_event_id, acting_for(caller.as_ref()))
+                    .await?;
                 Ok(chain_initial_task(task, updates))
             }
             unknown => Err(A2AError::MethodNotFound(unknown.to_string())),
@@ -442,6 +482,12 @@ pub fn jsonrpc_router(adapter: Arc<JsonRpcAdapter>) -> Router {
     Router::new()
         .route("/", post(jsonrpc_handler))
         .with_state(adapter)
+}
+
+/// Who the service acts for: the authenticated principal, or an anonymous caller
+/// on a server that authenticates nobody.
+fn acting_for(principal: Option<&AuthPrincipal>) -> domain::Caller<'_> {
+    domain::Caller::from(principal.map(|principal| principal.id.as_str()))
 }
 
 /// The principal the auth middleware attached to the request, if any.

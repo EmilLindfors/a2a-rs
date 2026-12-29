@@ -318,8 +318,8 @@ impl SqlxStorageBuilder {
     /// Deliver push notifications through this sender rather than the default
     /// (HTTP with the `http-client` feature, a no-op without it).
     ///
-    /// `HttpPushNotificationSender::public_only` is the one for an agent that is
-    /// open to others.
+    /// `HttpPushNotificationSender::any_address` is the one for webhooks on this
+    /// machine or in its network, which the default refuses.
     pub fn push_sender(mut self, sender: impl PushNotificationSender + 'static) -> Self {
         self.push_sender = Some(Arc::new(sender));
         self
@@ -1440,6 +1440,44 @@ impl AsyncTaskLifecycle for SqlxTaskStorage {
         Ok(row.is_some())
     }
 
+    async fn authorize_context(
+        &self,
+        context_id: &ContextId,
+        caller: Caller<'_>,
+    ) -> Result<(), A2AError> {
+        let claim = self.read_claim(context_id.as_str()).await?;
+        if ContextClaim::admits(claim.as_ref(), caller) {
+            return Ok(());
+        }
+        Err(context_access_denied(context_id.as_str()))
+    }
+
+    async fn enter_context(
+        &self,
+        context_id: &ContextId,
+        caller: Caller<'_>,
+    ) -> Result<(), A2AError> {
+        let claim = self.read_claim(context_id.as_str()).await?;
+        if ContextClaim::admits(claim.as_ref(), caller) {
+            return Ok(());
+        }
+        if claim.is_none() {
+            let sql = self.sql("SELECT id FROM tasks WHERE context_id = ? LIMIT 1");
+            let task = sqlx::query(sql)
+                .bind(context_id.as_str())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| {
+                    A2AError::DatabaseError(format!("Failed to look for tasks in context: {e}"))
+                })?;
+            if task.is_some() {
+                return Err(context_access_denied(context_id.as_str()));
+            }
+        }
+        self.claim_or_check_context(context_id.as_str(), caller)
+            .await
+    }
+
     async fn get(&self, id: &TaskId, history_length: Option<u32>) -> Result<Task, A2AError> {
         let task = self.read_task(id.as_str()).await?.task;
         self.fill_task(task, history_length).await
@@ -1616,7 +1654,11 @@ impl SqlxTaskStorage {
 #[cfg(feature = "sqlx-storage")]
 #[async_trait]
 impl AsyncTaskQuery for SqlxTaskStorage {
-    async fn list(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError> {
+    async fn list(
+        &self,
+        params: &ListTasksParams,
+        caller: Caller<'_>,
+    ) -> Result<ListTasksResult, A2AError> {
         let failed = |e: sqlx::Error| A2AError::DatabaseError(format!("Failed to list tasks: {e}"));
 
         let page_size = params.page_limit();
@@ -1649,6 +1691,23 @@ impl AsyncTaskQuery for SqlxTaskStorage {
             filters += " AND ";
             filters += self.dialect.status_since();
             values.push(self.dialect.format_status_since(since));
+        }
+        // Only what the caller may see. This is `ContextClaim::admits` in SQL,
+        // so that the count and the pages agree with it; the tests hold the two
+        // together. Each names the claims that admit rather than the ones that
+        // do not, so a marker this build does not know stays hidden.
+        match caller {
+            Caller::Agent => {}
+            Caller::Principal(owner) => {
+                filters += " AND tasks.context_id IN (SELECT id FROM contexts \
+                    WHERE (claim = 1 AND owner IS NULL) OR (claim IN (1, 3) AND owner = ?))";
+                values.push(owner.to_string());
+            }
+            Caller::Anonymous => {
+                filters += " AND NOT EXISTS (SELECT 1 FROM contexts \
+                    WHERE contexts.id = tasks.context_id \
+                    AND NOT (claim = 0 OR (claim = 1 AND owner IS NULL)))";
+            }
         }
         // A status is a row in `task_history`, and the one a task has now is the
         // newest of its rows.

@@ -13,7 +13,7 @@ use a2a_rs::{
         streaming::InMemoryStreamingHandler,
     },
     domain::{
-        A2AError, ContextId, Message, Task, TaskArtifactUpdateEvent, TaskId, TaskState,
+        A2AError, Caller, ContextId, Message, Task, TaskArtifactUpdateEvent, TaskId, TaskState,
         TaskStatusUpdateEvent,
     },
     port::{
@@ -109,6 +109,22 @@ impl AsyncTaskLifecycle for TestBusinessHandler {
     async fn exists(&self, id: &TaskId) -> Result<bool, A2AError> {
         self.storage.exists(id).await
     }
+
+    async fn authorize_context(
+        &self,
+        context_id: &ContextId,
+        caller: Caller<'_>,
+    ) -> Result<(), A2AError> {
+        self.storage.authorize_context(context_id, caller).await
+    }
+
+    async fn enter_context(
+        &self,
+        context_id: &ContextId,
+        caller: Caller<'_>,
+    ) -> Result<(), A2AError> {
+        self.storage.enter_context(context_id, caller).await
+    }
 }
 
 #[async_trait]
@@ -116,8 +132,9 @@ impl AsyncTaskQuery for TestBusinessHandler {
     async fn list(
         &self,
         params: &a2a_rs::domain::ListTasksParams,
+        caller: Caller<'_>,
     ) -> Result<a2a_rs::domain::ListTasksResult, A2AError> {
-        self.storage.list(params).await
+        self.storage.list(params, caller).await
     }
 }
 

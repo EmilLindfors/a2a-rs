@@ -173,6 +173,22 @@ impl ContextClaim {
             (Some(Self::Owner(_) | Self::Assigned(_)), _) => Access::Deny,
         }
     }
+
+    /// Whether `caller` may see what is already in a context, given its
+    /// recorded claim.
+    ///
+    /// The same rule as [`access`](Self::access), for a call that must not
+    /// claim: a principal does not come to own a task by asking to read it, so
+    /// a context nobody has claimed is hidden from every principal. An
+    /// anonymous caller still sees one, since an agent that authenticates
+    /// nobody records no owners.
+    pub(crate) fn admits(claim: Option<&Self>, caller: Caller<'_>) -> bool {
+        match Self::access(claim, caller) {
+            Access::Admit | Access::Register => true,
+            Access::Claim(claim) => claim == Self::Open,
+            Access::Deny => false,
+        }
+    }
 }
 
 #[cfg(test)]

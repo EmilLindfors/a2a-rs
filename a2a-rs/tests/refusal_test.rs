@@ -17,6 +17,7 @@ use axum::http::{Method, Request, StatusCode, header::CONTENT_TYPE};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use a2a_rs::adapter::business::ResponderMessageHandler;
 use a2a_rs::adapter::streaming::InMemoryStreamingHandler;
 use a2a_rs::adapter::{
     InMemoryTaskStorage, JsonRpcAdapter, SimpleAgentInfo, jsonrpc_router, rest_router,
@@ -573,4 +574,84 @@ async fn connectrpc_refuses_the_same_versions() {
             "{version:?} gave {answer}"
         );
     }
+}
+
+/// A finished task takes no more messages (§3.1.1). It used to be set back to
+/// work, and a new answer took the place of the one its client had read.
+#[tokio::test]
+async fn a_finished_task_takes_no_more_messages() {
+    for state in [
+        TaskState::Completed,
+        TaskState::Failed,
+        TaskState::Canceled,
+        TaskState::Rejected,
+    ] {
+        let agent = Agent::new(None);
+        agent.has_task("t1").await;
+        let id = "t1".parse().unwrap();
+        let storage = &agent.storage;
+        storage.update_status(&id, state, None).await.unwrap();
+        let before = storage.get(&id, None).await.unwrap();
+
+        for method in ["SendMessage", "SendStreamingMessage"] {
+            let answer = agent
+                .jsonrpc(
+                    &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {
+                        "message": {"messageId": "m", "taskId": "t1", "role": "ROLE_USER",
+                                    "parts": [{"text": "change your answer"}]},
+                        "configuration": {"taskPushNotificationConfig": {
+                            "url": "https://example.com/hook"}},
+                    }})
+                    .to_string(),
+                )
+                .await;
+            assert_eq!(
+                answer["error"]["code"], -32004,
+                "{state:?} {method}: {answer}"
+            );
+        }
+
+        let configs = agent
+            .jsonrpc(
+                r#"{"jsonrpc":"2.0","id":1,"method":"ListTaskPushNotificationConfigs",
+                    "params":{"taskId":"t1"}}"#,
+            )
+            .await;
+        assert_eq!(
+            configs["result"]["configs"],
+            Value::Null,
+            "{state:?}: {configs}"
+        );
+        assert_eq!(storage.get(&id, None).await.unwrap(), before);
+        assert_eq!(agent.asked.load(Ordering::SeqCst), 0, "the agent was asked");
+    }
+}
+
+/// The stock handler can be called without the service in front of it, and
+/// refuses the same. What it does with a task that waits for its client is the
+/// other half.
+#[tokio::test]
+async fn the_stock_handler_leaves_a_finished_task_alone() {
+    let storage = InMemoryTaskStorage::new();
+    let handler = ResponderMessageHandler::echo(
+        storage.clone(),
+        InMemoryStreamingHandler::new(),
+        storage.push_notifier(),
+    );
+    let id = "t1".parse().unwrap();
+    storage.create(&id, &"c1".parse().unwrap()).await.unwrap();
+    let ask = |state| storage.update_status(&id, state, None);
+    ask(TaskState::InputRequired).await.unwrap();
+
+    let message = Message::user_text("hello".to_string(), "m1".to_string());
+    let ctx = RequestContext::anonymous();
+    let answered = handler.process_message("t1", &message, &ctx).await.unwrap();
+    assert_eq!(answered.status.state, TaskState::Completed);
+
+    let refused = handler.process_message("t1", &message, &ctx).await;
+    assert!(
+        matches!(refused, Err(A2AError::UnsupportedOperation(_))),
+        "{refused:?}"
+    );
+    assert_eq!(storage.get(&id, None).await.unwrap(), answered);
 }

@@ -33,8 +33,9 @@ use futures::{FutureExt, StreamExt};
 use crate::{
     application::{
         HasPushNotifier, HasStreaming, HasTaskLifecycle, TaskStatusBroadcast, UpdateStream,
+        task_service::{hide_denied, refuse_finished},
     },
-    domain::{A2AError, ContextId, Message, Task, TaskId, TaskState},
+    domain::{A2AError, Caller, ContextId, Message, Task, TaskId, TaskState},
     port::{
         AsyncMessageHandler, AsyncPushNotifier, AsyncStreamingHandler, AsyncTaskLifecycle,
         RequestContext, UpdateEvent,
@@ -171,6 +172,31 @@ impl HasPushNotifier for ResponderMessageHandler {
 }
 
 impl ResponderMessageHandler {
+    /// Refuse a message to a task that is another caller's or has finished.
+    ///
+    /// `TaskService` has made both checks. They are made again for a caller that
+    /// comes here directly, and because the task may have been created or have
+    /// finished since.
+    async fn admit(
+        &self,
+        id: &TaskId,
+        context_id: &ContextId,
+        caller: Caller<'_>,
+    ) -> Result<(), A2AError> {
+        let task = match self.task_lifecycle.get(id, Some(0)).await {
+            Ok(task) => task,
+            Err(A2AError::TaskNotFound(_)) => {
+                return self.task_lifecycle.enter_context(context_id, caller).await;
+            }
+            Err(e) => return Err(e),
+        };
+        self.task_lifecycle
+            .enter_context(&task.context_id.parse()?, caller)
+            .await
+            .map_err(|e| hide_denied(id, e))?;
+        refuse_finished(&task)
+    }
+
     /// Take the message in, have the responder answer it, and write down what came
     /// of it.
     async fn answer(
@@ -262,6 +288,7 @@ impl AsyncMessageHandler for ResponderMessageHandler {
             Some(context) => context.parse::<ContextId>()?,
             None => ContextId::generate(),
         };
+        self.admit(&id, &context_id, ctx.caller()).await?;
 
         let handler = self.clone();
         let message = message.clone();

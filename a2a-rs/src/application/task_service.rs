@@ -28,7 +28,7 @@ use crate::application::{HasPushNotifier, HasStreaming, HasTaskLifecycle, TaskSt
 use crate::domain::SendCompletion;
 use crate::domain::core::task::TaskStateExt;
 use crate::domain::{
-    A2AError, AgentCard, ContextId, DeleteTaskPushNotificationConfigParams,
+    A2AError, AgentCard, Caller, ContextId, DeleteTaskPushNotificationConfigParams,
     GetTaskPushNotificationConfigParams, ListTaskPushNotificationConfigsParams, ListTasksParams,
     ListTasksResult, Message, Task, TaskId, TaskPushNotificationConfig,
 };
@@ -129,7 +129,45 @@ async fn next_of(updates: &mut Option<UpdateStream>) -> Option<Result<SeqEvent, 
     }
 }
 
+/// What a caller is told about a task that is not its own: that there is no such
+/// task.
+///
+/// The spec asks for exactly that (A2A v1.0 §3.3.2). A refusal naming the
+/// context's owner would confirm that a guessed id exists, so the two answers
+/// are made the same one here, where every transport gets them.
+pub(crate) fn hide_denied(task_id: &TaskId, e: A2AError) -> A2AError {
+    match e {
+        A2AError::ContextAccessDenied { .. } | A2AError::TaskNotFound(_) => {
+            A2AError::TaskNotFound(task_id.to_string())
+        }
+        other => other,
+    }
+}
+
+/// Refuse a message to a task that has finished.
+///
+/// A finished task stays as it is: its answer may have been read and acted on,
+/// and the specification says it accepts no further messages (§3.1.1). What
+/// follows on from it is a new task in the same context.
+pub(crate) fn refuse_finished(task: &Task) -> Result<(), A2AError> {
+    if task.status.state.is_terminal() {
+        return Err(A2AError::UnsupportedOperation(format!(
+            "Task {} has already finished in state {:?} and takes no more messages; \
+             start a new task in the same context",
+            task.id, task.status.state
+        )));
+    }
+    Ok(())
+}
+
 /// Use-case orchestration over the A2A ports.
+///
+/// Every method that serves a request takes the [`Caller`] it is for, and a
+/// task whose context the caller may not use is reported as not found. The
+/// check is made here, not in the transports or the message handler: every
+/// transport reaches tasks through this service, and most of these calls never
+/// reach a handler. Code acting for the agent itself passes [`Caller::Agent`],
+/// which may use every task.
 ///
 /// Constructed at the composition edge with concrete adapters injected; the
 /// fields are `Arc<dyn …>` so the service type carries no generic parameters.
@@ -248,42 +286,69 @@ impl TaskService {
     ///   that supplied a *different* context is rejected rather than silently
     ///   re-homed — the spec requires the two to match.
     /// - A task id we have never seen: the client picked the id; treat it as new.
-    async fn resolve_ids(&self, message: &Message) -> Result<(TaskId, ContextId), A2AError> {
+    ///
+    /// The caller has entered the context by the time this returns, so nothing
+    /// that follows — storing a push config, running the handler — happens for
+    /// a caller the context refuses.
+    async fn resolve_ids(
+        &self,
+        message: &Message,
+        caller: Caller<'_>,
+    ) -> Result<(TaskId, ContextId), A2AError> {
         let supplied_context = supplied(&message.context_id)
             .map(str::parse::<ContextId>)
             .transpose()?;
 
         let Some(task_id) = supplied(&message.task_id) else {
-            return Ok((
-                TaskId::generate(),
-                supplied_context.unwrap_or_else(ContextId::generate),
-            ));
+            let context_id = supplied_context.unwrap_or_else(ContextId::generate);
+            self.task_lifecycle
+                .enter_context(&context_id, caller)
+                .await?;
+            return Ok((TaskId::generate(), context_id));
         };
         let task_id = task_id.parse::<TaskId>()?;
 
         // `Some(0)` asks for no history: this read exists to learn the context,
         // not to fetch the conversation.
-        let stored_context = match self.task_lifecycle.get(&task_id, Some(0)).await {
-            Ok(task) => Some(task.context_id.parse::<ContextId>()?),
+        let stored = match self.task_lifecycle.get(&task_id, Some(0)).await {
+            Ok(task) => Some(task),
             Err(A2AError::TaskNotFound(_)) => None,
             Err(e) => return Err(e),
         };
 
-        let context_id = match (stored_context, supplied_context) {
-            (Some(stored), Some(supplied)) if stored != supplied => {
-                return Err(A2AError::ValidationError {
-                    field: "context_id".to_string(),
-                    message: format!(
-                        "context_id {supplied} does not match task {task_id}'s context {stored}"
-                    ),
-                });
-            }
-            (Some(stored), _) => stored,
-            (None, Some(supplied)) => supplied,
-            (None, None) => ContextId::generate(),
+        let Some(task) = stored else {
+            let context_id = supplied_context.unwrap_or_else(ContextId::generate);
+            self.task_lifecycle
+                .enter_context(&context_id, caller)
+                .await?;
+            return Ok((task_id, context_id));
         };
 
-        Ok((task_id, context_id))
+        let stored: ContextId = task.context_id.parse()?;
+        if let Some(supplied) = supplied_context
+            && supplied != stored
+        {
+            // This error names the stored context, so it is only for a caller
+            // that may see the task.
+            self.task_lifecycle
+                .authorize_context(&stored, caller)
+                .await
+                .map_err(|e| hide_denied(&task_id, e))?;
+            return Err(A2AError::ValidationError {
+                field: "context_id".to_string(),
+                message: format!(
+                    "context_id {supplied} does not match task {task_id}'s context {stored}"
+                ),
+            });
+        }
+
+        self.task_lifecycle
+            .enter_context(&stored, caller)
+            .await
+            .map_err(|e| hide_denied(&task_id, e))?;
+        // Said last, since it tells that the task exists.
+        refuse_finished(&task)?;
+        Ok((task_id, stored))
     }
 
     /// [`resolve_ids`], then write the resolved ids back onto the message.
@@ -296,8 +361,9 @@ impl TaskService {
     async fn stamp_ids(
         &self,
         mut message: Message,
+        caller: Caller<'_>,
     ) -> Result<(TaskId, ContextId, Message), A2AError> {
-        let (task_id, context_id) = self.resolve_ids(&message).await?;
+        let (task_id, context_id) = self.resolve_ids(&message, caller).await?;
         message.task_id = task_id.to_string();
         message.context_id = context_id.to_string();
         Ok((task_id, context_id, message))
@@ -308,9 +374,13 @@ impl TaskService {
     ///
     /// This comes before anything is stored, so a message that is refused leaves
     /// no task and no webhook behind.
-    async fn take_in(&self, message: Message) -> Result<(TaskId, ContextId, Message), A2AError> {
+    async fn take_in(
+        &self,
+        message: Message,
+        caller: Caller<'_>,
+    ) -> Result<(TaskId, ContextId, Message), A2AError> {
         self.message_handler.validate_message(&message).await?;
-        let (task_id, context_id, message) = self.stamp_ids(message).await?;
+        let (task_id, context_id, message) = self.stamp_ids(message, caller).await?;
         let message = self.message_handler.transform_message(message).await?;
         Ok((task_id, context_id, message))
     }
@@ -368,7 +438,7 @@ impl TaskService {
         opts: SendOptions,
     ) -> Result<Task, A2AError> {
         let deadline = Instant::now() + self.send_wait;
-        let (id, context_id, message) = self.take_in(message).await?;
+        let (id, context_id, message) = self.take_in(message, ctx.caller()).await?;
         let ctx = ctx.clone().with_context(context_id.as_str());
         let task_id = id.as_str();
 
@@ -480,7 +550,7 @@ impl TaskService {
         push_config: Option<TaskPushNotificationConfig>,
         history_limit: Option<u32>,
     ) -> Result<(Task, UpdateStream), A2AError> {
-        let (id, context_id, message) = self.take_in(message).await?;
+        let (id, context_id, message) = self.take_in(message, ctx.caller()).await?;
         let ctx = ctx.clone().with_context(context_id.as_str());
         let task_id = id.as_str();
 
@@ -535,13 +605,40 @@ impl TaskService {
     }
 
     /// Get a task by ID with optional history length limit.
-    pub async fn get(&self, id: &TaskId, history_length: Option<u32>) -> Result<Task, A2AError> {
-        self.task_lifecycle.get(id, history_length).await
+    ///
+    /// A task `caller` may not see is [`A2AError::TaskNotFound`], as one that
+    /// does not exist is.
+    pub async fn get(
+        &self,
+        id: &TaskId,
+        history_length: Option<u32>,
+        caller: Caller<'_>,
+    ) -> Result<Task, A2AError> {
+        let task = self
+            .task_lifecycle
+            .get(id, history_length)
+            .await
+            .map_err(|e| hide_denied(id, e))?;
+        self.task_lifecycle
+            .authorize_context(&task.context_id.parse()?, caller)
+            .await
+            .map_err(|e| hide_denied(id, e))?;
+        Ok(task)
     }
 
-    /// List tasks with filtering and pagination.
-    pub async fn list(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError> {
-        self.task_query.list(params).await
+    /// [`get`](Self::get) for a call that needs the check and not the task.
+    async fn authorize_task(&self, task_id: &str, caller: Caller<'_>) -> Result<(), A2AError> {
+        self.get(&task_id.parse()?, Some(0), caller).await?;
+        Ok(())
+    }
+
+    /// List the tasks `caller` may see, with filtering and pagination.
+    pub async fn list(
+        &self,
+        params: &ListTasksParams,
+        caller: Caller<'_>,
+    ) -> Result<ListTasksResult, A2AError> {
+        self.task_query.list(params, caller).await
     }
 
     /// Cancel a task, then announce the terminal status to streaming
@@ -550,7 +647,8 @@ impl TaskService {
     /// Storage no longer self-broadcasts on cancellation (§4.0.2), so the
     /// service owns the "commit then announce" step via the
     /// [`TaskStatusBroadcast`] mixin it hosts.
-    pub async fn cancel(&self, id: &TaskId) -> Result<Task, A2AError> {
+    pub async fn cancel(&self, id: &TaskId, caller: Caller<'_>) -> Result<Task, A2AError> {
+        self.authorize_task(id.as_str(), caller).await?;
         self.cancel_and_broadcast(id).await
     }
 
@@ -565,8 +663,8 @@ impl TaskService {
     /// that is already terminal gets the replay it was resumed for and ends
     /// there (see `ready_queued`), since nothing further is coming.
     ///
-    /// Subscribing to a task that does not exist is an
-    /// [`A2AError::TaskNotFound`].
+    /// Subscribing to a task that does not exist, or that `caller` may not see,
+    /// is an [`A2AError::TaskNotFound`].
     ///
     /// Subscribing to a task that is *already* terminal is an
     /// [`A2AError::UnsupportedOperation`], which is what `a2a.proto` specifies
@@ -594,6 +692,7 @@ impl TaskService {
         &self,
         task_id: &str,
         from_event_id: Option<u64>,
+        caller: Caller<'_>,
     ) -> Result<(Task, UpdateStream), A2AError> {
         let id: TaskId = task_id.parse()?;
 
@@ -604,7 +703,7 @@ impl TaskService {
             .streaming_handler
             .start_task_streaming(task_id, from_event_id)
             .await?;
-        let task = self.task_lifecycle.get(&id, None).await?;
+        let task = self.get(&id, None, caller).await?;
 
         if !task.status.state.is_terminal() {
             return Ok((task, until_settled(update_stream)));
@@ -622,7 +721,9 @@ impl TaskService {
     pub async fn set_push_config(
         &self,
         config: &TaskPushNotificationConfig,
+        caller: Caller<'_>,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
+        self.authorize_task(&config.task_id, caller).await?;
         self.notification_manager.set_validated(config).await
     }
 
@@ -630,7 +731,9 @@ impl TaskService {
     pub async fn get_push_config(
         &self,
         params: &GetTaskPushNotificationConfigParams,
+        caller: Caller<'_>,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
+        self.authorize_task(&params.id, caller).await?;
         self.notification_manager.get_config(params).await
     }
 
@@ -638,30 +741,20 @@ impl TaskService {
     pub async fn list_push_configs(
         &self,
         params: &ListTaskPushNotificationConfigsParams,
+        caller: Caller<'_>,
     ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
-        let configs = self.notification_manager.list_configs(params).await?;
-        if configs.is_empty() {
-            self.require_task(&params.id).await?;
-        }
-        Ok(configs)
+        self.authorize_task(&params.id, caller).await?;
+        self.notification_manager.list_configs(params).await
     }
 
     /// Delete a push-notification config.
     pub async fn delete_push_config(
         &self,
         params: &DeleteTaskPushNotificationConfigParams,
+        caller: Caller<'_>,
     ) -> Result<(), A2AError> {
-        self.notification_manager.delete_config(params).await?;
-        self.require_task(&params.id).await
-    }
-
-    /// Tell a task without webhooks from one that is not there, which a store
-    /// asked only for the webhooks answers the same way.
-    async fn require_task(&self, id: &str) -> Result<(), A2AError> {
-        match self.task_lifecycle.exists(&id.parse()?).await? {
-            true => Ok(()),
-            false => Err(A2AError::TaskNotFound(id.to_string())),
-        }
+        self.authorize_task(&params.id, caller).await?;
+        self.notification_manager.delete_config(params).await
     }
 
     /// Fetch the authenticated extended agent card.

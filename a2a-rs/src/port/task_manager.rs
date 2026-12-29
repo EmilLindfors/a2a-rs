@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use crate::{
     Message,
     domain::{
-        A2AError, Artifact, ContextId, ListTasksParams, ListTasksResult, Task, TaskId,
+        A2AError, Artifact, Caller, ContextId, ListTasksParams, ListTasksResult, Task, TaskId,
         TaskIdParams, TaskQueryParams, TaskState, VersionedTask,
     },
 };
@@ -17,6 +17,17 @@ use crate::{
 /// [`AsyncTaskQuery`]. Convenience wrappers that validate request parameters
 /// live on [`AsyncTaskLifecycleExt`], which is blanket-implemented for every
 /// `AsyncTaskLifecycle`.
+///
+/// ## Who may use a task
+///
+/// A task belongs to whoever owns its context. The methods that act on a task
+/// take no caller and check nothing: the agent's own code uses them, and it may
+/// use every task. A request is checked first, by
+/// [`TaskService`](crate::application::TaskService), through
+/// [`authorize_context`](Self::authorize_context) and
+/// [`enter_context`](Self::enter_context). Those two have no default, because a
+/// store that wraps another and forgot to forward them would let every
+/// signed-in user read every task.
 #[async_trait]
 pub trait AsyncTaskLifecycle: Send + Sync {
     /// Create a new task in the given context.
@@ -38,6 +49,31 @@ pub trait AsyncTaskLifecycle: Send + Sync {
 
     /// Check whether a task exists.
     async fn exists(&self, id: &TaskId) -> Result<bool, A2AError>;
+
+    /// Refuse a caller that may not see what is in `context_id`, with
+    /// [`A2AError::ContextAccessDenied`].
+    ///
+    /// Reads only: it never claims the context. A context with no recorded
+    /// owner is refused to every [`Caller::Principal`], because nothing says
+    /// whose tasks are in it. The agent gives such a context an owner with
+    /// [`AsyncContextOwnership::claim_context`](crate::port::AsyncContextOwnership::claim_context).
+    async fn authorize_context(
+        &self,
+        context_id: &ContextId,
+        caller: Caller<'_>,
+    ) -> Result<(), A2AError>;
+
+    /// Let `caller` send a message in `context_id`, making a
+    /// [`Caller::Principal`] its owner if nobody is.
+    ///
+    /// Refuses with [`A2AError::ContextAccessDenied`] when the context is
+    /// somebody else's, and when it has no record of an owner but already holds
+    /// tasks: those may be another user's, from before owners were recorded.
+    async fn enter_context(
+        &self,
+        context_id: &ContextId,
+        caller: Caller<'_>,
+    ) -> Result<(), A2AError>;
 }
 
 /// Async task querying: listing tasks with filtering and pagination.
@@ -46,8 +82,13 @@ pub trait AsyncTaskLifecycle: Send + Sync {
 /// mutates individual tasks is not forced to implement cross-task search.
 #[async_trait]
 pub trait AsyncTaskQuery: Send + Sync {
-    /// List tasks a page at a time (A2A v1.0.0 `ListTasks`), the one whose
-    /// status was set last first.
+    /// List the tasks `caller` may see a page at a time (A2A v1.0.0
+    /// `ListTasks`), the one whose status was set last first.
+    ///
+    /// The caller is a filter like the others: `total_size` and the page tokens
+    /// tell only of what it may see. What that is follows
+    /// [`AsyncTaskLifecycle::authorize_context`]; [`Caller::Agent`] sees every
+    /// task.
     ///
     /// A page token marks a place in that order rather than a number of tasks to
     /// skip, so a client that pages through sees every task whose status does
@@ -56,7 +97,11 @@ pub trait AsyncTaskQuery: Send + Sync {
     /// A parameter that cannot be read is refused with
     /// [`A2AError::ValidationError`], a page token this store did not write
     /// among them: ignoring it would answer a question nobody asked.
-    async fn list(&self, params: &ListTasksParams) -> Result<ListTasksResult, A2AError>;
+    async fn list(
+        &self,
+        params: &ListTasksParams,
+        caller: Caller<'_>,
+    ) -> Result<ListTasksResult, A2AError>;
 }
 
 /// Optimistic-concurrency control over task mutations.
