@@ -1357,6 +1357,70 @@ async fn a_servers_question_pauses_the_task_and_the_next_message_answers_it() {
     let _ = server_task.await;
 }
 
+/// A paused call belongs to the caller that made it. Nothing stores the tasks
+/// this bridge runs, so the server in front of it cannot tell whose task a
+/// message names, and the bridge has to.
+#[tokio::test]
+async fn a_question_is_answered_by_the_caller_it_was_asked_of() {
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let mcp_server = TestMcpServer::new();
+    let server_task = tokio::spawn(async move {
+        let running = mcp_server.serve(server_io).await.unwrap();
+        running.waiting().await.unwrap();
+    });
+    let mcp_client = current_client(client_io).await;
+    let bridge = McpToA2ABridge::new(mcp_client.peer().clone(), NoOpHandler)
+        .await
+        .unwrap();
+    let signed_in = |id: &str| {
+        a2a_rs::port::RequestContext::anonymous().with_principal(a2a_rs::port::AuthPrincipal::new(
+            id.to_string(),
+            "bearer".to_string(),
+        ))
+    };
+    let (alice, bob) = (signed_in("alice"), signed_in("bob"));
+    let nobody = a2a_rs::port::RequestContext::anonymous();
+    let drop =
+        |table: &str| create_tool_call_message("drop_table", serde_json::json!({ "table": table }));
+    let say = |text: &str| Message::user_text(text.to_string(), format!("says {text}"));
+
+    let asked = bridge.process_message("t", &drop("lice"), &alice).await;
+    assert_eq!(asked.unwrap().status.state, TaskState::InputRequired);
+
+    // Neither an answer to it, nor a call that would take its place, is
+    // anything to Alice's question. Bob is told what he is of any other id.
+    for other in [&bob, &nobody] {
+        let named = bridge.process_message("t", &say("yes"), other).await;
+        let unknown = bridge.process_message("u", &say("yes"), other).await;
+        assert_eq!(
+            named
+                .map(|task| task.status.state)
+                .map_err(|e| e.to_string()),
+            unknown
+                .map(|task| task.status.state)
+                .map_err(|e| e.to_string()),
+        );
+        let theirs = bridge.process_message("t", &drop("sites"), other).await;
+        assert_eq!(theirs.unwrap().status.state, TaskState::InputRequired);
+        let kept = bridge.process_message("t", &say("decline"), other).await;
+        assert_eq!(
+            kept.unwrap().history[1].parts[0].get_text(),
+            Some("kept sites")
+        );
+        assert!(bridge.is_awaiting_input("t"), "Alice is still asked");
+    }
+
+    let done = bridge
+        .process_message("t", &say("yes"), &alice)
+        .await
+        .unwrap();
+    assert_eq!(done.history[1].parts[0].get_text(), Some("dropped lice"));
+    assert!(!bridge.is_awaiting_input("t"));
+
+    std::mem::drop(mcp_client);
+    let _ = server_task.await;
+}
+
 /// A server that answers with state and no question is not asking anyone:
 /// the bridge calls again with the state and nobody sees a pause.
 #[tokio::test]

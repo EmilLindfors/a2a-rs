@@ -856,6 +856,31 @@ everybody's tasks and rewrote their webhooks. Reported privately by Ugur Celik.
   runtime. That makes this a breaking release, which a caret requirement does
   not pick up by itself; the advisory has to say so.
 
+**A bridge serves each caller from a view of itself.** (2026-12-29)
+
+`AgentToMcpBridge` kept one `tasks_cache` and called its backend as nobody. A host
+that served several users from one bridge, which is what cloning it into rmcp's
+service factory does, served them all as one. `for_request` now makes the bridge
+the request gets: the caller's own tasks, and a backend from `for_caller`.
+Everything that touches a task starts there, and the code behind it does not know
+that there are others.
+
+- *The agent decides, and the bridge only says who asks.* That is the rule for a
+  named context already. So a backend that cannot tell callers apart is refused
+  for a caller with a name. The bridge could keep a list of whose task is whose
+  instead, but a restart or a second replica would lose it.
+- *An HTTP request from nobody is refused.* The bridge cannot see that a host has
+  a sign-in it was not told of. Serving such a request as an anonymous one would
+  leave those hosts as they were, and nothing would tell them.
+- *`TaskNotFound` still falls back to the caller's copy.* An agent says it of a
+  task it does not store, and of one it has not taken up yet. The copy holds only
+  what the caller's own calls made. `ContextAccessDenied` does not fall back.
+- *A caller is who the request is from, not the session.* 2026-07-28 has no
+  session, and a session id that leaks is not a sign-in.
+
+`McpToA2ABridge` holds its calls by caller and task id for the same reason.
+`TaskService` cannot check a task that nothing stores.
+
 **A finished task is refused in the service, and again in the stock handler.**
 (2026-12-25)
 

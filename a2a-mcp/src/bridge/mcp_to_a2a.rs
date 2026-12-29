@@ -245,9 +245,9 @@ pub struct McpToA2ABridge<H: AsyncMessageHandler> {
     progress_dispatcher: ProgressDispatcher,
     /// Optional streaming handler for status update broadcasting
     streaming_handler: Option<Arc<dyn a2a_rs::port::AsyncStreamingHandler>>,
-    /// Tool calls the server paused for input, by A2A task id, until the
-    /// next message on that task answers them.
-    paused: Arc<std::sync::Mutex<HashMap<String, PausedCall>>>,
+    /// Tool calls the server paused for input, until the next message their
+    /// caller sends on the task answers them.
+    paused: Arc<std::sync::Mutex<HashMap<CallKey, PausedCall>>>,
     /// Tool calls open on the wire right now. What an elicitation the server
     /// raises mid-call is routed by.
     elicitations: ElicitationRouter,
@@ -266,13 +266,27 @@ pub struct McpToA2ABridge<H: AsyncMessageHandler> {
 /// its own.
 #[derive(Clone, Default)]
 pub struct ElicitationRouter {
-    in_flight: Arc<std::sync::Mutex<HashMap<String, InFlight>>>,
+    in_flight: Arc<std::sync::Mutex<HashMap<CallKey, InFlight>>>,
+}
+
+/// Which call the bridge holds: the task it is for, and who made it.
+///
+/// The task's id alone does not say. A client chooses it, and nothing stores
+/// the tasks this bridge runs, so the server in front of it takes a message
+/// that names somebody else's for the first of a new one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CallKey {
+    /// The principal's id, `None` where nobody signs in.
+    caller: Option<String>,
+    task_id: String,
 }
 
 /// The A2A task that the server is asked something for.
 #[derive(Debug, Clone)]
 struct AskingTask {
     id: String,
+    /// Who the task is run for, by principal id.
+    caller: Option<String>,
     /// The conversation the task is part of, and so is what the server says.
     context_id: String,
 }
@@ -280,13 +294,25 @@ struct AskingTask {
 impl AskingTask {
     /// The task `message` is for. A server has written the context on it by now;
     /// a caller that hands a message to the bridge itself may name none.
-    fn of(id: &str, message: &Message) -> Self {
-        Self::new(id, Some(message.context_id.clone()))
+    fn of(id: &str, message: &Message, ctx: &RequestContext) -> Self {
+        Self {
+            caller: ctx.caller().principal().map(str::to_string),
+            ..Self::new(id, Some(message.context_id.clone()))
+        }
+    }
+
+    /// What a call for this task is held under.
+    fn key(&self) -> CallKey {
+        CallKey {
+            caller: self.caller.clone(),
+            task_id: self.id.clone(),
+        }
     }
 
     fn new(id: &str, context_id: Option<String>) -> Self {
         Self {
             id: id.to_string(),
+            caller: None,
             context_id: context_id
                 .filter(|context_id| !context_id.is_empty())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
@@ -432,17 +458,17 @@ impl ElicitationRouter {
         &self,
     ) -> std::result::Result<tokio::sync::oneshot::Sender<Raised>, rmcp::ErrorData> {
         let mut calls = self.in_flight.lock().unwrap();
-        let open: Vec<String> = calls
+        let open: Vec<CallKey> = calls
             .iter()
             .filter(|(_, call)| matches!(call, InFlight::Open(_)))
-            .map(|(id, _)| id.clone())
+            .map(|(key, _)| key.clone())
             .collect();
         match open.as_slice() {
-            [id] => match calls.remove(id) {
+            [key] => match calls.remove(key) {
                 Some(InFlight::Open(raised)) => Ok(raised),
                 other => {
                     if let Some(call) = other {
-                        calls.insert(id.clone(), call);
+                        calls.insert(key.clone(), call);
                     }
                     Err(rmcp::ErrorData::internal_error(
                         "the call this question belongs to went away",
@@ -454,11 +480,11 @@ impl ElicitationRouter {
                 "this client has no tool call open, so there is nobody to ask",
                 None,
             )),
-            ids => Err(rmcp::ErrorData::invalid_request(
+            several => Err(rmcp::ErrorData::invalid_request(
                 format!(
                     "{} tool calls are open and nothing in this request names which one asked, \
                      so the answer cannot be routed",
-                    ids.len()
+                    several.len()
                 ),
                 None,
             )),
@@ -466,42 +492,42 @@ impl ElicitationRouter {
     }
 
     /// Register a call as open, and take the channel it is woken through.
-    fn opened(&self, task_id: &str) -> tokio::sync::oneshot::Receiver<Raised> {
+    fn opened(&self, key: CallKey) -> tokio::sync::oneshot::Receiver<Raised> {
         let (raised, rx) = tokio::sync::oneshot::channel();
         self.in_flight
             .lock()
             .unwrap()
-            .insert(task_id.to_string(), InFlight::Open(raised));
+            .insert(key, InFlight::Open(raised));
         rx
     }
 
     /// The call is over, whatever it came to.
-    fn closed(&self, task_id: &str) {
-        self.in_flight.lock().unwrap().remove(task_id);
+    fn closed(&self, key: &CallKey) {
+        self.in_flight.lock().unwrap().remove(key);
     }
 
     /// The call is waiting on an answer the A2A side owes.
     fn parked(
         &self,
-        task_id: &str,
+        key: CallKey,
         answer: tokio::sync::oneshot::Sender<ElicitResult>,
         call: tokio::task::JoinHandle<Result<CallToolResponse>>,
     ) {
         self.in_flight
             .lock()
             .unwrap()
-            .insert(task_id.to_string(), InFlight::Asked { answer, call });
+            .insert(key, InFlight::Asked { answer, call });
     }
 
     /// Take back a parked call, to answer it.
     fn take_parked(
         &self,
-        task_id: &str,
+        key: &CallKey,
     ) -> Option<(
         tokio::sync::oneshot::Sender<ElicitResult>,
         tokio::task::JoinHandle<Result<CallToolResponse>>,
     )> {
-        match self.in_flight.lock().unwrap().remove(task_id) {
+        match self.in_flight.lock().unwrap().remove(key) {
             Some(InFlight::Asked { answer, call }) => Some((answer, call)),
             _ => None,
         }
@@ -692,7 +718,8 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
 
     /// Whether `task_id` is waiting on an answer to a server's question.
     pub fn is_awaiting_input(&self, task_id: &str) -> bool {
-        self.paused.lock().unwrap().contains_key(task_id)
+        let paused = self.paused.lock().unwrap();
+        paused.keys().any(|key| key.task_id == task_id)
     }
 
     /// Get the available MCP tools.
@@ -1047,7 +1074,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
         params: CallToolRequestParams,
     ) -> Result<RoundOutcome> {
         let task_id = &task.id;
-        let raised_rx = self.elicitations.opened(task_id);
+        let raised_rx = self.elicitations.opened(task.key());
 
         let round = self.clone();
         let round_task = task.clone();
@@ -1055,7 +1082,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
 
         tokio::select! {
             finished = &mut call => {
-                self.elicitations.closed(task_id);
+                self.elicitations.closed(&task.key());
                 match finished {
                     Ok(result) => result.map(RoundOutcome::Answered),
                     Err(join) => Err(A2aMcpError::McpServer(format!(
@@ -1065,7 +1092,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
             }
             Ok(raised) = raised_rx => {
                 info!("MCP server asked something mid-call on task {task_id}; the call stays open");
-                self.elicitations.parked(task_id, raised.answer, call);
+                self.elicitations.parked(task.key(), raised.answer, call);
                 Ok(RoundOutcome::Elicited {
                     input_requests: raised.input_requests,
                 })
@@ -1360,7 +1387,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
                     input_requests,
                 };
                 let asking = Self::paused_task(task, message, &paused);
-                self.paused.lock().unwrap().insert(task.id.clone(), paused);
+                self.paused.lock().unwrap().insert(task.key(), paused);
                 asking
             }
             ToolOutcome::Cancelled => {
@@ -1422,7 +1449,7 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> McpToA2ABridge<H> {
         mut responses: InputResponses,
     ) -> Result<ToolOutcome> {
         let task_id = &task.id;
-        let Some((answer, call)) = self.elicitations.take_parked(task_id) else {
+        let Some((answer, call)) = self.elicitations.take_parked(&task.key()) else {
             return Err(A2aMcpError::McpServer(format!(
                 "no call on task {task_id} is waiting for an answer"
             )));
@@ -1678,10 +1705,10 @@ impl<H: AsyncMessageHandler + Clone + Send + Sync + 'static> AsyncMessageHandler
         message: &Message,
         ctx: &RequestContext,
     ) -> std::result::Result<Task, a2a_rs::domain::error::A2AError> {
-        let task = AskingTask::of(task_id, message);
-        // Whatever this task was waiting on. A new tool call on the task
-        // supersedes the question; any other message answers it.
-        let paused = self.paused.lock().unwrap().remove(task_id);
+        let task = AskingTask::of(task_id, message, ctx);
+        // Whatever this caller's task was waiting on. A new tool call on the
+        // task supersedes the question; any other message answers it.
+        let paused = self.paused.lock().unwrap().remove(&task.key());
         if let Some(McpToolCall {
             name: tool_name,
             arguments,
