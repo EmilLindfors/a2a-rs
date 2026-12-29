@@ -13,8 +13,8 @@ use a2a_rs::{
         AgentCard, Message, Part, Role, SendCompletion, Task, TaskArtifactUpdateEvent, TaskState,
         TaskStateExt, error::A2AError,
     },
-    port::AsyncMessageHandler,
     port::client::Transport,
+    port::{AsyncMessageHandler, AuthPrincipal},
 };
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
@@ -146,9 +146,80 @@ pub trait BridgeBackend: Send + Sync {
             "Cancellation not supported by this backend".to_string(),
         ))
     }
+
+    /// This backend acting for `caller`, one of several that the bridge serves.
+    ///
+    /// What the backend returned reaches the agent as `caller`, so the agent can
+    /// decide which tasks and conversations are theirs. The bridge decides
+    /// nothing about that: it asks for this backend anew with every request, and
+    /// uses no other for it.
+    ///
+    /// `None`, which is the default, says that the agent cannot tell the callers
+    /// of this backend apart. The bridge then refuses to serve a caller it has a
+    /// name for, because the agent would show each of them everybody's tasks.
+    fn for_caller(self: Arc<Self>, _caller: &AuthPrincipal) -> Option<Arc<dyn BridgeBackend>> {
+        None
+    }
+}
+
+/// A backend for each caller, for an agent that tells its callers apart by the
+/// credentials they come with.
+///
+/// ```
+/// use std::sync::Arc;
+/// use a2a_mcp::bridge::agent_to_mcp::{BridgeBackend, HttpBackend, PerCallerBackend};
+/// use a2a_rs::HttpClient;
+/// # fn agent_token_of(caller: &str) -> String { caller.to_string() }
+///
+/// let backend = PerCallerBackend::new(|caller| {
+///     let token = agent_token_of(&caller.id);
+///     let client = HttpClient::with_auth("https://agent.example.com".to_string(), token);
+///     Arc::new(HttpBackend { client }) as Arc<dyn BridgeBackend>
+/// });
+/// ```
+///
+/// It is called with every request. A caller's own token for the MCP server is
+/// not one for the agent, and MCP forbids passing it on.
+///
+/// Returning the same credentials for two callers makes them one to the agent:
+/// each then reaches the other's tasks.
+pub struct PerCallerBackend<F>(F);
+
+impl<F> PerCallerBackend<F>
+where
+    F: Fn(&AuthPrincipal) -> Arc<dyn BridgeBackend> + Send + Sync + 'static,
+{
+    /// Reach the agent for each caller through the backend `make` returns.
+    pub fn new(make: F) -> Self {
+        Self(make)
+    }
+}
+
+#[async_trait]
+impl<F> BridgeBackend for PerCallerBackend<F>
+where
+    F: Fn(&AuthPrincipal) -> Arc<dyn BridgeBackend> + Send + Sync + 'static,
+{
+    async fn invoke(
+        &self,
+        _task_id: &str,
+        _message: &Message,
+        _context_id: Option<&str>,
+    ) -> std::result::Result<Task, A2AError> {
+        Err(A2AError::InvalidRequest(
+            "The agent is reached for a caller, and this request has none".to_string(),
+        ))
+    }
+
+    fn for_caller(self: Arc<Self>, caller: &AuthPrincipal) -> Option<Arc<dyn BridgeBackend>> {
+        Some((self.0)(caller))
+    }
 }
 
 /// HTTP backend for the bridge, which reaches the agent over ConnectRPC.
+///
+/// The agent sees one caller, whoever `client` signs in as. A bridge that serves
+/// several gets one of these for each from a [`PerCallerBackend`].
 pub struct HttpBackend {
     pub client: HttpClient,
 }
@@ -221,6 +292,37 @@ where
             streaming_handler: Some(streaming_handler),
         }
     }
+
+    /// Hand the message to the agent for `caller`, or for nobody in particular.
+    async fn invoke_as(
+        &self,
+        caller: Option<&AuthPrincipal>,
+        task_id: &str,
+        message: &Message,
+        context_id: Option<&str>,
+    ) -> std::result::Result<Task, A2AError> {
+        let ctx = a2a_rs::port::RequestContext::anonymous()
+            .with_context(context_id.unwrap_or_default())
+            .with_principal(caller.cloned());
+        self.handler
+            .handle_message_flow(task_id, message.clone(), &ctx)
+            .await
+    }
+
+    async fn invoke_and_listen_as(
+        &self,
+        caller: Option<&AuthPrincipal>,
+        task_id: &str,
+        message: &Message,
+        context_id: Option<&str>,
+    ) -> std::result::Result<(Task, Option<TaskUpdates>), A2AError> {
+        let mut updates = updates_from(self.subscribe(task_id).await);
+        let task = self.invoke_as(caller, task_id, message, context_id).await?;
+        if task.id != task_id {
+            updates = updates_from(self.subscribe(&task.id).await);
+        }
+        Ok((task, updates))
+    }
 }
 
 #[async_trait]
@@ -234,13 +336,7 @@ where
         message: &Message,
         context_id: Option<&str>,
     ) -> std::result::Result<Task, A2AError> {
-        // An MCP tool call authenticates to the MCP server, not to the A2A
-        // agent, so there is no A2A principal to name here.
-        let ctx =
-            a2a_rs::port::RequestContext::anonymous().with_context(context_id.unwrap_or_default());
-        self.handler
-            .handle_message_flow(task_id, message.clone(), &ctx)
-            .await
+        self.invoke_as(None, task_id, message, context_id).await
     }
 
     async fn invoke_and_listen(
@@ -249,12 +345,8 @@ where
         message: &Message,
         context_id: Option<&str>,
     ) -> std::result::Result<(Task, Option<TaskUpdates>), A2AError> {
-        let mut updates = updates_from(self.subscribe(task_id).await);
-        let task = self.invoke(task_id, message, context_id).await?;
-        if task.id != task_id {
-            updates = updates_from(self.subscribe(&task.id).await);
-        }
-        Ok((task, updates))
+        self.invoke_and_listen_as(None, task_id, message, context_id)
+            .await
     }
 
     async fn subscribe(&self, task_id: &str) -> std::result::Result<Option<TaskUpdates>, A2AError> {
@@ -275,6 +367,74 @@ where
             Ok(None)
         }
     }
+
+    fn for_caller(self: Arc<Self>, caller: &AuthPrincipal) -> Option<Arc<dyn BridgeBackend>> {
+        Some(Arc::new(HandlerForCaller {
+            backend: self,
+            caller: caller.clone(),
+        }))
+    }
+}
+
+/// A [`HandlerBackend`] acting for one caller, whom the handler finds in its
+/// request context as it does behind an A2A server.
+struct HandlerForCaller<H: AsyncMessageHandler + Send + Sync + 'static> {
+    backend: Arc<HandlerBackend<H>>,
+    caller: AuthPrincipal,
+}
+
+#[async_trait]
+impl<H> BridgeBackend for HandlerForCaller<H>
+where
+    H: AsyncMessageHandler + Send + Sync + 'static,
+{
+    async fn invoke(
+        &self,
+        task_id: &str,
+        message: &Message,
+        context_id: Option<&str>,
+    ) -> std::result::Result<Task, A2AError> {
+        self.backend
+            .invoke_as(Some(&self.caller), task_id, message, context_id)
+            .await
+    }
+
+    async fn invoke_and_listen(
+        &self,
+        task_id: &str,
+        message: &Message,
+        context_id: Option<&str>,
+    ) -> std::result::Result<(Task, Option<TaskUpdates>), A2AError> {
+        self.backend
+            .invoke_and_listen_as(Some(&self.caller), task_id, message, context_id)
+            .await
+    }
+
+    async fn subscribe(&self, task_id: &str) -> std::result::Result<Option<TaskUpdates>, A2AError> {
+        self.backend.subscribe(task_id).await
+    }
+}
+
+/// Says who makes a request, `None` when it cannot tell.
+type NameCaller = dyn Fn(&RequestContext<RoleServer>) -> Option<AuthPrincipal> + Send + Sync;
+
+/// How the bridge knows who makes a request.
+#[derive(Clone)]
+enum Callers {
+    /// By what the sign-in layer of the HTTP server left on the request. A
+    /// request that comes any other way is from the one client of its transport.
+    SignedIn,
+    /// It does not have to: there is one, or they may see each other's tasks.
+    One,
+    /// The host says.
+    Named(Arc<NameCaller>),
+}
+
+/// What the bridge remembers of one caller's tasks.
+#[derive(Clone, Default)]
+struct Kept {
+    tasks_cache: Arc<Mutex<HashMap<String, Task>>>,
+    task_skills: Arc<Mutex<HashMap<String, String>>>,
 }
 
 /// Bridge that exposes A2A agent skills as MCP tools
@@ -296,6 +456,21 @@ where
 /// metadata under [`SKILL_ID_METADATA_KEY`].
 ///
 /// [`AgentToMcpBridge::with_task_ids`] makes the ids of the tasks calls start.
+///
+/// # Who is calling
+///
+/// A bridge remembers the tasks of its calls, and its clones share what it
+/// remembers. Each caller is served from their own part of that, and the agent is
+/// told who they are.
+///
+/// Over HTTP the caller is the [`AuthPrincipal`] in the request's extensions,
+/// where [`a2a_rs::adapter::with_auth`] puts it. For another way to sign in, say
+/// who calls with [`AgentToMcpBridge::with_callers`]. An HTTP request from nobody
+/// the bridge can name is refused, unless [`AgentToMcpBridge::with_one_caller`]
+/// says that there is nobody to tell apart.
+///
+/// Over any other transport, such as stdio, everybody a bridge and its clones
+/// serve is one caller.
 #[derive(Clone)]
 pub struct AgentToMcpBridge {
     /// Backend used to dispatch tool calls to the wrapped agent
@@ -310,6 +485,11 @@ pub struct AgentToMcpBridge {
     schemas: Arc<SkillSchemas>,
     /// Namespace prefix used for tools/prompts/resources
     namespace: String,
+    /// How to tell who makes a request
+    callers: Callers,
+    /// What is kept for each caller with a name, by principal id. The two fields
+    /// after this are those of the caller being served, see [`Self::for_request`].
+    kept: Arc<std::sync::Mutex<HashMap<String, Kept>>>,
     /// Cache of tasks processed by this bridge (useful for in-process backends)
     tasks_cache: Arc<Mutex<HashMap<String, Task>>>,
     /// The skill each task in flight belongs to, so `tasks/update` can send
@@ -479,6 +659,8 @@ impl AgentToMcpBridge {
             tools: Arc::new(tools),
             schemas: Arc::new(schemas),
             namespace,
+            callers: Callers::SignedIn,
+            kept: Arc::default(),
             tasks_cache: Arc::new(Mutex::new(HashMap::new())),
             task_skills: Arc::new(Mutex::new(HashMap::new())),
             task_ids: None,
@@ -494,6 +676,89 @@ impl AgentToMcpBridge {
         self.mcp_server_name = name;
         self.mcp_server_version = version;
         self
+    }
+
+    /// Say who makes each request, for a host whose users sign in some other way
+    /// than through [`a2a_rs::adapter::with_auth`].
+    ///
+    /// `name` is given the request as rmcp has it. Over HTTP the headers, and what
+    /// a layer in front left in the extensions, are in the
+    /// [`http::request::Parts`] in `ctx.extensions`. A request `name` returns
+    /// `None` for is refused.
+    ///
+    /// The principal's `id` is what tells callers apart. It must come from
+    /// something the host has checked, and not from what a client says of itself.
+    pub fn with_callers(
+        mut self,
+        name: impl Fn(&RequestContext<RoleServer>) -> Option<AuthPrincipal> + Send + Sync + 'static,
+    ) -> Self {
+        self.callers = Callers::Named(Arc::new(name));
+        self
+    }
+
+    /// Serve everybody who reaches this bridge as one caller, over HTTP too.
+    ///
+    /// For a server that one person uses, or whose users may see each other's
+    /// tasks: everybody can list and read them all, answer what they ask, and go
+    /// on in their conversations. The agent is told of no caller.
+    pub fn with_one_caller(mut self) -> Self {
+        self.callers = Callers::One;
+        self
+    }
+
+    /// Who makes a request, or `None` for a bridge with nobody to tell apart.
+    fn caller_of(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+    ) -> std::result::Result<Option<AuthPrincipal>, McpError> {
+        let named = match &self.callers {
+            Callers::One => return Ok(None),
+            Callers::Named(name) => name(ctx),
+            Callers::SignedIn => match ctx.extensions.get::<http::request::Parts>() {
+                None => return Ok(None),
+                Some(request) => request.extensions.get::<AuthPrincipal>().cloned(),
+            },
+        };
+        named.map(Some).ok_or_else(|| {
+            error!(
+                "Refused an MCP request because nothing says who makes it. Sign callers in with \
+                 `a2a_rs::adapter::with_auth`, or name them with \
+                 `AgentToMcpBridge::with_callers`. If there is nobody to tell apart, say so with \
+                 `AgentToMcpBridge::with_one_caller`"
+            );
+            McpError::invalid_request("This server cannot tell who is calling", None)
+        })
+    }
+
+    /// The bridge as whoever makes this request may use it: with their tasks and
+    /// no others, and a backend that acts for them.
+    ///
+    /// Everything that touches a task starts here.
+    fn for_request(&self, ctx: &RequestContext<RoleServer>) -> std::result::Result<Self, McpError> {
+        let Some(caller) = self.caller_of(ctx)? else {
+            return Ok(self.clone());
+        };
+        let Some(backend) = self.backend.clone().for_caller(&caller) else {
+            error!(
+                "Refused an MCP request because the agent cannot be told who makes it, and would \
+                 show every caller everybody's tasks. Give the bridge a `PerCallerBackend`, or a \
+                 backend that implements `BridgeBackend::for_caller`"
+            );
+            return Err(McpError::internal_error(
+                "This server cannot tell the agent who is calling",
+                None,
+            ));
+        };
+        let kept = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            kept.entry(caller.id).or_default().clone()
+        };
+        Ok(Self {
+            backend,
+            tasks_cache: kept.tasks_cache,
+            task_skills: kept.task_skills,
+            ..self.clone()
+        })
     }
 
     /// Make the id of each task a call starts with `make`, which is given the
@@ -790,6 +1055,20 @@ impl AgentToMcpBridge {
             format!("Task {task_id} belongs to skill '{held}', not '{skill_id}'"),
             None,
         )
+    }
+
+    /// A task the caller asks for: as the backend has it, or else the copy the
+    /// bridge kept when it ran the call for them.
+    ///
+    /// The copy also answers for a task the backend says is not there. An agent
+    /// need not store its tasks, and may not have taken up the message yet. A
+    /// refusal is another thing, and the copy does not go around it.
+    async fn find_task(&self, task_id: &str) -> Option<Task> {
+        match self.backend.get_task(task_id).await {
+            Ok(Some(task)) => Some(task),
+            Err(A2AError::ContextAccessDenied { .. }) => None,
+            _ => self.tasks_cache.lock().await.get(task_id).cloned(),
+        }
     }
 
     /// The skill of a task that waits for input and that this bridge did not
@@ -1674,6 +1953,7 @@ impl ServerHandler for AgentToMcpBridge {
     ) -> impl std::future::Future<Output = std::result::Result<CallToolResponse, McpError>> + Send + '_
     {
         async move {
+            let bridge = self.for_request(&ctx)?;
             let name = &params.name;
             info!("MCP client calling tool: {}", name);
 
@@ -1697,7 +1977,7 @@ impl ServerHandler for AgentToMcpBridge {
             if let Some(task_id) = &params.request_state {
                 let responses = params.input_responses.unwrap_or_default();
                 let drive = Self::in_request(&ctx);
-                let call = self.answer_question(&skill_id, task_id, &responses, drive);
+                let call = bridge.answer_question(&skill_id, task_id, &responses, drive);
                 return Self::while_wanted(&ctx, call).await?.map(Into::into);
             }
 
@@ -1736,7 +2016,8 @@ impl ServerHandler for AgentToMcpBridge {
                 vec![Part::text(message_text)]
             };
 
-            self.dispatch(skill_id, task_id, context_id, parts, &ctx)
+            bridge
+                .dispatch(skill_id, task_id, context_id, parts, &ctx)
                 .await
         }
     }
@@ -1781,6 +2062,7 @@ impl ServerHandler for AgentToMcpBridge {
     ) -> impl std::future::Future<Output = std::result::Result<GetPromptResponse, McpError>> + Send + '_
     {
         async move {
+            let bridge = self.for_request(&ctx)?;
             let name = &request.name;
             info!("MCP client getting prompt: {}", name);
 
@@ -1820,7 +2102,7 @@ impl ServerHandler for AgentToMcpBridge {
             let call = async {
                 if let Some(task_id) = &request.request_state {
                     let responses = request.input_responses.unwrap_or_default();
-                    return self
+                    return bridge
                         .answer_question(&skill_id, task_id, &responses, drive)
                         .await;
                 }
@@ -1828,7 +2110,8 @@ impl ServerHandler for AgentToMcpBridge {
                 let task_id = self.task_id_for(&skill_id, arguments.get(TASK_ID_PROPERTY));
                 let context_id = Self::named(arguments.get(CONTEXT_ID_PROPERTY));
                 let parts = vec![Part::text(message_text.clone())];
-                self.call_skill(&skill_id, &task_id, context_id.as_deref(), parts, drive)
+                bridge
+                    .call_skill(&skill_id, &task_id, context_id.as_deref(), parts, drive)
                     .await
                     .map_err(|e| e.to_mcp_error())
             };
@@ -1853,10 +2136,11 @@ impl ServerHandler for AgentToMcpBridge {
     fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = std::result::Result<ListResourcesResult, McpError>> + Send + '_
     {
         async move {
+            let bridge = self.for_request(&ctx)?;
             debug!("MCP client requested resource list");
 
             // 1. Attempt to get tasks from the backend.
@@ -1866,18 +2150,18 @@ impl ServerHandler for AgentToMcpBridge {
                 ..Default::default()
             };
 
-            let mut tasks = match self.backend.list_tasks(&list_params).await {
+            let mut tasks = match bridge.backend.list_tasks(&list_params).await {
                 Ok(Some(tasks)) => tasks,
                 _ => {
                     // Fall back to tasks cache
-                    let cache = self.tasks_cache.lock().await;
+                    let cache = bridge.tasks_cache.lock().await;
                     cache.values().cloned().collect()
                 }
             };
 
             // Also merge any unique tasks from cache that might not be returned by backend
             {
-                let cache = self.tasks_cache.lock().await;
+                let cache = bridge.tasks_cache.lock().await;
                 for (id, cached_task) in cache.iter() {
                     if !tasks.iter().any(|t| t.id == *id) {
                         tasks.push(cached_task.clone());
@@ -1931,27 +2215,16 @@ impl ServerHandler for AgentToMcpBridge {
     fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = std::result::Result<ReadResourceResponse, McpError>> + Send + '_
     {
         async move {
+            let bridge = self.for_request(&ctx)?;
             info!("MCP client reading resource: {}", request.uri);
 
             let (task_id, artifact_id) = Self::parse_artifact_uri(&request.uri)?;
 
-            // 1. Attempt to fetch task from backend
-            let mut task = match self.backend.get_task(&task_id).await {
-                Ok(Some(t)) => Some(t),
-                _ => None,
-            };
-
-            // 2. Fall back to cache if not found or backend retrieval is unsupported
-            if task.is_none() {
-                let cache = self.tasks_cache.lock().await;
-                task = cache.get(&task_id).cloned();
-            }
-
-            let task = match task {
+            let task = match bridge.find_task(&task_id).await {
                 Some(t) => t,
                 None => {
                     return Err(McpError::invalid_params(
@@ -2031,26 +2304,17 @@ impl ServerHandler for AgentToMcpBridge {
     fn get_task(
         &self,
         request: GetTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = std::result::Result<GetTaskResult, McpError>> + Send + '_
     {
         async move {
+            let bridge = self.for_request(&context)?;
             info!("MCP client getting task: {}", request.task_id);
-            let mut a2a_task = match self.backend.get_task(&request.task_id).await {
-                Ok(Some(t)) => Some(t),
-                _ => None,
-            };
-
-            if a2a_task.is_none() {
-                let cache = self.tasks_cache.lock().await;
-                a2a_task = cache.get(&request.task_id).cloned();
-            }
-
-            let a2a_task = a2a_task.ok_or_else(|| {
+            let a2a_task = bridge.find_task(&request.task_id).await.ok_or_else(|| {
                 McpError::invalid_params(format!("Task {} not found", request.task_id), None)
             })?;
 
-            Ok(GetTaskResult::new(self.convert_to_mcp_task(&a2a_task)?))
+            Ok(GetTaskResult::new(bridge.convert_to_mcp_task(&a2a_task)?))
         }
     }
 
@@ -2075,16 +2339,22 @@ impl ServerHandler for AgentToMcpBridge {
         context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = std::result::Result<(), McpError>> + Send + '_ {
         async move {
+            let bridge = self.for_request(&context)?;
             info!("MCP client updating task: {}", request.task_id);
 
-            let held = self.task_skills.lock().await.get(&request.task_id).cloned();
+            let held = bridge
+                .task_skills
+                .lock()
+                .await
+                .get(&request.task_id)
+                .cloned();
             let skill_id = match held {
                 Some(skill_id) => skill_id,
-                None => self.take_up(&request.task_id).await?,
+                None => bridge.take_up(&request.task_id).await?,
             };
 
             let (answer, context_id) = {
-                let mut tasks_cache = self.tasks_cache.lock().await;
+                let mut tasks_cache = bridge.tasks_cache.lock().await;
                 let task = tasks_cache
                     .get_mut(&request.task_id)
                     .filter(|task| task.status.state.is_interrupted())
@@ -2114,7 +2384,7 @@ impl ServerHandler for AgentToMcpBridge {
                 Some(answer) => {
                     // The answer goes on in the conversation the question
                     // was asked in.
-                    self.spawn_driver(
+                    bridge.spawn_driver(
                         skill_id,
                         request.task_id.clone(),
                         context_id,
@@ -2128,7 +2398,8 @@ impl ServerHandler for AgentToMcpBridge {
                         request.task_id
                     );
                     let cancelled =
-                        self.backend
+                        bridge
+                            .backend
                             .cancel_task(&request.task_id)
                             .await
                             .map_err(|e| {
@@ -2137,14 +2408,15 @@ impl ServerHandler for AgentToMcpBridge {
                                     None,
                                 )
                             })?;
-                    self.task_skills.lock().await.remove(&request.task_id);
-                    self.record(
-                        &cancelled,
-                        &Drive::AsTask {
-                            peer: context.peer.clone(),
-                        },
-                    )
-                    .await;
+                    bridge.task_skills.lock().await.remove(&request.task_id);
+                    bridge
+                        .record(
+                            &cancelled,
+                            &Drive::AsTask {
+                                peer: context.peer.clone(),
+                            },
+                        )
+                        .await;
                 }
             }
 
@@ -2157,11 +2429,12 @@ impl ServerHandler for AgentToMcpBridge {
     fn cancel_task(
         &self,
         request: CancelTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = std::result::Result<(), McpError>> + Send + '_ {
         async move {
+            let bridge = self.for_request(&context)?;
             info!("MCP client canceling task: {}", request.task_id);
-            let a2a_task = self
+            let a2a_task = bridge
                 .backend
                 .cancel_task(&request.task_id)
                 .await
@@ -2171,11 +2444,12 @@ impl ServerHandler for AgentToMcpBridge {
                         None,
                     )
                 })?;
-            self.tasks_cache
+            bridge
+                .tasks_cache
                 .lock()
                 .await
                 .insert(a2a_task.id.clone(), a2a_task);
-            self.task_skills.lock().await.remove(&request.task_id);
+            bridge.task_skills.lock().await.remove(&request.task_id);
             Ok(())
         }
     }

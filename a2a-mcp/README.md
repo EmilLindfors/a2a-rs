@@ -187,6 +187,44 @@ Without it an id is a random UUID. A client can still name an id of its own in
 `task_id`, and the backend decides whether to take it. An id is new and
 non-empty; an empty or whitespace-only `task_id` names no task.
 
+## Serving several users
+
+A bridge remembers the tasks of its calls, and its clones share them. Each caller
+is served from their own part of that, and the agent is told who they are.
+
+Over HTTP the bridge has to know who is calling. It refuses a request from
+nobody it can name, with "This server cannot tell who is calling".
+
+- **Users sign in through `a2a_rs::adapter::with_auth`.** Put it around the MCP
+  router. The bridge finds the principal by itself.
+- **Users sign in some other way.** Name them with `with_callers`, from something
+  the host has checked:
+
+  ```rust,ignore
+  let bridge = AgentToMcpBridge::with_handler(handler, card).with_callers(|ctx| {
+      let request = ctx.extensions.get::<http::request::Parts>()?;
+      let user = request.extensions.get::<MyUser>()?;
+      Some(AuthPrincipal::new(user.id.clone(), "my-sign-in".to_string()))
+  });
+  ```
+
+- **There is nobody to tell apart.** Say so with `with_one_caller`. Everybody who
+  reaches the bridge can then read and answer every task.
+
+Over stdio, and any transport other than rmcp's HTTP server, everybody that a
+bridge and its clones serve is one caller unless `with_callers` names them.
+
+The agent decides what each caller reaches, so it has to be told them apart:
+
+- **In process**, behind `with_handler`, it finds the caller in its
+  `RequestContext`, as it does behind an A2A server.
+- **Over HTTP** it knows a caller by the credentials they come with.
+  `AgentToMcpBridge::new` takes one client, which is one login, and refuses a
+  caller with a name. Use `from_backend` with a `PerCallerBackend`, which makes a
+  client for each.
+- **Behind a `BridgeBackend` of your own**, implement `for_caller`. Without it a
+  caller with a name is refused.
+
 ## A conversation is a handle
 
 MCP 2026-07-28 has no session, so a conversation is carried by the client.

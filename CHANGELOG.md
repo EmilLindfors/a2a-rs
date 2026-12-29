@@ -13,6 +13,12 @@ they were written with. Released sections below are untouched.
 
 ### Security
 
+- **BREAKING — each user of a shared bridge reaches only their own tasks (`a2a-mcp`)**: `AgentToMcpBridge` kept one set of tasks for everybody it and its clones served, and called the agent as nobody. Any user of a shared bridge could list and read what the others' calls made, answer the questions their tasks asked, and go on in their conversations. A bridge that one person uses was not affected.
+  - **Over HTTP a bridge must know who is calling**, and refuses a request it cannot name. It reads the principal that `a2a_rs::adapter::with_auth` leaves on the request. Name callers who sign in some other way with `AgentToMcpBridge::with_callers`. For a server with one user, call `with_one_caller`.
+  - **An agent reached over HTTP needs a login for each caller.** A bridge from `AgentToMcpBridge::new` has one, and refuses callers with a name. `PerCallerBackend` makes a client for each. A `BridgeBackend` of your own implements `for_caller`.
+  - An in-process agent finds the caller in its `RequestContext`, which was always anonymous.
+  - Stdio is unchanged.
+- **A paused tool call is answered by the caller it asked (`a2a-mcp`)**: `McpToA2ABridge` held a call that waits for an answer by its task's id alone. Another caller who knew the id could answer the question, or replace it with a call of their own.
 - **BREAKING — a signed-in caller reaches only its own tasks (`a2a-rs`)**: `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, the push-config operations and a message sent to an existing task now check that the caller owns the task's context, on every transport. Until now any valid credential reached every user's tasks. A task that is not the caller's is reported as `TaskNotFound`. Reported by Ugur Celik.
   - **Existing tasks may disappear from their owners' view.** A task whose context has no recorded owner is hidden from every principal. That is every task made before this release, unless its handler used the conversation or state store. Give one an owner with `AsyncContextOwnership::claim_context`. A server without authentication is unaffected.
   - `AsyncTaskLifecycle` gains `authorize_context` and `enter_context`, and `AsyncTaskQuery::list` takes a `Caller`. A store that wraps another forwards all three.

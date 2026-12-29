@@ -20,6 +20,9 @@ connectrpc = { version = "0.9.1" }
 buffa = { version = "0.9.2", features = ["json"] }
 buffa-types = { version = "0.9.2", features = ["json"] }
 
+# What rmcp's HTTP server leaves of a request, which says who makes it
+http = "1"
+
 # Async runtime and utilities
 tokio = { workspace = true, features = ["full"] }
 async-trait = { workspace = true }
@@ -46,6 +49,8 @@ chrono = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
+rmcp = { version = "3.12", features = ["transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }
+axum = "0.8"
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
