@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/EmilLindfors/a2a-rs/compare/a2a-mcp-v0.11.6...a2a-mcp-v0.12.0) - 2026-12-29
+
+### Fixed
+
+- *(a2a-mcp)* Each user of a shared bridge reaches only their own tasks
+
 ## [0.11.6](https://github.com/EmilLindfors/a2a-rs/compare/a2a-mcp-v0.11.5...a2a-mcp-v0.11.6) - 2026-12-29
 
 ### Documentation
