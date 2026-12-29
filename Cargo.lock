@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a2a-ap2"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "a2a-rs",
  "base64 0.23.1",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-llm"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-mcp"
-version = "0.11.5"
+version = "0.11.6"
 dependencies = [
  "a2a-llm",
  "a2a-rs",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-rs"
-version = "0.12.3"
+version = "0.13.0"
 dependencies = [
  "arbitrary",
  "async-trait",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "a2a-web-client"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "a2a-rs",
  "anyhow",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "a2acli"
-version = "0.8.11"
+version = "0.9.0"
 dependencies = [
  "a2a-rs",
  "anyhow",
